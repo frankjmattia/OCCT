@@ -16,4 +16,5 @@ set(OCCT_TKBool_GTests_FILES
   TopOpeBRepDS_BuildTool_Test.cxx
   TopOpeBRepDS_DataStructure_Test.cxx
   TopOpeBRepDS_TKI_Test.cxx
+  BRepSolidSweep_OrbitIntervals_Test.cxx
 )

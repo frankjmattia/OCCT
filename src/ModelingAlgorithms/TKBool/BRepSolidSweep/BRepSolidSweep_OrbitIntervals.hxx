@@ -364,7 +364,8 @@ inline std::vector<double> RevolvedTrimContactStations(const TopoDS_Face&       
 inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
   const TopoDS_Face&     theFace,
   const ContactVelocity& theVelocity,
-  double                 theTolerance)
+  double                 theTolerance,
+  int                    theMaxSamples = 257)
 {
   if (!std::isfinite(theTolerance) || theTolerance <= 0.0)
     throw Standard_ConstructionError("Invalid revolved contact fit tolerance");
@@ -458,7 +459,7 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
       };
 
       occ::handle<Geom_BSplineCurve> aCurve;
-      for (int count = 17; count <= 257; count = 2 * count - 1)
+      for (int count = 17; count <= theMaxSamples; count = 2 * count - 1)
       {
         const auto aPoints =
           occ::handle<NCollection_HArray1<gp_Pnt>>(new NCollection_HArray1<gp_Pnt>(1, count));

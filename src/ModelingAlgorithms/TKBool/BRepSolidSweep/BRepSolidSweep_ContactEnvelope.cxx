@@ -30,6 +30,7 @@
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepLib.hxx>
 #include <BRepTools.hxx>
+#include <Geom_SurfaceOfLinearExtrusion.hxx>
 #include <Geom_TrimmedCurve.hxx>
 #include <NCollection_IndexedDataMap.hxx>
 #include <NCollection_List.hxx>
@@ -68,7 +69,8 @@ struct ContactGenerator
 
 std::vector<ContactGenerator> collectGenerators(const TopoDS_Solid&                    theSolid,
                                                 const BRepSolidSweep::ContactVelocity& theVelocity,
-                                                double                                 theTolerance)
+                                                double                                 theTolerance,
+                                                int theMaxSamples = 257)
 {
   std::vector<ContactGenerator> aGenerators;
   for (TopExp_Explorer anExplorer(theSolid, TopAbs_FACE); anExplorer.More(); anExplorer.Next())
@@ -87,7 +89,7 @@ std::vector<ContactGenerator> collectGenerators(const TopoDS_Solid&             
     else
     {
       for (const auto& aCurve :
-           BRepSolidSweep::FitRevolvedGenerators(aFace, theVelocity, theTolerance))
+           BRepSolidSweep::FitRevolvedGenerators(aFace, theVelocity, theTolerance, theMaxSamples))
       {
         BRepBuilderAPI_MakeEdge anEdge(aCurve);
         if (!anEdge.IsDone())
@@ -363,6 +365,46 @@ TopoDS_Solid trimMovingEnvelope(BRepBuilderAPI_Sewing& theCandidate,
       aSewing.Add(aFaces.FindKey(i));
   return closeEnvelope(aSewing);
 }
+
+TopoDS_Solid sweepStraightContact(const TopoDS_Solid& theSolid,
+                                  const gp_Vec&       theTranslation,
+                                  double              theTolerance)
+{
+  if (theSolid.IsNull() || !BRepCheck_Analyzer(theSolid).IsValid()
+      || !std::isfinite(theTranslation.SquareMagnitude())
+      || theTranslation.Magnitude() <= Precision::Confusion() || !std::isfinite(theTolerance)
+      || theTolerance < Precision::Confusion())
+    throw Standard_ConstructionError("Expected a valid solid, translation and tolerance");
+
+  const BRepSolidSweep::ContactVelocity aVelocity{gp::Origin(),
+                                                  gp_Vec(),
+                                                  theTranslation.Normalized()};
+  const auto aGenerators = collectGenerators(theSolid, aVelocity, 0.15 * theTolerance, 513);
+  const auto aPlacement  = [&](double theFraction) {
+    gp_Trsf aTransform;
+    aTransform.SetTranslation(theFraction * theTranslation);
+    return aTransform;
+  };
+  BRepBuilderAPI_Sewing aSewing(theTolerance);
+  const double          aLength = theTranslation.Magnitude();
+  for (const auto& aGenerator : aGenerators)
+  {
+    const occ::handle<Geom_SurfaceOfLinearExtrusion> aSurface =
+      new Geom_SurfaceOfLinearExtrusion(aGenerator.Curve, gp_Dir(theTranslation));
+    BRepBuilderAPI_MakeFace aFace(aSurface,
+                                  aGenerator.Curve->FirstParameter(),
+                                  aGenerator.Curve->LastParameter(),
+                                  0.0,
+                                  aLength,
+                                  Precision::Confusion());
+    if (!aFace.IsDone() || !BRepCheck_Analyzer(aFace.Face()).IsValid())
+      throw Standard_ConstructionError("Could not extrude a valid contact ribbon");
+    aSewing.Add(aFace.Face());
+  }
+  const TopLoc_Location aStart, anEnd(aPlacement(1.0));
+  addCaps(aSewing, theSolid, aGenerators, aVelocity, theTolerance, &aStart, &anEnd);
+  return trimMovingEnvelope(aSewing, theSolid, aPlacement, theTolerance);
+}
 } // namespace
 
 TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(const TopoDS_Solid&                      theSolid,
@@ -400,6 +442,13 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&    theSolid,
                                              theParameters.Drift,
                                              theParameters.InitialRate,
                                              theParameters.RateDenominatorSlope);
+  if (theParameters.InitialRate == 0.0 && theParameters.Length > 0.0)
+  {
+    const auto anEnd = aLaw.Placement(theParameters.Length);
+    return sweepStraightContact(theSolid,
+                                gp_Vec(anEnd.TranslationPart()),
+                                theParameters.SurfaceTolerance);
+  }
   return Sweep(theSolid,
                RigidMotion{[&](double theStation) {
                              const auto aPlacement = aLaw.Placement(theStation);

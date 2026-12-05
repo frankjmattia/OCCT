@@ -317,8 +317,12 @@ TEST(BRepOffsetAPI_MakeSolidSweepTest, CylinderAlongObliqueLine)
 TEST(BRepOffsetAPI_MakeSolidSweepTest, ZeroRateCylinderSweepHasObliqueTranslationVolume)
 {
   const TopoDS_Solid aBody = BRepPrimAPI_MakeCylinder(2.0, 3.0).Solid();
-  const BRepOffsetAPI_MakeSolidSweep::RevolvingMotion aMotion{
-    gp::OX(), gp_Vec(2.5, 0.0, 2.0), 0.0, 0.0, 2.0, 1.0e-6};
+  const BRepOffsetAPI_MakeSolidSweep::RevolvingMotion aMotion{gp::OX(),
+                                                              gp_Vec(2.5, 0.0, 2.0),
+                                                              0.0,
+                                                              0.0,
+                                                              2.0,
+                                                              1.0e-6};
   const TopoDS_Solid aResult = BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, aMotion);
   ASSERT_FALSE(aResult.IsNull());
   ASSERT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
@@ -331,22 +335,29 @@ TEST(BRepOffsetAPI_MakeSolidSweepTest, ZeroRateCylinderSweepHasObliqueTranslatio
   EXPECT_EQ(aClassifier.State(), TopAbs_OUT);
 }
 
-TEST(BRepOffsetAPI_MakeSolidSweepTest, ZeroRateRoundedFrustumSweepCoversContinuousPlunge)
+TEST(BRepOffsetAPI_MakeSolidSweepTest, ZeroRateRoundedFrustumSweepCoversIntermediatePositions)
 {
   const TopoDS_Solid aBody = makeRoundedFrustum(gp_Ax2(gp::Origin(), gp::DZ()),
-                                               2.5, 0.5, std::acos(-1.0) / 4.0,
-                                               0.004, 0.008);
+                                                2.5,
+                                                0.5,
+                                                std::acos(-1.0) / 4.0,
+                                                0.004,
+                                                0.008);
   ASSERT_FALSE(aBody.IsNull());
   ASSERT_TRUE(BRepCheck_Analyzer(aBody).IsValid());
-  const gp_Vec aTravel(0.25, 0.0, 0.00375);
-  const BRepOffsetAPI_MakeSolidSweep::RevolvingMotion aMotion{
-    gp::OX(), aTravel, 0.0, 0.0, 1.0, 1.0e-4};
+  const gp_Vec                                        aTravel(0.25, 0.0, 0.00375);
+  const BRepOffsetAPI_MakeSolidSweep::RevolvingMotion aMotion{gp::OX(),
+                                                              aTravel,
+                                                              0.0,
+                                                              0.0,
+                                                              1.0,
+                                                              1.0e-4};
   const TopoDS_Solid aResult = BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, aMotion);
   ASSERT_FALSE(aResult.IsNull());
   ASSERT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
 
-  // At mid-plunge this point is inside the wheel and outside both endpoint wheels.
-  const gp_Pnt aMidPoint(0.125, 2.498, 0.006);
+  // This point is inside the translated frustum at mid-sweep and outside both end placements.
+  const gp_Pnt                aMidPoint(0.125, 2.498, 0.006);
   BRepClass3d_SolidClassifier aSource(aBody);
   aSource.Perform(aMidPoint.Translated(-0.5 * aTravel), 1.0e-7);
   ASSERT_EQ(aSource.State(), TopAbs_IN);
@@ -360,6 +371,43 @@ TEST(BRepOffsetAPI_MakeSolidSweepTest, ZeroRateRoundedFrustumSweepCoversContinuo
   EXPECT_EQ(aSweep.State(), TopAbs_IN);
   // Translation has zero Y component, so the crest radius still bounds Y.
   aSweep.Perform(gp_Pnt(0.125, 2.501, 0.006), 1.0e-7);
+  EXPECT_EQ(aSweep.State(), TopAbs_OUT);
+}
+
+TEST(BRepOffsetAPI_MakeSolidSweepTest, NearlyTransverseRoundedFrustumKeepsContinuousContact)
+{
+  const TopoDS_Solid aBody = makeRoundedFrustum(gp_Ax2(gp::Origin(), gp::DZ()),
+                                                2.5,
+                                                0.5,
+                                                std::acos(-1.0) / 4.0,
+                                                0.004,
+                                                0.008);
+  ASSERT_FALSE(aBody.IsNull());
+  // A small axial component concentrates the contact curve's turn near one end.
+  const gp_Vec                                        aTravel(-0.000080, 0.249999, 0.000759);
+  const BRepOffsetAPI_MakeSolidSweep::RevolvingMotion aMotion{gp::OX(),
+                                                              aTravel,
+                                                              0.0,
+                                                              0.0,
+                                                              1.0,
+                                                              1.0e-4};
+  const TopoDS_Solid aResult = BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, aMotion);
+  ASSERT_FALSE(aResult.IsNull());
+  ASSERT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
+
+  const gp_Pnt                anInside = gp_Pnt(2.498, 0.0, 0.004125).Translated(0.5 * aTravel);
+  BRepClass3d_SolidClassifier aSource(aBody);
+  aSource.Perform(anInside.Translated(-0.5 * aTravel), 1.0e-7);
+  ASSERT_EQ(aSource.State(), TopAbs_IN);
+  for (double aFraction : {0.0, 1.0})
+  {
+    aSource.Perform(anInside.Translated(-aFraction * aTravel), 1.0e-7);
+    ASSERT_EQ(aSource.State(), TopAbs_OUT);
+  }
+  BRepClass3d_SolidClassifier aSweep(aResult);
+  aSweep.Perform(anInside, 1.0e-7);
+  EXPECT_EQ(aSweep.State(), TopAbs_IN);
+  aSweep.Perform(gp_Pnt(2.501, anInside.Y(), anInside.Z()), 1.0e-7);
   EXPECT_EQ(aSweep.State(), TopAbs_OUT);
 }
 

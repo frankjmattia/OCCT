@@ -488,6 +488,65 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
           break;
         }
       }
+      if (aCurve.IsNull() && theVelocity.Angular.SquareMagnitude() == 0.0)
+      {
+        // A nearly transverse translation can concentrate the contact turn
+        // near one end. Refine failing spans without crowding the whole branch.
+        std::vector<double> aKnots;
+        for (int j = 0; j <= 16; ++j)
+          aKnots.push_back(double(j) / 16.0);
+        while (aKnots.size() <= static_cast<size_t>(theMaxSamples))
+        {
+          const int  aCount = static_cast<int>(aKnots.size());
+          const auto aPoints =
+            occ::handle<NCollection_HArray1<gp_Pnt>>(new NCollection_HArray1<gp_Pnt>(1, aCount));
+          const auto aParameters =
+            occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, aCount));
+          for (int j = 1; j <= aCount; ++j)
+          {
+            aParameters->SetValue(j, aKnots[j - 1]);
+            aPoints->SetValue(j, aPointAt(aKnots[j - 1]));
+          }
+          GeomAPI_Interpolate aFit(aPoints, aParameters, false, Precision::Confusion());
+          aFit.Perform();
+          if (!aFit.IsDone())
+            break;
+
+          bool                isAccurate = true;
+          std::vector<double> aRefined{aKnots.front()};
+          for (int j = 1; j < aCount; ++j)
+          {
+            const double aLeft = aKnots[j - 1], aRight = aKnots[j];
+            double       anError = theTolerance;
+            double       aWorst  = aLeft;
+            for (double aFraction : {0.25, 0.5, 0.75})
+            {
+              const double u          = aLeft + (aRight - aLeft) * aFraction;
+              const auto   aPoint     = aPointAt(u);
+              const double aDeviation = aFit.Curve()->Value(u).Distance(aPoint);
+              if (aDeviation > anError
+                  && aPoint.Distance(aPoints->Value(j)) > Precision::Confusion()
+                  && aPoint.Distance(aPoints->Value(j + 1)) > Precision::Confusion())
+              {
+                anError = aDeviation;
+                aWorst  = u;
+              }
+              isAccurate = isAccurate && aDeviation <= theTolerance;
+            }
+            if (aWorst > aLeft)
+              aRefined.push_back(aWorst);
+            aRefined.push_back(aRight);
+          }
+          if (isAccurate)
+          {
+            aCurve = aFit.Curve();
+            break;
+          }
+          if (aRefined.size() == aKnots.size())
+            break;
+          aKnots = std::move(aRefined);
+        }
+      }
       if (aCurve.IsNull())
         throw Standard_ConstructionError("Revolved contact generator missed the fit tolerance");
       aGenerators.push_back(aCurve);

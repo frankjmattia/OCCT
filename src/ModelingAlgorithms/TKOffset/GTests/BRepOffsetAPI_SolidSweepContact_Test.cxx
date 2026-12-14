@@ -98,22 +98,26 @@ TopoDS_Solid makeRoundedCylinder(const gp_Ax2& theFrame,
   const gp_Cylinder aCylinder(anAxes(theCorner), theCrestRadius);
   aSewing.Add(BRepBuilderAPI_MakeFace(aCylinder, 0.0, 2.0 * aPi, 0.0, aLength).Face());
 
-  const auto addCap = [&](double theZ, double theRadius) {
+  const auto anAddCap = [&](double theZ, double theRadius) {
     const gp_Ax2            aFrame(aLocation(theZ), theFrame.Direction(), theFrame.XDirection());
     BRepBuilderAPI_MakeEdge anEdge(gp_Circ(aFrame, theRadius));
     BRepBuilderAPI_MakeWire aWire(anEdge.Edge());
     aSewing.Add(BRepBuilderAPI_MakeFace(aWire.Wire()).Face());
   };
-  addCap(0.0, aRadius);
-  addCap(theWidth, aRadius);
+  anAddCap(0.0, aRadius);
+  anAddCap(theWidth, aRadius);
 
   aSewing.Perform();
   const TopoDS_Shape& aShell = aSewing.SewedShape();
   if (aShell.IsNull() || aShell.ShapeType() != TopAbs_SHELL || aSewing.NbFreeEdges() != 0)
+  {
     return {};
+  }
   TopoDS_Solid aResult = BRepBuilderAPI_MakeSolid(TopoDS::Shell(aShell)).Solid();
   if (!BRepLib::OrientClosedSolid(aResult) || !BRepCheck_Analyzer(aResult).IsValid())
+  {
     return {};
+  }
   return aResult;
 }
 
@@ -376,41 +380,41 @@ void checkRoundedCut(double        theScale,
     // profile in every sampled inverse screw placement.
     constexpr int                     aStations = 512;
     std::array<double, aStations + 1> aCos, aSin, anAdvance;
-    for (int i = 0; i <= aStations; ++i)
+    for (int anIndex = 0; anIndex <= aStations; ++anIndex)
     {
-      const double aPhase = aMotion.Angle * i / aStations;
-      aCos[i]             = std::cos(aPhase);
-      aSin[i]             = std::sin(aPhase);
-      anAdvance[i]        = 4.0 * aPhase / (2.0 * aPi);
+      const double aPhase = aMotion.Angle * anIndex / aStations;
+      aCos[anIndex]       = std::cos(aPhase);
+      aSin[anIndex]       = std::sin(aPhase);
+      anAdvance[anIndex]  = 4.0 * aPhase / (2.0 * aPi);
     }
     int aMaterial = 0;
     int aVoid     = 0;
-    for (double x : {-0.183, -0.124, -0.035, 0.062, 0.16, 0.25, 0.34, 0.43, 0.52, 0.586})
+    for (double anX : {-0.183, -0.124, -0.035, 0.062, 0.16, 0.25, 0.34, 0.43, 0.52, 0.586})
     {
       for (double aYFromBox : {0.025, 0.098, 0.203, 0.277, 0.384, 0.479, 0.582, 0.675})
       {
-        const double y = theBoxY + aYFromBox;
-        for (double z : {-0.075,
-                         0.025,
-                         0.168,
-                         0.244,
-                         0.315,
-                         0.381,
-                         0.455,
-                         0.534,
-                         0.618,
-                         0.734,
-                         0.836,
-                         0.891,
-                         0.969,
-                         1.078})
+        const double aY = theBoxY + aYFromBox;
+        for (double aZ : {-0.075,
+                          0.025,
+                          0.168,
+                          0.244,
+                          0.315,
+                          0.381,
+                          0.455,
+                          0.534,
+                          0.618,
+                          0.734,
+                          0.836,
+                          0.891,
+                          0.969,
+                          1.078})
         {
           double aClearance = 1.0;
-          for (int i = 0; i <= aStations; ++i)
+          for (int anIndex = 0; anIndex <= aStations; ++anIndex)
           {
-            const double aLocalY       = y * aCos[i] + z * aSin[i] - 1.0;
-            const double aLocalZ       = z * aCos[i] - y * aSin[i];
-            const double aRadial       = std::hypot(x - anAdvance[i], aLocalY);
+            const double aLocalY       = aY * aCos[anIndex] + aZ * aSin[anIndex] - 1.0;
+            const double aLocalZ       = aZ * aCos[anIndex] - aY * aSin[anIndex];
+            const double aRadial       = std::hypot(anX - anAdvance[anIndex], aLocalY);
             const double aRadialOffset = std::max(0.0, aRadial - 0.45);
             const double anAxialOffset = std::max({0.0, 0.05 - aLocalZ, aLocalZ - 0.35});
             aClearance = std::min(aClearance, std::hypot(aRadialOffset, anAxialOffset) - 0.05);
@@ -424,10 +428,10 @@ void checkRoundedCut(double        theScale,
           aMaterial += hasMaterial ? 1 : 0;
           aVoid += hasMaterial ? 0 : 1;
           aClassifier.Perform(
-            gp_Pnt(x * theScale, y * theScale, z * theScale).Translated(theOffset),
+            gp_Pnt(anX * theScale, aY * theScale, aZ * theScale).Translated(theOffset),
             1.0e-7);
           EXPECT_EQ(aClassifier.State(), hasMaterial ? TopAbs_IN : TopAbs_OUT)
-            << x << ", " << y << ", " << z;
+            << anX << ", " << aY << ", " << aZ;
         }
       }
     }

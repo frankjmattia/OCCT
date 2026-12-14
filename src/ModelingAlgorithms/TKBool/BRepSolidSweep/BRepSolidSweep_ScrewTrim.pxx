@@ -20,7 +20,7 @@ struct PatchCollector : BRepBuilderAPI_Sewing
 
   int Count() const { return myOldShapes.Extent(); }
 
-  const TopoDS_Shape& Input(int index) const { return myOldShapes.FindKey(index); }
+  const TopoDS_Shape& Input(int theIndex) const { return myOldShapes.FindKey(theIndex); }
 };
 
 struct IntersectingScrewEnvelope : ScrewEnvelope
@@ -39,347 +39,435 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
 
   std::vector<CapLateralJoin> capJoins;
 
-  void checkFinalTrim(CapLateralJoin& join)
+  void checkFinalTrim(CapLateralJoin& theJoin)
   {
-    const double z0 = profile(join.part, 0.0).z, z1 = profile(join.part, 1.0).z;
-    const bool   capAtLowU = z0 > z1;
-    const double capU      = capAtLowU ? 0.0 : 1.0;
-    const double capR      = profile(join.part, capU).r;
-    const auto   clearance = [&](double t, double u) {
-      const gp_Pnt point = contact(join.part, 0.0, 1.0, join.branch, u);
-      const gp_Vec local(base, pose(point, t - angle));
-      const double z = local.Dot(axis);
-      if (z < std::min(z0, z1))
+    const double aZ0 = profile(theJoin.part, 0.0).z, aZ1 = profile(theJoin.part, 1.0).z;
+    const bool   aCapAtLowU = aZ0 > aZ1;
+    const double aCapU      = aCapAtLowU ? 0.0 : 1.0;
+    const double aCapR      = profile(theJoin.part, aCapU).r;
+    const auto   aClearance = [&](double theT, double theU) {
+      const gp_Pnt aPoint = contact(theJoin.part, 0.0, 1.0, theJoin.branch, theU);
+      const gp_Vec aLocal(base, pose(aPoint, theT - angle));
+      const double aZ = aLocal.Dot(axis);
+      if (aZ < std::min(aZ0, aZ1))
+      {
         return -1.0;
-      const double radial = (local - z * axis).Magnitude();
-      if (z >= width)
-        return std::min(width - z, capR - radial);
-      double lo = 0.0, hi = 1.0;
-      for (int i = 0; i < 45; ++i)
-      {
-        const double mid = (lo + hi) / 2.0;
-        if (profile(join.part, capAtLowU ? 1.0 - mid : mid).z < z)
-          lo = mid;
-        else
-          hi = mid;
       }
-      const double v = (lo + hi) / 2.0;
-      return std::min(width - z, profile(join.part, capAtLowU ? 1.0 - v : v).r - radial);
-    };
-    join.finalBoundary.emplace_back(join.lateralU, angle - join.lag);
-    double residual = 0.0;
-    for (int step = 1; step < 32; ++step)
-    {
-      const double t         = angle - join.lag * (1.0 - step / 32.0);
-      const double length    = std::abs(capU - join.lateralU);
-      const double direction = capAtLowU ? 1.0 : -1.0;
-      double       distance  = 0.0;
-      for (int i = 1; i <= 256; ++i)
+      const double aRadial = (aLocal - aZ * axis).Magnitude();
+      if (aZ >= width)
       {
-        double lo = 2.0 * length * (i - 1) / 256.0;
-        double hi = 2.0 * length * i / 256.0;
-        if (clearance(t, capU + direction * lo) <= 0.0 || clearance(t, capU + direction * hi) > 0.0)
-          continue;
-        for (int k = 0; k < 38; ++k)
+        return std::min(width - aZ, aCapR - aRadial);
+      }
+      double aLo = 0.0, aHi = 1.0;
+      for (int anIndex = 0; anIndex < 45; ++anIndex)
+      {
+        const double aMid = (aLo + aHi) / 2.0;
+        if (profile(theJoin.part, aCapAtLowU ? 1.0 - aMid : aMid).z < aZ)
         {
-          const double mid = (lo + hi) / 2.0;
-          if (clearance(t, capU + direction * mid) > 0.0)
-            lo = mid;
-          else
-            hi = mid;
+          aLo = aMid;
         }
-        distance = (lo + hi) / 2.0;
+        else
+        {
+          aHi = aMid;
+        }
+      }
+      const double aV = (aLo + aHi) / 2.0;
+      return std::min(width - aZ, profile(theJoin.part, aCapAtLowU ? 1.0 - aV : aV).r - aRadial);
+    };
+    theJoin.finalBoundary.emplace_back(theJoin.lateralU, angle - theJoin.lag);
+    double aResidual = 0.0;
+    for (int aStep = 1; aStep < 32; ++aStep)
+    {
+      const double aT         = angle - theJoin.lag * (1.0 - aStep / 32.0);
+      const double aLength    = std::abs(aCapU - theJoin.lateralU);
+      const double aDirection = aCapAtLowU ? 1.0 : -1.0;
+      double       aDistance  = 0.0;
+      for (int anIndex = 1; anIndex <= 256; ++anIndex)
+      {
+        double aLo = 2.0 * aLength * (anIndex - 1) / 256.0;
+        double aHi = 2.0 * aLength * anIndex / 256.0;
+        if (aClearance(aT, aCapU + aDirection * aLo) <= 0.0
+            || aClearance(aT, aCapU + aDirection * aHi) > 0.0)
+        {
+          continue;
+        }
+        for (int aStepIndex = 0; aStepIndex < 38; ++aStepIndex)
+        {
+          const double aMid = (aLo + aHi) / 2.0;
+          if (aClearance(aT, aCapU + aDirection * aMid) > 0.0)
+          {
+            aLo = aMid;
+          }
+          else
+          {
+            aHi = aMid;
+          }
+        }
+        aDistance = (aLo + aHi) / 2.0;
         break;
       }
-      if (distance == 0.0)
+      if (aDistance == 0.0)
+      {
         continue;
-      const double u = capU + direction * distance;
-      residual       = std::max(residual, std::abs(clearance(t, u)));
-      join.finalBoundary.emplace_back(u, t);
+      }
+      const double aU = aCapU + aDirection * aDistance;
+      aResidual       = std::max(aResidual, std::abs(aClearance(aT, aU)));
+      theJoin.finalBoundary.emplace_back(aU, aT);
     }
-    join.finalBoundary.emplace_back(capU, angle);
+    theJoin.finalBoundary.emplace_back(aCapU, angle);
   }
 
-  void checkInitialTrim(const gp_Pnt&          first,
-                        const gp_Vec&          chord,
-                        double                 sharedU,
-                        double                 lag,
-                        double                 rimLag,
-                        int                    part,
-                        std::vector<gp_Pnt2d>& boundary)
+  void checkInitialTrim(const gp_Pnt&          theFirst,
+                        const gp_Vec&          theChord,
+                        double                 theSharedU,
+                        double                 theLag,
+                        double                 theRimLag,
+                        int                    thePart,
+                        std::vector<gp_Pnt2d>& theBoundary)
   {
-    if (lag <= 0.0)
-      return;
-    const double firstZ = profile(part, 0.0).z, lastZ = profile(part, 1.0).z;
-    const bool   reversed  = firstZ > lastZ;
-    const auto   clearance = [&](double t, double u) {
-      const gp_Vec local(base, pose(first.Translated(u * chord), t));
-      const double z = local.Dot(axis);
-      if (z <= std::min(firstZ, lastZ) || z > width)
-        return -1.0;
-      double lo = 0.0, hi = 1.0;
-      for (int i = 0; i < 48; ++i)
-      {
-        const double mid = (lo + hi) / 2.0;
-        if (profile(part, reversed ? 1.0 - mid : mid).z < z)
-          lo = mid;
-        else
-          hi = mid;
-      }
-      const double v = (lo + hi) / 2.0;
-      return profile(part, reversed ? 1.0 - v : v).r
-             - std::sqrt(std::max(0.0, local.SquareMagnitude() - z * z));
-    };
-    const auto acceleration = [&](const gp_Pnt& point) {
-      return vertical.Crossed(vertical.Crossed(gp_Vec(rotation.Location(), point))).Dot(axis);
-    };
-    const double start    = acceleration(first);
-    const double end      = acceleration(first.Translated(chord));
-    const double initialU = start / (start - end);
-    if (initialU < 0.0 || initialU > 1.0)
-      throw Standard_ConstructionError("Initial trim does not approach an interior chord point");
-    boundary.emplace_back(initialU, 0.0);
-    for (int step = 1; step <= 33; ++step)
+    if (theLag <= 0.0)
     {
-      const double t            = step == 33 ? (rimLag + lag) / 2.0 : lag * step / 32.0;
-      double       bestDistance = 2.0, bestU = 0.0;
-      const double z0     = gp_Vec(base, pose(first, t)).Dot(axis);
-      const double z1     = gp_Vec(base, pose(first.Translated(chord), t)).Dot(axis);
-      const double planeU = (width - z0) / (z1 - z0);
-      const auto   cap    = profile(part, reversed ? 0.0 : 1.0);
-      if (planeU >= 0.0 && planeU <= 1.0)
+      return;
+    }
+    const double aFirstZ = profile(thePart, 0.0).z, aLastZ = profile(thePart, 1.0).z;
+    const bool   aReversed  = aFirstZ > aLastZ;
+    const auto   aClearance = [&](double theT, double theU) {
+      const gp_Vec aLocal(base, pose(theFirst.Translated(theU * theChord), theT));
+      const double aZ = aLocal.Dot(axis);
+      if (aZ <= std::min(aFirstZ, aLastZ) || aZ > width)
       {
-        const gp_Vec local(base, pose(first.Translated(planeU * chord), t));
-        const double r = (local - width * axis).Magnitude();
-        if (r <= cap.r && step < 32)
+        return -1.0;
+      }
+      double aLo = 0.0, aHi = 1.0;
+      for (int anIndex = 0; anIndex < 48; ++anIndex)
+      {
+        const double aMid = (aLo + aHi) / 2.0;
+        if (profile(thePart, aReversed ? 1.0 - aMid : aMid).z < aZ)
         {
-          boundary.emplace_back(planeU, t);
+          aLo = aMid;
+        }
+        else
+        {
+          aHi = aMid;
+        }
+      }
+      const double aV = (aLo + aHi) / 2.0;
+      return profile(thePart, aReversed ? 1.0 - aV : aV).r
+             - std::sqrt(std::max(0.0, aLocal.SquareMagnitude() - aZ * aZ));
+    };
+    const auto anAcceleration = [&](const gp_Pnt& thePoint) {
+      return vertical.Crossed(vertical.Crossed(gp_Vec(rotation.Location(), thePoint))).Dot(axis);
+    };
+    const double aStart     = anAcceleration(theFirst);
+    const double anEnd      = anAcceleration(theFirst.Translated(theChord));
+    const double anInitialU = aStart / (aStart - anEnd);
+    if (anInitialU < 0.0 || anInitialU > 1.0)
+    {
+      throw Standard_ConstructionError("Initial trim does not approach an interior chord point");
+    }
+    theBoundary.emplace_back(anInitialU, 0.0);
+    for (int aStep = 1; aStep <= 33; ++aStep)
+    {
+      const double aT            = aStep == 33 ? (theRimLag + theLag) / 2.0 : theLag * aStep / 32.0;
+      double       aBestDistance = 2.0, aBestU = 0.0;
+      const double aZ0     = gp_Vec(base, pose(theFirst, aT)).Dot(axis);
+      const double aZ1     = gp_Vec(base, pose(theFirst.Translated(theChord), aT)).Dot(axis);
+      const double aPlaneU = (width - aZ0) / (aZ1 - aZ0);
+      const auto   aCap    = profile(thePart, aReversed ? 0.0 : 1.0);
+      if (aPlaneU >= 0.0 && aPlaneU <= 1.0)
+      {
+        const gp_Vec aLocal(base, pose(theFirst.Translated(aPlaneU * theChord), aT));
+        const double aR = (aLocal - width * axis).Magnitude();
+        if (aR <= aCap.r && aStep < 32)
+        {
+          theBoundary.emplace_back(aPlaneU, aT);
           continue;
         }
       }
-      std::vector<double> samples{0.0, 1.0};
-      for (int i = 1; i < 256; ++i)
-        samples.push_back(i / 256.0);
-      for (double delta = 1e-8; delta < 0.005; delta *= 2.0)
+      std::vector<double> aSamples{0.0, 1.0};
+      for (int anIndex = 1; anIndex < 256; ++anIndex)
       {
-        if (planeU - delta > 0.0 && planeU - delta < 1.0)
-          samples.push_back(planeU - delta);
-        if (planeU + delta > 0.0 && planeU + delta < 1.0)
-          samples.push_back(planeU + delta);
+        aSamples.push_back(anIndex / 256.0);
       }
-      std::sort(samples.begin(), samples.end());
-      for (std::size_t i = 1; i < samples.size(); ++i)
+      for (int aStepIndex = 0; aStepIndex < 19; ++aStepIndex)
       {
-        double lo = samples[i - 1], hi = samples[i];
-        if (clearance(t, lo) <= 0.0 || clearance(t, hi) > 0.0)
-          continue;
-        for (int k = 0; k < 38; ++k)
+        // Doubling from 1e-8 reaches 0.005 after 19 steps.
+        const double aDelta = std::ldexp(1e-8, aStepIndex);
+        if (aPlaneU - aDelta > 0.0 && aPlaneU - aDelta < 1.0)
         {
-          const double mid = (lo + hi) / 2.0;
-          if (clearance(t, mid) > 0.0)
-            lo = mid;
+          aSamples.push_back(aPlaneU - aDelta);
+        }
+        if (aPlaneU + aDelta > 0.0 && aPlaneU + aDelta < 1.0)
+        {
+          aSamples.push_back(aPlaneU + aDelta);
+        }
+      }
+      std::sort(aSamples.begin(), aSamples.end());
+      for (std::size_t anIndex = 1; anIndex < aSamples.size(); ++anIndex)
+      {
+        double aLo = aSamples[anIndex - 1], aHi = aSamples[anIndex];
+        if (aClearance(aT, aLo) <= 0.0 || aClearance(aT, aHi) > 0.0)
+        {
+          continue;
+        }
+        for (int aStepIndex = 0; aStepIndex < 38; ++aStepIndex)
+        {
+          const double aMid = (aLo + aHi) / 2.0;
+          if (aClearance(aT, aMid) > 0.0)
+          {
+            aLo = aMid;
+          }
           else
-            hi = mid;
+          {
+            aHi = aMid;
+          }
         }
-        const double u = (lo + hi) / 2.0;
-        if (std::abs(clearance(t, u)) < 1e-8 && std::abs(u - sharedU) < bestDistance)
+        const double aU = (aLo + aHi) / 2.0;
+        if (std::abs(aClearance(aT, aU)) < 1e-8 && std::abs(aU - theSharedU) < aBestDistance)
         {
-          bestDistance = std::abs(u - sharedU);
-          bestU        = u;
+          aBestDistance = std::abs(aU - theSharedU);
+          aBestU        = aU;
         }
       }
-      if (bestDistance > 1.0)
-        continue;
-      if (step != 32)
+      if (aBestDistance > 1.0)
       {
-        boundary.emplace_back(bestU, t);
+        continue;
+      }
+      if (aStep != 32)
+      {
+        theBoundary.emplace_back(aBestU, aT);
       }
     }
-    boundary.emplace_back(sharedU, lag);
-    const double zFirst = gp_Vec(base, pose(first, rimLag)).Dot(axis);
-    const double zLast  = gp_Vec(base, pose(first.Translated(chord), rimLag)).Dot(axis);
-    boundary.emplace_back((width - zFirst) / (zLast - zFirst), rimLag);
-    std::sort(boundary.begin(), boundary.end(), [](const gp_Pnt2d& a, const gp_Pnt2d& b) {
-      return a.Y() < b.Y();
-    });
+    theBoundary.emplace_back(theSharedU, theLag);
+    const double aZFirst = gp_Vec(base, pose(theFirst, theRimLag)).Dot(axis);
+    const double aZLast  = gp_Vec(base, pose(theFirst.Translated(theChord), theRimLag)).Dot(axis);
+    theBoundary.emplace_back((width - aZFirst) / (aZLast - aZFirst), theRimLag);
+    std::sort(theBoundary.begin(),
+              theBoundary.end(),
+              [](const gp_Pnt2d& theA, const gp_Pnt2d& theB) { return theA.Y() < theB.Y(); });
   }
 
-  void findCapLateralContact(const gp_Pnt& first,
-                             const gp_Vec& chord,
-                             double        capU,
-                             double        lag,
-                             const gp_Pnt& rimPoint)
+  void findCapLateralContact(const gp_Pnt& theFirst,
+                             const gp_Vec& theChord,
+                             double        theCapU,
+                             double        theLag,
+                             const gp_Pnt& theRimPoint)
   {
     // Match the two generating curves in one wheel frame. Screw symmetry
     // then carries the intersection point along a shared helix.
-    for (int part = 0; part < int(bands.size()); ++part)
+    for (int aPart = 0; aPart < int(bands.size()); ++aPart)
     {
-      if (std::min(std::abs(profile(part, 0.0).z - width), std::abs(profile(part, 1.0).z - width))
+      if (std::min(std::abs(profile(aPart, 0.0).z - width), std::abs(profile(aPart, 1.0).z - width))
           > Precision::Confusion())
-        continue;
-      for (const int branch : {-1, 1})
       {
-        double u = capU, q = lag, v = 0.0;
-        double nearest = 1e100;
-        for (int i = 0; i <= 256; ++i)
+        continue;
+      }
+      for (const int aBranch : {-1, 1})
+      {
+        double aU = theCapU, aQ = theLag, aV = 0.0;
+        double aNearest = 1e100;
+        for (int anIndex = 0; anIndex <= 256; ++anIndex)
         {
-          const double station  = i / 256.0;
-          const double distance = contact(part, 0.0, 1.0, branch, station).SquareDistance(rimPoint);
-          if (distance < nearest)
+          const double aStation = anIndex / 256.0;
+          const double aDistance =
+            contact(aPart, 0.0, 1.0, aBranch, aStation).SquareDistance(theRimPoint);
+          if (aDistance < aNearest)
           {
-            nearest = distance;
-            v       = station;
+            aNearest = aDistance;
+            aV       = aStation;
           }
         }
-        v = std::clamp(v, 1e-5, 1.0 - 1e-5);
-        for (int i = 0; i < 32; ++i)
+        aV = std::clamp(aV, 1e-5, 1.0 - 1e-5);
+        for (int anIndex = 0; anIndex < 32; ++anIndex)
         {
-          const auto   source  = moving(first.Translated(u * chord), q);
-          const gp_Pnt partner = contact(part, 0.0, 1.0, branch, v);
-          const gp_Vec error(source.point, partner);
-          if (error.Magnitude() < 1e-9)
+          const auto   aSource  = moving(theFirst.Translated(aU * theChord), aQ);
+          const gp_Pnt aPartner = contact(aPart, 0.0, 1.0, aBranch, aV);
+          const gp_Vec anError(aSource.point, aPartner);
+          if (anError.Magnitude() < 1e-9)
           {
-            const double eased = 0.5 * (1.0 - std::cos(THE_PI * v));
-            if (discriminant(part, eased) < 0.0)
+            const double anEased = 0.5 * (1.0 - std::cos(THE_PI * aV));
+            if (discriminant(aPart, anEased) < 0.0)
+            {
               break;
-            capJoins.push_back({u, q, v, part, branch, {}, {}, lag});
-            checkInitialTrim(first, chord, u, q, lag, part, capJoins.back().initialBoundary);
+            }
+            capJoins.push_back({aU, aQ, aV, aPart, aBranch, {}, {}, theLag});
+            checkInitialTrim(theFirst,
+                             theChord,
+                             aU,
+                             aQ,
+                             theLag,
+                             aPart,
+                             capJoins.back().initialBoundary);
             checkFinalTrim(capJoins.back());
             break;
           }
-          const double step = 1e-6;
-          const double left = std::max(0.0, v - step), right = std::min(1.0, v + step);
-          const gp_Vec dv =
-            gp_Vec(contact(part, 0.0, 1.0, branch, right), contact(part, 0.0, 1.0, branch, left))
-            / (right - left);
-          const gp_Vec du          = chord.Rotated(rotation, q);
-          const auto&  dq          = source.derivative;
-          const double determinant = du.Dot(dq.Crossed(dv));
-          if (std::abs(determinant) < 1e-15)
-            break;
-          const double deltaU   = error.Dot(dq.Crossed(dv)) / determinant;
-          const double deltaQ   = du.Dot(error.Crossed(dv)) / determinant;
-          const double deltaV   = du.Dot(dq.Crossed(error)) / determinant;
-          bool         advanced = false;
-          for (double scale = 1.0; scale >= 1.0 / 1024.0; scale *= 0.5)
+          const double aStep = 1e-6;
+          const double aLeft = std::max(0.0, aV - aStep), aRight = std::min(1.0, aV + aStep);
+          const gp_Vec aDv          = gp_Vec(contact(aPart, 0.0, 1.0, aBranch, aRight),
+                                             contact(aPart, 0.0, 1.0, aBranch, aLeft))
+                                      / (aRight - aLeft);
+          const gp_Vec aDu          = theChord.Rotated(rotation, aQ);
+          const auto&  aDq          = aSource.derivative;
+          const double aDeterminant = aDu.Dot(aDq.Crossed(aDv));
+          if (std::abs(aDeterminant) < 1e-15)
           {
-            const double nextU = u + scale * deltaU, nextQ = q + scale * deltaQ;
-            const double nextV = v + scale * deltaV;
-            if (nextU < 0.0 || nextU > 1.0 || nextV < 0.0 || nextV > 1.0 || std::abs(nextQ) >= angle
-                || std::abs(nextQ) < 1e-4)
-              continue;
-            const auto p = pose(first.Translated(nextU * chord), nextQ);
-            if (p.SquareDistance(contact(part, 0.0, 1.0, branch, nextV)) >= error.SquareMagnitude())
-              continue;
-            u        = nextU;
-            q        = nextQ;
-            v        = nextV;
-            advanced = true;
             break;
           }
-          if (!advanced)
+          const double aDeltaU    = anError.Dot(aDq.Crossed(aDv)) / aDeterminant;
+          const double aDeltaQ    = aDu.Dot(anError.Crossed(aDv)) / aDeterminant;
+          const double aDeltaV    = aDu.Dot(aDq.Crossed(anError)) / aDeterminant;
+          bool         anAdvanced = false;
+          for (int aStepIndex = 0; aStepIndex <= 10; ++aStepIndex)
+          {
+            const double aScale = std::ldexp(1.0, -aStepIndex);
+            const double aNextU = aU + aScale * aDeltaU, aNextQ = aQ + aScale * aDeltaQ;
+            const double aNextV = aV + aScale * aDeltaV;
+            if (aNextU < 0.0 || aNextU > 1.0 || aNextV < 0.0 || aNextV > 1.0
+                || std::abs(aNextQ) >= angle || std::abs(aNextQ) < 1e-4)
+            {
+              continue;
+            }
+            const auto aP = pose(theFirst.Translated(aNextU * theChord), aNextQ);
+            if (aP.SquareDistance(contact(aPart, 0.0, 1.0, aBranch, aNextV))
+                >= anError.SquareMagnitude())
+            {
+              continue;
+            }
+            aU         = aNextU;
+            aQ         = aNextQ;
+            aV         = aNextV;
+            anAdvanced = true;
             break;
+          }
+          if (!anAdvanced)
+          {
+            break;
+          }
         }
       }
     }
   }
 
-  void findCapContacts(const gp_Pnt& first, const gp_Pnt& last, const gp_Pnt& center, double rim)
+  void findCapContacts(const gp_Pnt& theFirst,
+                       const gp_Pnt& theLast,
+                       const gp_Pnt& theCenter,
+                       double        theRim)
   {
-    const gp_Vec chord(first, last);
-    const auto   planeIntersection = [&](double relative) {
-      const double a = gp_Vec(center, pose(first, relative)).Dot(axis);
-      const double b = gp_Vec(center, pose(last, relative)).Dot(axis);
-      return a / (a - b);
+    const gp_Vec aChord(theFirst, theLast);
+    const auto   aPlaneIntersection = [&](double theRelative) {
+      const double anA = gp_Vec(theCenter, pose(theFirst, theRelative)).Dot(axis);
+      const double aB  = gp_Vec(theCenter, pose(theLast, theRelative)).Dot(axis);
+      return anA / (anA - aB);
     };
-    const auto residual = [&](double relative) {
-      const double u = planeIntersection(relative);
-      return pose(first.Translated(u * chord), relative).Distance(center) - rim;
+    const auto aResidual = [&](double theRelative) {
+      const double aU = aPlaneIntersection(theRelative);
+      return pose(theFirst.Translated(aU * aChord), theRelative).Distance(theCenter) - theRim;
     };
-    constexpr int stations = 2048;
-    for (int i = 2; i <= stations; ++i)
+    constexpr int aStations = 2048;
+    for (int anIndex = 2; anIndex <= aStations; ++anIndex)
     {
-      double       lo = angle * (i - 1) / stations, hi = angle * i / stations;
-      const double previous = residual(lo), current = residual(hi);
-      if (!std::isfinite(previous) || !std::isfinite(current)
-          || (previous < 0.0) == (current < 0.0))
-        continue;
-      for (int k = 0; k < 48; ++k)
+      double       aLo = angle * (anIndex - 1) / aStations, aHi = angle * anIndex / aStations;
+      const double aPrevious = aResidual(aLo), aCurrent = aResidual(aHi);
+      if (!std::isfinite(aPrevious) || !std::isfinite(aCurrent)
+          || (aPrevious < 0.0) == (aCurrent < 0.0))
       {
-        const double mid = (lo + hi) / 2.0;
-        if ((previous < 0.0) == (residual(mid) < 0.0))
-          lo = mid;
-        else
-          hi = mid;
-      }
-      const double relative = (lo + hi) / 2.0;
-      const double u        = planeIntersection(relative);
-      if (!(u >= 0.0 && u <= 1.0) || std::abs(residual(relative)) > 1e-8)
         continue;
-      findCapLateralContact(first, chord, u, relative, pose(first.Translated(u * chord), relative));
+      }
+      for (int aStepIndex = 0; aStepIndex < 48; ++aStepIndex)
+      {
+        const double aMid = (aLo + aHi) / 2.0;
+        if ((aPrevious < 0.0) == (aResidual(aMid) < 0.0))
+        {
+          aLo = aMid;
+        }
+        else
+        {
+          aHi = aMid;
+        }
+      }
+      const double aRelative = (aLo + aHi) / 2.0;
+      const double aU        = aPlaneIntersection(aRelative);
+      if (!(aU >= 0.0 && aU <= 1.0) || std::abs(aResidual(aRelative)) > 1e-8)
+      {
+        continue;
+      }
+      findCapLateralContact(theFirst,
+                            aChord,
+                            aU,
+                            aRelative,
+                            pose(theFirst.Translated(aU * aChord), aRelative));
     }
   }
 
-  void addCap(BRepBuilderAPI_Sewing& sewing, bool front)
+  void addCap(BRepBuilderAPI_Sewing& theSewing, bool theFront)
   {
-    const double          z         = front ? width : 0.0;
-    const double          radius    = front ? frontFaceRadius : backFaceRadius;
-    const ContactEquation e         = equation({z, radius, 1.0, 0.0});
-    const double          amplitude = std::hypot(e.a, e.b);
-    const bool            mixed     = std::abs(e.c) < amplitude;
-    const double          phase     = std::atan2(e.b, e.a);
-    const double          half      = mixed ? std::acos(-e.c / amplitude) : THE_PI;
-    const double          first     = phase - half;
-    const double          last      = phase + half;
-    const gp_Pnt          center    = base.Translated(z * axis);
-    const auto            point     = [&](double phi) {
-      return center.Translated(radius * (std::cos(phi) * radialX + std::sin(phi) * radialY));
+    const double          aZ          = theFront ? width : 0.0;
+    const double          aRadius     = theFront ? frontFaceRadius : backFaceRadius;
+    const ContactEquation anE         = equation({aZ, aRadius, 1.0, 0.0});
+    const double          anAmplitude = std::hypot(anE.a, anE.b);
+    const bool            aMixed      = std::abs(anE.c) < anAmplitude;
+    const double          aPhase      = std::atan2(anE.b, anE.a);
+    const double          aHalf       = aMixed ? std::acos(-anE.c / anAmplitude) : THE_PI;
+    const double          aFirst      = aPhase - aHalf;
+    const double          aLast       = aPhase + aHalf;
+    const gp_Pnt          aCenter     = base.Translated(aZ * axis);
+    const auto            aPoint      = [&](double thePhi) {
+      return aCenter.Translated(aRadius
+                                * (std::cos(thePhi) * radialX + std::sin(thePhi) * radialY));
     };
-    for (const bool atEnd : {false, true})
+    for (const bool anAtEnd : {false, true})
     {
-      const bool positive = atEnd == front;
-      if (!mixed && positive != (e.c > 0.0))
-        continue;
-      const double            t = atEnd ? angle : 0.0;
-      const gp_Circ           circle(gp_Ax2(pose(center, t),
-                                            gp_Dir(axis.Rotated(rotation, t)),
-                                            gp_Dir(radialX.Rotated(rotation, t))),
-                                     radius);
-      BRepBuilderAPI_MakeWire wire;
-      if (mixed)
+      const bool aPositive = anAtEnd == theFront;
+      if (!aMixed && aPositive != (anE.c > 0.0))
       {
-        const double            a = positive ? first : last;
-        const double            b = positive ? last : first + 2.0 * THE_PI;
-        BRepBuilderAPI_MakeEdge arc(circle, a, b);
-        BRepBuilderAPI_MakeEdge chord(pose(point(b), t), pose(point(a), t));
-        wire.Add(arc.Edge());
-        wire.Add(chord.Edge());
+        continue;
+      }
+      const double            aT = anAtEnd ? angle : 0.0;
+      const gp_Circ           aCircle(gp_Ax2(pose(aCenter, aT),
+                                             gp_Dir(axis.Rotated(rotation, aT)),
+                                             gp_Dir(radialX.Rotated(rotation, aT))),
+                                      aRadius);
+      BRepBuilderAPI_MakeWire aWire;
+      if (aMixed)
+      {
+        const double            anA = aPositive ? aFirst : aLast;
+        const double            aB  = aPositive ? aLast : aFirst + 2.0 * THE_PI;
+        BRepBuilderAPI_MakeEdge anArc(aCircle, anA, aB);
+        BRepBuilderAPI_MakeEdge aChord(pose(aPoint(aB), aT), pose(aPoint(anA), aT));
+        aWire.Add(anArc.Edge());
+        aWire.Add(aChord.Edge());
       }
       else
       {
-        BRepBuilderAPI_MakeEdge rim(circle);
-        wire.Add(rim.Edge());
+        BRepBuilderAPI_MakeEdge aRim(aCircle);
+        aWire.Add(aRim.Edge());
       }
-      addPatch(sewing,
-               BRepBuilderAPI_MakeFace(wire.Wire()).Face(),
-               front ? "front cap" : "back cap",
+      addPatch(theSewing,
+               BRepBuilderAPI_MakeFace(aWire.Wire()).Face(),
+               theFront ? "front cap" : "back cap",
                -1,
-               t,
-               t,
-               atEnd);
+               aT,
+               aT,
+               anAtEnd);
     }
-    if (mixed)
+    if (aMixed)
     {
-      const gp_Pnt ends[] = {point(first), point(last)};
-      if (front)
-        findCapContacts(ends[0], ends[1], center, radius);
-      const auto              patch = surface(1.0, 1, 1, angle, timeIntervals, 3, [&](int i) {
-        return hermite(angle, timeIntervals, [&](double t) { return moving(ends[i], t); });
+      const gp_Pnt anEnds[] = {aPoint(aFirst), aPoint(aLast)};
+      if (theFront)
+      {
+        findCapContacts(anEnds[0], anEnds[1], aCenter, aRadius);
+      }
+      const auto              aPatch = surface(1.0, 1, 1, angle, timeIntervals, 3, [&](int theI) {
+        return hermite(angle, timeIntervals, [&](double theT) {
+          return moving(anEnds[theI], theT);
+        });
       });
-      BRepBuilderAPI_MakeFace face(patch, 0.0, 1.0, 0.0, angle, 1.0e-7);
-      if (!face.IsDone() || !BRepCheck_Analyzer(face.Face()).IsValid())
+      BRepBuilderAPI_MakeFace aFace(aPatch, 0.0, 1.0, 0.0, angle, 1.0e-7);
+      if (!aFace.IsDone() || !BRepCheck_Analyzer(aFace.Face()).IsValid())
+      {
         throw Standard_ConstructionError("Local cap trim produced an invalid face");
-      addPatch(sewing, face.Face(), front ? "front chord" : "back chord", -1, 0, angle, 0);
+      }
+      addPatch(theSewing, aFace.Face(), theFront ? "front chord" : "back chord", -1, 0, angle, 0);
     }
   }
 
@@ -405,107 +493,136 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
 
   std::vector<LateralJoin> backJoins;
 
-  void findBackTrimJoins(const TopoDS_Solid& body)
+  void findBackTrimJoins(const TopoDS_Solid& theBody)
   {
     // Removing the axial advance and rotation maps each screw orbit to one
     // point in a plane normal to the screw axis.
-    const BRepSolidSweep::ScrewOrbitCoordinates coordinates(rotation, rise);
-    BRepSolidSweep::OrbitIntersector            occupancy(body, 1.0e-7);
-    const auto                                  point = [&](const InputPatch& p, double u) {
-      return p.part >= 0 ? contact(p.part, p.first, p.last, p.side, u)
-                         : BRep_Tool::Surface(p.face)->Value(u, 0.0);
+    const BRepSolidSweep::ScrewOrbitCoordinates aCoordinates(rotation, rise);
+    BRepSolidSweep::OrbitIntersector            anOccupancy(theBody, 1.0e-7);
+    const auto                                  aPoint = [&](const InputPatch& theP, double theU) {
+      return theP.part >= 0 ? contact(theP.part, theP.first, theP.last, theP.side, theU)
+                            : BRep_Tool::Surface(theP.face)->Value(theU, 0.0);
     };
-    const auto exposed = [&](const InputPatch& patch, double u, double t) {
-      const auto contactPoint = point(patch, u);
-      gp_Vec     normal       = -axis;
-      if (patch.part >= 0)
+    const auto anExposed = [&](const InputPatch& thePatch, double theU, double theT) {
+      const auto aContactPoint = aPoint(thePatch, theU);
+      gp_Vec     aNormal       = -axis;
+      if (thePatch.part >= 0)
       {
-        const double station =
-          patch.first + (patch.last - patch.first) * (0.5 * (1.0 - std::cos(THE_PI * u)));
-        const auto   meridian = profile(patch.part, station);
-        const gp_Vec radial(base.Translated(meridian.z * axis), contactPoint);
-        normal = meridian.nz * axis + meridian.nr * radial.Normalized();
+        const double aStation =
+          thePatch.first
+          + (thePatch.last - thePatch.first) * (0.5 * (1.0 - std::cos(THE_PI * theU)));
+        const auto   aMeridian = profile(thePatch.part, aStation);
+        const gp_Vec aRadial(base.Translated(aMeridian.z * axis), aContactPoint);
+        aNormal = aMeridian.nz * axis + aMeridian.nr * aRadial.Normalized();
       }
-      const auto outside = contactPoint.Translated(2.5e-6 * normal);
-      return occupancy.Occupied(outside, rotation, rise, t - angle, t).empty();
+      const auto anOutside = aContactPoint.Translated(2.5e-6 * aNormal);
+      return anOccupancy.Occupied(anOutside, rotation, rise, theT - angle, theT).empty();
     };
-    constexpr int steps = 128;
+    constexpr int aSteps = 128;
 
     struct Trace
     {
-      const InputPatch*               patch;
-      std::array<gp_Pnt2d, steps + 1> samples;
+      const InputPatch*                patch;
+      std::array<gp_Pnt2d, aSteps + 1> samples;
     };
 
-    std::vector<Trace> traces;
-    for (const auto& patch : inputPatches)
+    std::vector<Trace> aTraces;
+    for (const auto& aPatch : inputPatches)
     {
-      const std::string_view kind = patch.kind;
-      if (kind != "lateral contact" && kind != "back chord")
-        continue;
-      auto& trace = traces.emplace_back(Trace{&patch, {}});
-      for (int i = 0; i <= steps; ++i)
-        trace.samples[i] = coordinates.Key(point(patch, double(i) / steps));
-    }
-    for (std::size_t i = 0; i < traces.size(); ++i)
-    {
-      for (std::size_t j = i; j < traces.size(); ++j)
+      const std::string_view aKind = aPatch.kind;
+      if (aKind != "lateral contact" && aKind != "back chord")
       {
-        const auto& a = traces[i];
-        const auto& b = traces[j];
-        for (int k = 0; k < steps; ++k)
+        continue;
+      }
+      auto& aTrace = aTraces.emplace_back(Trace{&aPatch, {}});
+      for (int anIndex = 0; anIndex <= aSteps; ++anIndex)
+      {
+        aTrace.samples[anIndex] = aCoordinates.Key(aPoint(aPatch, double(anIndex) / aSteps));
+      }
+    }
+    for (std::size_t anIndex = 0; anIndex < aTraces.size(); ++anIndex)
+    {
+      for (std::size_t aSecondIndex = anIndex; aSecondIndex < aTraces.size(); ++aSecondIndex)
+      {
+        const auto& anA = aTraces[anIndex];
+        const auto& aB  = aTraces[aSecondIndex];
+        for (int aStepIndex = 0; aStepIndex < aSteps; ++aStepIndex)
         {
-          const gp_Vec2d da(a.samples[k], a.samples[k + 1]);
-          for (int l = i == j ? k + 2 : 0; l < steps; ++l)
+          const gp_Vec2d aDa(anA.samples[aStepIndex], anA.samples[aStepIndex + 1]);
+          for (int aSegmentIndex = anIndex == aSecondIndex ? aStepIndex + 2 : 0;
+               aSegmentIndex < aSteps;
+               ++aSegmentIndex)
           {
-            const gp_Vec2d db(b.samples[l], b.samples[l + 1]);
-            const double   determinant = da.Crossed(db);
-            if (std::abs(determinant) < 1e-15)
-              continue;
-            const gp_Vec2d delta(a.samples[k], b.samples[l]);
-            const double   ka = delta.Crossed(db) / determinant;
-            const double   kb = delta.Crossed(da) / determinant;
-            if (ka < 0.0 || ka > 1.0 || kb < 0.0 || kb > 1.0)
-              continue;
-            double     u = (k + ka) / steps, v = (l + kb) / steps;
-            const auto fa = [&](double t) { return coordinates.Key(point(*a.patch, t)); };
-            const auto fb = [&](double t) { return coordinates.Key(point(*b.patch, t)); };
-            for (int it = 0; it < 12; ++it)
+            const gp_Vec2d aDb(aB.samples[aSegmentIndex], aB.samples[aSegmentIndex + 1]);
+            const double   aDeterminant = aDa.Crossed(aDb);
+            if (std::abs(aDeterminant) < 1e-15)
             {
-              const gp_Vec2d error(fa(u), fb(v));
-              if (error.Magnitude() < 1e-11)
-                break;
-              constexpr double h = 1e-6;
-              const gp_Vec2d   du(fa(u - h), fa(u + h)), dv(fb(v - h), fb(v + h));
-              const double     d = du.Crossed(dv);
-              if (std::abs(d) < 1e-20)
-                break;
-              u += 2.0 * h * error.Crossed(dv) / d;
-              v += 2.0 * h * error.Crossed(du) / d;
-              if (!(u > 0.0 && u < 1.0 && v > 0.0 && v < 1.0))
-                break;
+              continue;
             }
-            if (!(u > 1e-5 && u < 1.0 - 1e-5 && v > 1e-5 && v < 1.0 - 1e-5))
+            const gp_Vec2d aDelta(anA.samples[aStepIndex], aB.samples[aSegmentIndex]);
+            const double   aKa = aDelta.Crossed(aDb) / aDeterminant;
+            const double   aKb = aDelta.Crossed(aDa) / aDeterminant;
+            if (aKa < 0.0 || aKa > 1.0 || aKb < 0.0 || aKb > 1.0)
+            {
               continue;
-            const auto   p = point(*a.patch, u), q = point(*b.patch, v);
-            const double lag = coordinates.Lag(p, q);
-            if (std::abs(lag) <= 1e-5 || std::abs(lag) >= angle)
-              continue;
-            const double gap = pose(p, lag).Distance(q);
-            if (gap > 1e-8)
-              continue;
-            const double     timeA = (angle + lag) / 2.0;
-            const double     timeB = (angle - lag) / 2.0;
-            constexpr double flank = 0.01;
-            const auto       side  = [&](const InputPatch& patch, double x, double t) {
-              return std::array{exposed(patch, std::max(0.0, x - flank), t) ? 'E' : 'B',
-                                exposed(patch, std::min(1.0, x + flank), t) ? 'E' : 'B'};
+            }
+            double     aU = (aStepIndex + aKa) / aSteps, aV = (aSegmentIndex + aKb) / aSteps;
+            const auto aFa = [&](double theT) {
+              return aCoordinates.Key(aPoint(*anA.patch, theT));
             };
-            const auto sidesA = side(*a.patch, u, timeA), sidesB = side(*b.patch, v, timeB);
-            if (a.patch->part >= 0 && b.patch->part >= 0 && sidesA[0] != sidesA[1]
-                && sidesB[0] != sidesB[1])
+            const auto aFb = [&](double theT) { return aCoordinates.Key(aPoint(*aB.patch, theT)); };
+            for (int anIt = 0; anIt < 12; ++anIt)
+            {
+              const gp_Vec2d anError(aFa(aU), aFb(aV));
+              if (anError.Magnitude() < 1e-11)
+              {
+                break;
+              }
+              constexpr double aH = 1e-6;
+              const gp_Vec2d   aDu(aFa(aU - aH), aFa(aU + aH)), aDv(aFb(aV - aH), aFb(aV + aH));
+              const double     aD = aDu.Crossed(aDv);
+              if (std::abs(aD) < 1e-20)
+              {
+                break;
+              }
+              aU += 2.0 * aH * anError.Crossed(aDv) / aD;
+              aV += 2.0 * aH * anError.Crossed(aDu) / aD;
+              if (!(aU > 0.0 && aU < 1.0 && aV > 0.0 && aV < 1.0))
+              {
+                break;
+              }
+            }
+            if (!(aU > 1e-5 && aU < 1.0 - 1e-5 && aV > 1e-5 && aV < 1.0 - 1e-5))
+            {
+              continue;
+            }
+            const auto   aP = aPoint(*anA.patch, aU), aQ = aPoint(*aB.patch, aV);
+            const double aLag = aCoordinates.Lag(aP, aQ);
+            if (std::abs(aLag) <= 1e-5 || std::abs(aLag) >= angle)
+            {
+              continue;
+            }
+            const double aGap = pose(aP, aLag).Distance(aQ);
+            if (aGap > 1e-8)
+            {
+              continue;
+            }
+            const double     aTimeA = (angle + aLag) / 2.0;
+            const double     aTimeB = (angle - aLag) / 2.0;
+            constexpr double aFlank = 0.01;
+            const auto       aSide  = [&](const InputPatch& thePatch, double theX, double theT) {
+              return std::array{anExposed(thePatch, std::max(0.0, theX - aFlank), theT) ? 'E' : 'B',
+                                anExposed(thePatch, std::min(1.0, theX + aFlank), theT) ? 'E'
+                                                                                        : 'B'};
+            };
+            const auto aSidesA = aSide(*anA.patch, aU, aTimeA),
+                       aSidesB = aSide(*aB.patch, aV, aTimeB);
+            if (anA.patch->part >= 0 && aB.patch->part >= 0 && aSidesA[0] != aSidesA[1]
+                && aSidesB[0] != aSidesB[1])
+            {
               backJoins.push_back(
-                {a.patch, b.patch, u, v, lag, sidesA[0] == 'E', sidesB[0] == 'E'});
+                {anA.patch, aB.patch, aU, aV, aLag, aSidesA[0] == 'E', aSidesB[0] == 'E'});
+            }
           }
         }
       }
@@ -520,240 +637,286 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     double                fixedTime = 0.0;
   };
 
-  EndpointTrace traceEndpoint(const InputPatch& patch,
-                              double            seamU,
-                              bool              keepLow,
-                              double            first,
-                              double            last,
-                              bool              atStart)
+  EndpointTrace traceEndpoint(const InputPatch& thePatch,
+                              double            theSeamU,
+                              bool              theKeepLow,
+                              double            theFirst,
+                              double            theLast,
+                              bool              theAtStart)
   {
-    int           matched  = 0;
-    double        residual = 0.0;
-    double        previous = seamU;
-    EndpointTrace trace;
-    trace.points.emplace_back(seamU, atStart ? last : first);
-    auto&        boundary      = trace.points;
-    const double fixedTime     = atStart ? 0.0 : angle;
-    trace.fixedTime            = fixedTime;
-    const auto inEndpointFrame = [&](double u, double t) {
-      return pose(contact(patch.part, patch.first, patch.last, patch.side, u), t - fixedTime);
+    int           aMatched  = 0;
+    double        aResidual = 0.0;
+    double        aPrevious = theSeamU;
+    EndpointTrace aTrace;
+    aTrace.points.emplace_back(theSeamU, theAtStart ? theLast : theFirst);
+    auto&        aBoundary       = aTrace.points;
+    const double aFixedTime      = theAtStart ? 0.0 : angle;
+    aTrace.fixedTime             = aFixedTime;
+    const auto anInEndpointFrame = [&](double theU, double theT) {
+      return pose(contact(thePatch.part, thePatch.first, thePatch.last, thePatch.side, theU),
+                  theT - aFixedTime);
     };
-    int priorSupport = endpointClearance(inEndpointFrame(seamU, boundary.front().Y())).support;
-    const auto meridianCoordinates = [&](const gp_Pnt2d& uv) {
-      const gp_Vec vector(base, inEndpointFrame(uv.X(), uv.Y()));
-      const double z = vector.Dot(axis);
-      return gp_Pnt2d(z, (vector - z * axis).Magnitude());
+    int aPriorSupport =
+      endpointClearance(anInEndpointFrame(theSeamU, aBoundary.front().Y())).support;
+    const auto aMeridianCoordinates = [&](const gp_Pnt2d& theUv) {
+      const gp_Vec aVector(base, anInEndpointFrame(theUv.X(), theUv.Y()));
+      const double aZ = aVector.Dot(axis);
+      return gp_Pnt2d(aZ, (aVector - aZ * axis).Magnitude());
     };
 
     // Insert the common vertex at the intersection of the moving patch
     // and the circle where the two stationary meridian bands meet.
-    const auto splitAtSupport = [&](int from, int to, const gp_Pnt2d& next) {
-      const auto capPoint = [&](int support) {
-        return support == -1 ? gp_Pnt2d(0.0, backFaceRadius) : gp_Pnt2d(width, frontFaceRadius);
+    const auto aSplitAtSupport = [&](int theFrom, int theTo, const gp_Pnt2d& theNext) {
+      const auto aCapPoint = [&](int theSupport) {
+        return theSupport == -1 ? gp_Pnt2d(0.0, backFaceRadius) : gp_Pnt2d(width, frontFaceRadius);
       };
-      const auto bounds = [&](int support) -> std::array<gp_Pnt2d, 2> {
-        if (support < 0)
-          return {capPoint(support), capPoint(support)};
-        const auto first = profile(support, 0.0), last = profile(support, 1.0);
-        return {gp_Pnt2d(first.z, first.r), gp_Pnt2d(last.z, last.r)};
-      };
-      gp_Pnt2d rim;
-      double   gap = RealLast();
-      for (const auto& a : bounds(from))
-        for (const auto& b : bounds(to))
-          if (a.Distance(b) < gap)
-          {
-            gap = a.Distance(b);
-            rim = a;
-          }
-      if (gap > Precision::Confusion())
-        throw Standard_ConstructionError("Endpoint trim skipped a stationary face");
-
-      const auto previous = boundary.back();
-      gp_Pnt2d   uv((previous.X() + next.X()) * 0.5, (previous.Y() + next.Y()) * 0.5);
-      for (int iteration = 0; iteration < 20; ++iteration)
-      {
-        const auto     point = meridianCoordinates(uv);
-        const gp_Vec2d error(rim, point);
-        if (error.Magnitude() < 1e-10)
+      const auto aBounds = [&](int theSupport) -> std::array<gp_Pnt2d, 2> {
+        if (theSupport < 0)
         {
-          if (uv.Y() < std::min(previous.Y(), next.Y())
-              || uv.Y() > std::max(previous.Y(), next.Y()))
+          return {aCapPoint(theSupport), aCapPoint(theSupport)};
+        }
+        const auto aFirst = profile(theSupport, 0.0), aLast = profile(theSupport, 1.0);
+        return {gp_Pnt2d(aFirst.z, aFirst.r), gp_Pnt2d(aLast.z, aLast.r)};
+      };
+      gp_Pnt2d aRim;
+      double   aGap = RealLast();
+      for (const auto& anA : aBounds(theFrom))
+      {
+        for (const auto& aB : aBounds(theTo))
+        {
+          if (anA.Distance(aB) < aGap)
+          {
+            aGap = anA.Distance(aB);
+            aRim = anA;
+          }
+        }
+      }
+      if (aGap > Precision::Confusion())
+      {
+        throw Standard_ConstructionError("Endpoint trim skipped a stationary face");
+      }
+
+      const auto aPrevious = aBoundary.back();
+      gp_Pnt2d   aUv((aPrevious.X() + theNext.X()) * 0.5, (aPrevious.Y() + theNext.Y()) * 0.5);
+      for (int anIteration = 0; anIteration < 20; ++anIteration)
+      {
+        const auto     aPoint = aMeridianCoordinates(aUv);
+        const gp_Vec2d anError(aRim, aPoint);
+        if (anError.Magnitude() < 1e-10)
+        {
+          if (aUv.Y() < std::min(aPrevious.Y(), theNext.Y())
+              || aUv.Y() > std::max(aPrevious.Y(), theNext.Y()))
+          {
             break;
-          trace.seamVertices.push_back(int(boundary.size()));
-          trace.supports.push_back(from);
-          boundary.push_back(uv);
+          }
+          aTrace.seamVertices.push_back(int(aBoundary.size()));
+          aTrace.supports.push_back(theFrom);
+          aBoundary.push_back(aUv);
           return;
         }
-        const double   h = 1e-6;
-        const gp_Vec2d du(meridianCoordinates(gp_Pnt2d(uv.X() - h, uv.Y())),
-                          meridianCoordinates(gp_Pnt2d(uv.X() + h, uv.Y())));
-        const gp_Vec2d dt(meridianCoordinates(gp_Pnt2d(uv.X(), uv.Y() - h)),
-                          meridianCoordinates(gp_Pnt2d(uv.X(), uv.Y() + h)));
-        const double   determinant = du.Crossed(dt);
-        if (std::abs(determinant) < 1e-20)
+        const double   aH = 1e-6;
+        const gp_Vec2d aDu(aMeridianCoordinates(gp_Pnt2d(aUv.X() - aH, aUv.Y())),
+                           aMeridianCoordinates(gp_Pnt2d(aUv.X() + aH, aUv.Y())));
+        const gp_Vec2d aDt(aMeridianCoordinates(gp_Pnt2d(aUv.X(), aUv.Y() - aH)),
+                           aMeridianCoordinates(gp_Pnt2d(aUv.X(), aUv.Y() + aH)));
+        const double   aDeterminant = aDu.Crossed(aDt);
+        if (std::abs(aDeterminant) < 1e-20)
+        {
           break;
-        uv.SetX(uv.X() - 2.0 * h * error.Crossed(dt) / determinant);
-        uv.SetY(uv.Y() - 2.0 * h * du.Crossed(error) / determinant);
+        }
+        aUv.SetX(aUv.X() - 2.0 * aH * anError.Crossed(aDt) / aDeterminant);
+        aUv.SetY(aUv.Y() - 2.0 * aH * aDu.Crossed(anError) / aDeterminant);
       }
       throw Standard_ConstructionError("Endpoint trim could not intersect stationary face seam");
     };
-    constexpr int timeSteps = 32, stations = 256;
-    for (int step = 1; step <= timeSteps + 1; ++step)
+    constexpr int aTimeSteps = 32, aStations = 256;
+    for (int aStep = 1; aStep <= aTimeSteps + 1; ++aStep)
     {
-      const double fraction = step < timeSteps    ? step / double(timeSteps)
-                              : step == timeSteps ? 0.99
-                                                  : 0.999;
-      const double t =
-        atStart ? last - (last - first) * fraction : first + (last - first) * fraction;
-      const auto clearance = [&](double u) { return endpointClearance(inEndpointFrame(u, t)); };
-      double     next = previous, nearest = 2.0;
-      bool       left = clearance(0.0).distance < 0.0;
-      for (int i = 1; i <= stations; ++i)
+      const double aFraction  = aStep < aTimeSteps    ? aStep / double(aTimeSteps)
+                                : aStep == aTimeSteps ? 0.99
+                                                      : 0.999;
+      const double aT         = theAtStart ? theLast - (theLast - theFirst) * aFraction
+                                           : theFirst + (theLast - theFirst) * aFraction;
+      const auto   aClearance = [&](double theU) {
+        return endpointClearance(anInEndpointFrame(theU, aT));
+      };
+      double aNext = aPrevious, aNearest = 2.0;
+      bool   aLeft = aClearance(0.0).distance < 0.0;
+      for (int anIndex = 1; anIndex <= aStations; ++anIndex)
       {
-        const bool right = clearance(i / double(stations)).distance < 0.0;
-        if (left != right && right == keepLow)
+        const bool aRight = aClearance(anIndex / double(aStations)).distance < 0.0;
+        if (aLeft != aRight && aRight == theKeepLow)
         {
-          double lo = (i - 1.0) / stations, hi = i / double(stations);
-          for (int k = 0; k < 32; ++k)
+          double aLo = (anIndex - 1.0) / aStations, aHi = anIndex / double(aStations);
+          for (int aStepIndex = 0; aStepIndex < 32; ++aStepIndex)
           {
-            const double mid = (lo + hi) / 2.0;
-            if ((clearance(mid).distance < 0.0) == left)
-              lo = mid;
+            const double aMid = (aLo + aHi) / 2.0;
+            if ((aClearance(aMid).distance < 0.0) == aLeft)
+            {
+              aLo = aMid;
+            }
             else
-              hi = mid;
+            {
+              aHi = aMid;
+            }
           }
-          const double u = (lo + hi) / 2.0;
-          if (std::abs(u - previous) < nearest)
+          const double aU = (aLo + aHi) / 2.0;
+          if (std::abs(aU - aPrevious) < aNearest)
           {
-            nearest = std::abs(u - previous);
-            next    = u;
+            aNearest = std::abs(aU - aPrevious);
+            aNext    = aU;
           }
         }
-        left = right;
+        aLeft = aRight;
       }
-      if (nearest < 2.0)
+      if (aNearest < 2.0)
       {
-        previous = next;
-        ++matched;
-        const auto contact = clearance(next);
-        residual           = std::max(residual, std::abs(contact.distance));
-        if (contact.support != priorSupport)
+        aPrevious = aNext;
+        ++aMatched;
+        const auto aContact = aClearance(aNext);
+        aResidual           = std::max(aResidual, std::abs(aContact.distance));
+        if (aContact.support != aPriorSupport)
         {
-          splitAtSupport(priorSupport, contact.support, gp_Pnt2d(next, t));
-          priorSupport = contact.support;
+          aSplitAtSupport(aPriorSupport, aContact.support, gp_Pnt2d(aNext, aT));
+          aPriorSupport = aContact.support;
         }
-        boundary.emplace_back(next, t);
+        aBoundary.emplace_back(aNext, aT);
       }
     }
-    if (matched < timeSteps - 1 || std::min(previous, 1.0 - previous) > 0.1)
-      throw Standard_ConstructionError("Could not follow the back trim to the end of the motion");
-    const double limit = previous < 0.5 ? 0.0 : 1.0;
-    boundary.emplace_back(limit, atStart ? first : last);
-    trace.supports.push_back(priorSupport);
-    if (atStart)
+    if (aMatched < aTimeSteps - 1 || std::min(aPrevious, 1.0 - aPrevious) > 0.1)
     {
-      std::reverse(boundary.begin(), boundary.end());
-      for (auto& index : trace.seamVertices)
-        index = int(boundary.size()) - 1 - index;
-      std::reverse(trace.seamVertices.begin(), trace.seamVertices.end());
-      std::reverse(trace.supports.begin(), trace.supports.end());
+      throw Standard_ConstructionError("Could not follow the back trim to the end of the motion");
     }
-    return trace;
+    const double aLimit = aPrevious < 0.5 ? 0.0 : 1.0;
+    aBoundary.emplace_back(aLimit, theAtStart ? theFirst : theLast);
+    aTrace.supports.push_back(aPriorSupport);
+    if (theAtStart)
+    {
+      std::reverse(aBoundary.begin(), aBoundary.end());
+      for (auto& anIndex : aTrace.seamVertices)
+      {
+        anIndex = int(aBoundary.size()) - 1 - anIndex;
+      }
+      std::reverse(aTrace.seamVertices.begin(), aTrace.seamVertices.end());
+      std::reverse(aTrace.supports.begin(), aTrace.supports.end());
+    }
+    return aTrace;
   }
 
-  occ::handle<Geom2d_BSplineCurve> fitEndpointTrim(const occ::handle<Geom_Surface>& support,
-                                                   const std::vector<gp_Pnt2d>&     boundary,
-                                                   int                              first,
-                                                   int                              last,
-                                                   const occ::handle<Geom_Surface>& stationary,
-                                                   double                           tolerance)
+  occ::handle<Geom2d_BSplineCurve> fitEndpointTrim(const occ::handle<Geom_Surface>& theSupport,
+                                                   const std::vector<gp_Pnt2d>&     theBoundary,
+                                                   int                              theFirst,
+                                                   int                              theLast,
+                                                   const occ::handle<Geom_Surface>& theStationary,
+                                                   double                           theTolerance)
   {
-    std::vector<gp_Pnt2d> samples(boundary.begin() + first, boundary.begin() + last + 1);
-    const auto            plane    = occ::handle<Geom_Plane>::DownCast(stationary);
-    const auto            distance = [&](const gp_Pnt2d& uv) {
-      const gp_Pnt p = support->Value(uv.X(), uv.Y());
-      if (!plane.IsNull())
-        return gp_Vec(plane->Location(), p).Dot(gp_Vec(plane->Axis().Direction()));
+    std::vector<gp_Pnt2d> aSamples(theBoundary.begin() + theFirst,
+                                   theBoundary.begin() + theLast + 1);
+    const auto            aPlane    = occ::handle<Geom_Plane>::DownCast(theStationary);
+    const auto            aDistance = [&](const gp_Pnt2d& theUv) {
+      const gp_Pnt aP = theSupport->Value(theUv.X(), theUv.Y());
+      if (!aPlane.IsNull())
+      {
+        return gp_Vec(aPlane->Location(), aP).Dot(gp_Vec(aPlane->Axis().Direction()));
+      }
 
-      GeomAPI_ProjectPointOnSurf project(p, stationary, 1e-9);
-      if (!project.IsDone() || project.NbPoints() == 0)
+      GeomAPI_ProjectPointOnSurf aProject(aP, theStationary, 1e-9);
+      if (!aProject.IsDone() || aProject.NbPoints() == 0)
+      {
         throw Standard_ConstructionError("Could not locate the stationary surface projection");
-      double u, v;
-      project.LowerDistanceParameters(u, v);
-      gp_Pnt projected;
-      gp_Vec du, dv;
-      stationary->D1(u, v, projected, du, dv);
-      return gp_Vec(projected, p).Dot(du.Crossed(dv).Normalized());
-    };
-    const auto correct = [&](gp_Pnt2d uv) {
-      for (int i = 0; i < 20; ++i)
-      {
-        const double error = distance(uv);
-        if (std::abs(error) <= 0.01 * tolerance)
-          return uv;
-        constexpr double h   = 1e-5;
-        const double     low = std::max(0.0, uv.X() - h), high = std::min(1.0, uv.X() + h);
-        const double     derivative =
-          (distance(gp_Pnt2d(high, uv.Y())) - distance(gp_Pnt2d(low, uv.Y()))) / (high - low);
-        if (std::abs(derivative) <= Precision::Confusion())
-          break;
-        const double next = std::clamp(uv.X() - error / derivative, 0.0, 1.0);
-        if (next == uv.X())
-          break;
-        uv.SetX(next);
       }
-      return uv;
+      double aU, aV;
+      aProject.LowerDistanceParameters(aU, aV);
+      gp_Pnt aProjected;
+      gp_Vec aDu, aDv;
+      theStationary->D1(aU, aV, aProjected, aDu, aDv);
+      return gp_Vec(aProjected, aP).Dot(aDu.Crossed(aDv).Normalized());
     };
-
-    if (!stationary.IsNull())
-    {
-      for (std::size_t i = 1; i + 1 < samples.size(); ++i)
-        samples[i] = correct(samples[i]);
-    }
-    for (int attempt = 0; attempt < 8; ++attempt)
-    {
-      const int  count = int(samples.size());
-      const auto points =
-        occ::handle<NCollection_HArray1<gp_Pnt2d>>(new NCollection_HArray1<gp_Pnt2d>(1, count));
-      const auto parameters =
-        occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, count));
-      for (int i = 1; i <= count; ++i)
+    const auto aCorrect = [&](gp_Pnt2d theUv) {
+      for (int anIndex = 0; anIndex < 20; ++anIndex)
       {
-        points->SetValue(i, samples[i - 1]);
-        parameters->SetValue(i, samples[i - 1].Y());
-      }
-      Geom2dAPI_Interpolate fit(points, parameters, false, 1e-10);
-      fit.Perform();
-      if (!fit.IsDone())
-        throw Standard_ConstructionError("Could not fit a stationary endpoint intersection");
-      if (stationary.IsNull())
-        return fit.Curve();
-
-      std::vector<gp_Pnt2d> refined;
-      double                worst = 0.0;
-      for (std::size_t i = 1; i < samples.size(); ++i)
-      {
-        refined.push_back(samples[i - 1]);
-        for (int j = 1; j <= 3; ++j)
+        const double anError = aDistance(theUv);
+        if (std::abs(anError) <= 0.01 * theTolerance)
         {
-          const double t     = samples[i - 1].Y() + (samples[i].Y() - samples[i - 1].Y()) * j / 4.0;
-          const auto   point = fit.Curve()->Value(t);
-          const double residual = std::abs(distance(point));
-          if (residual > worst)
+          return theUv;
+        }
+        constexpr double aH = 1e-5;
+        const double aLow = std::max(0.0, theUv.X() - aH), aHigh = std::min(1.0, theUv.X() + aH);
+        const double aDerivative =
+          (aDistance(gp_Pnt2d(aHigh, theUv.Y())) - aDistance(gp_Pnt2d(aLow, theUv.Y())))
+          / (aHigh - aLow);
+        if (std::abs(aDerivative) <= Precision::Confusion())
+        {
+          break;
+        }
+        const double aNext = std::clamp(theUv.X() - anError / aDerivative, 0.0, 1.0);
+        if (aNext == theUv.X())
+        {
+          break;
+        }
+        theUv.SetX(aNext);
+      }
+      return theUv;
+    };
+
+    if (!theStationary.IsNull())
+    {
+      for (std::size_t anIndex = 1; anIndex + 1 < aSamples.size(); ++anIndex)
+      {
+        aSamples[anIndex] = aCorrect(aSamples[anIndex]);
+      }
+    }
+    for (int anAttempt = 0; anAttempt < 8; ++anAttempt)
+    {
+      const int  aCount = int(aSamples.size());
+      const auto aPoints =
+        occ::handle<NCollection_HArray1<gp_Pnt2d>>(new NCollection_HArray1<gp_Pnt2d>(1, aCount));
+      const auto aParameters =
+        occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, aCount));
+      for (int anIndex = 1; anIndex <= aCount; ++anIndex)
+      {
+        aPoints->SetValue(anIndex, aSamples[anIndex - 1]);
+        aParameters->SetValue(anIndex, aSamples[anIndex - 1].Y());
+      }
+      Geom2dAPI_Interpolate aFit(aPoints, aParameters, false, 1e-10);
+      aFit.Perform();
+      if (!aFit.IsDone())
+      {
+        throw Standard_ConstructionError("Could not fit a stationary endpoint intersection");
+      }
+      if (theStationary.IsNull())
+      {
+        return aFit.Curve();
+      }
+
+      std::vector<gp_Pnt2d> aRefined;
+      double                aWorst = 0.0;
+      for (std::size_t anIndex = 1; anIndex < aSamples.size(); ++anIndex)
+      {
+        aRefined.push_back(aSamples[anIndex - 1]);
+        for (int aSecondIndex = 1; aSecondIndex <= 3; ++aSecondIndex)
+        {
+          const double aT =
+            aSamples[anIndex - 1].Y()
+            + (aSamples[anIndex].Y() - aSamples[anIndex - 1].Y()) * aSecondIndex / 4.0;
+          const auto   aPoint    = aFit.Curve()->Value(aT);
+          const double aResidual = std::abs(aDistance(aPoint));
+          if (aResidual > aWorst)
           {
-            worst = residual;
+            aWorst = aResidual;
           }
-          if (residual > 0.2 * tolerance)
-            refined.push_back(correct(gp_Pnt2d(point.X(), t)));
+          if (aResidual > 0.2 * theTolerance)
+          {
+            aRefined.push_back(aCorrect(gp_Pnt2d(aPoint.X(), aT)));
+          }
         }
       }
-      if (worst <= 0.2 * tolerance)
+      if (aWorst <= 0.2 * theTolerance)
       {
-        return fit.Curve();
+        return aFit.Curve();
       }
-      refined.push_back(samples.back());
-      samples = std::move(refined);
+      aRefined.push_back(aSamples.back());
+      aSamples = std::move(aRefined);
     }
     throw Standard_ConstructionError("Endpoint intersection missed the fit tolerance");
   }
@@ -1405,494 +1568,618 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     return result;
   }
 
-  void addPatch(BRepBuilderAPI_Sewing& sewing,
-                const TopoDS_Face&     face,
-                const char*            kind,
-                int                    part,
-                double                 first,
-                double                 last,
-                int                    side)
+  void addPatch(BRepBuilderAPI_Sewing& theSewing,
+                const TopoDS_Face&     theFace,
+                const char*            theKind,
+                int                    thePart,
+                double                 theFirst,
+                double                 theLast,
+                int                    theSide)
   {
-    inputPatches.push_back({face, kind, part, first, last, side});
-    sewing.Add(face);
+    inputPatches.push_back({theFace, theKind, thePart, theFirst, theLast, theSide});
+    theSewing.Add(theFace);
   }
 
-  TopoDS_Solid sewFrontTrim(double tolerance)
+  TopoDS_Solid sewFrontTrim(double theTolerance)
   {
     if (capJoins.size() != 1 || capJoins.front().lag <= 0.0)
-      throw Standard_ConstructionError("Expected one front cap/lateral join with positive lag");
-    const auto&           join      = capJoins.front();
-    const double          station   = 0.5 * (1.0 - std::cos(THE_PI * join.lateralU));
-    const bool            capAtLowU = profile(join.part, 0.0).z > profile(join.part, 1.0).z;
-    BRepBuilderAPI_Sewing trimmed(0.8 * tolerance);
-    std::vector<std::pair<TopoDS_Face, std::string>> trimInputs;
-    TopoDS_Face                                      capStrip, lateralStrip;
-    double                                           maxGap = 0.0;
-    occ::handle<Geom_Surface>                        capSupport, lateralSupport;
-    double                                           lateralU = 0.0;
-    for (const auto& patch : inputPatches)
     {
-      const bool cap     = std::string_view(patch.kind) == "front chord";
-      const bool lateral = std::string_view(patch.kind) == "lateral contact"
-                           && patch.part == join.part && patch.side == join.branch
-                           && station > patch.first && station < patch.last;
-      if (!cap && !lateral)
+      throw Standard_ConstructionError("Expected one front cap/lateral join with positive lag");
+    }
+    const auto&           aJoin      = capJoins.front();
+    const double          aStation   = 0.5 * (1.0 - std::cos(THE_PI * aJoin.lateralU));
+    const bool            aCapAtLowU = profile(aJoin.part, 0.0).z > profile(aJoin.part, 1.0).z;
+    BRepBuilderAPI_Sewing aTrimmed(0.8 * theTolerance);
+    std::vector<std::pair<TopoDS_Face, std::string>> aTrimInputs;
+    TopoDS_Face                                      aCapStrip, aLateralStrip;
+    double                                           aMaxGap = 0.0;
+    occ::handle<Geom_Surface>                        aCapSupport, aLateralSupport;
+    double                                           aLateralU = 0.0;
+    for (const auto& aPatch : inputPatches)
+    {
+      const bool aCap     = std::string_view(aPatch.kind) == "front chord";
+      const bool aLateral = std::string_view(aPatch.kind) == "lateral contact"
+                            && aPatch.part == aJoin.part && aPatch.side == aJoin.branch
+                            && aStation > aPatch.first && aStation < aPatch.last;
+      if (!aCap && !aLateral)
       {
-        trimmed.Add(patch.face);
-        trimInputs.emplace_back(patch.face,
-                                std::string(patch.kind) + " part=" + std::to_string(patch.part)
-                                  + " side=" + std::to_string(patch.side) + " range=["
-                                  + std::to_string(patch.first) + "," + std::to_string(patch.last)
-                                  + "]");
+        aTrimmed.Add(aPatch.face);
+        aTrimInputs.emplace_back(aPatch.face,
+                                 std::string(aPatch.kind) + " part=" + std::to_string(aPatch.part)
+                                   + " side=" + std::to_string(aPatch.side) + " range=["
+                                   + std::to_string(aPatch.first) + ","
+                                   + std::to_string(aPatch.last) + "]");
         continue;
       }
-      const auto support  = BRep_Tool::Surface(patch.face);
-      const auto makePart = [&](double u0, double u1, double t0, double t1) {
-        BRepBuilderAPI_MakeFace face(support, u0, u1, t0, t1, Precision::Confusion());
-        if (!face.IsDone())
-          throw Standard_ConstructionError("Could not build a bounded trim face");
-        trimmed.Add(face.Face());
-        trimInputs.emplace_back(face.Face(), cap ? "trimmed front chord" : "trimmed lateral");
-        return face.Face();
-      };
-      const auto addTransition = [&](const std::vector<gp_Pnt2d>& boundary,
-                                     double                       outerU,
-                                     const char*                  label,
-                                     double                       splitTime = -1.0) {
-        BRepBuilderAPI_MakeWire wire;
-        const auto              addCurve = [&](int a, int b) {
-          const auto points = occ::handle<NCollection_HArray1<gp_Pnt2d>>(
-            new NCollection_HArray1<gp_Pnt2d>(1, b - a + 1));
-          for (int i = a; i <= b; ++i)
-            points->SetValue(i - a + 1, boundary[i]);
-          Geom2dAPI_Interpolate fit(points, false, 1e-10);
-          fit.Perform();
-          wire.Add(BRepBuilderAPI_MakeEdge(fit.Curve(), support).Edge());
-        };
-        const auto addSegment = [&](const gp_Pnt2d& a, const gp_Pnt2d& b) {
-          wire.Add(BRepBuilderAPI_MakeEdge(GC_MakeSegment2d(a, b).Value(), support).Edge());
-        };
-        if (splitTime > 0.0)
+      const auto aSupport  = BRep_Tool::Surface(aPatch.face);
+      const auto aMakePart = [&](double theU0, double theU1, double theT0, double theT1) {
+        BRepBuilderAPI_MakeFace aFace(aSupport, theU0, theU1, theT0, theT1, Precision::Confusion());
+        if (!aFace.IsDone())
         {
-          const auto split = std::find_if(boundary.begin(), boundary.end(), [&](const gp_Pnt2d& p) {
-            return p.Y() == splitTime;
-          });
-          if (split == boundary.begin() || split == boundary.end())
+          throw Standard_ConstructionError("Could not build a bounded trim face");
+        }
+        aTrimmed.Add(aFace.Face());
+        aTrimInputs.emplace_back(aFace.Face(), aCap ? "trimmed front chord" : "trimmed lateral");
+        return aFace.Face();
+      };
+      const auto anAddTransition = [&](const std::vector<gp_Pnt2d>& theBoundary,
+                                       double                       theOuterU,
+                                       const char*                  theLabel,
+                                       double                       theSplitTime = -1.0) {
+        BRepBuilderAPI_MakeWire aWire;
+        const auto              anAddCurve = [&](int theA, int theB) {
+          const auto aPoints = occ::handle<NCollection_HArray1<gp_Pnt2d>>(
+            new NCollection_HArray1<gp_Pnt2d>(1, theB - theA + 1));
+          for (int anIndex = theA; anIndex <= theB; ++anIndex)
+          {
+            aPoints->SetValue(anIndex - theA + 1, theBoundary[anIndex]);
+          }
+          Geom2dAPI_Interpolate aFit(aPoints, false, 1e-10);
+          aFit.Perform();
+          aWire.Add(BRepBuilderAPI_MakeEdge(aFit.Curve(), aSupport).Edge());
+        };
+        const auto anAddSegment = [&](const gp_Pnt2d& theA, const gp_Pnt2d& theB) {
+          aWire.Add(BRepBuilderAPI_MakeEdge(GC_MakeSegment2d(theA, theB).Value(), aSupport).Edge());
+        };
+        if (theSplitTime > 0.0)
+        {
+          const auto aSplit =
+            std::find_if(theBoundary.begin(), theBoundary.end(), [&](const gp_Pnt2d& theP) {
+              return theP.Y() == theSplitTime;
+            });
+          if (aSplit == theBoundary.begin() || aSplit == theBoundary.end())
+          {
             throw Standard_ConstructionError("Cannot locate cap-rim trim vertex");
-          const int index = int(split - boundary.begin());
-          addCurve(0, index);
-          addCurve(index, int(boundary.size()) - 1);
+          }
+          const int anIndex = int(aSplit - theBoundary.begin());
+          anAddCurve(0, anIndex);
+          anAddCurve(anIndex, int(theBoundary.size()) - 1);
         }
         else
-          addCurve(0, int(boundary.size()) - 1);
-        const gp_Pnt2d last(outerU, boundary.back().Y()), first(outerU, boundary.front().Y());
-        addSegment(boundary.back(), last);
-        addSegment(last, first);
-        addSegment(first, boundary.front());
-        if (!wire.IsDone())
+        {
+          anAddCurve(0, int(theBoundary.size()) - 1);
+        }
+        const gp_Pnt2d aLast(theOuterU, theBoundary.back().Y()),
+          aFirst(theOuterU, theBoundary.front().Y());
+        anAddSegment(theBoundary.back(), aLast);
+        anAddSegment(aLast, aFirst);
+        anAddSegment(aFirst, theBoundary.front());
+        if (!aWire.IsDone())
+        {
           throw Standard_ConstructionError("Transition trim wire did not close");
-        BRepBuilderAPI_MakeFace face(support, wire.Wire(), true);
-        if (!face.IsDone() || !BRepLib::BuildCurves3d(face.Face(), 1e-6)
-            || !BRepCheck_Analyzer(face.Face()).IsValid())
+        }
+        BRepBuilderAPI_MakeFace aFace(aSupport, aWire.Wire(), true);
+        if (!aFace.IsDone() || !BRepLib::BuildCurves3d(aFace.Face(), 1e-6)
+            || !BRepCheck_Analyzer(aFace.Face()).IsValid())
+        {
           throw Standard_ConstructionError("Could not build a wheel-pose transition trim face");
-        trimmed.Add(face.Face());
-        trimInputs.emplace_back(face.Face(), label);
+        }
+        aTrimmed.Add(aFace.Face());
+        aTrimInputs.emplace_back(aFace.Face(), theLabel);
       };
-      if (cap)
+      if (aCap)
       {
-        capSupport = support;
-        if (join.initialBoundary.size() != 35)
+        aCapSupport = aSupport;
+        if (aJoin.initialBoundary.size() != 35)
+        {
           throw Standard_ConstructionError("Initial wheel trim curve is incomplete");
-        addTransition(join.initialBoundary, 1.0, "initial-wheel front chord", join.rimLag);
-        capStrip = makePart(join.capU, 1.0, join.lag, angle);
+        }
+        anAddTransition(aJoin.initialBoundary, 1.0, "initial-wheel front chord", aJoin.rimLag);
+        aCapStrip = aMakePart(aJoin.capU, 1.0, aJoin.lag, angle);
       }
       else
       {
-        lateralSupport = support;
-        lateralU = std::acos(1.0 - 2.0 * (station - patch.first) / (patch.last - patch.first)) / THE_PI;
-        lateralStrip =
-          makePart(capAtLowU ? lateralU : 0.0, capAtLowU ? 1.0 : lateralU, 0.0, angle - join.lag);
-        if (join.finalBoundary.size() != 33)
-          throw Standard_ConstructionError("Final wheel trim curve is incomplete");
-        auto boundary = join.finalBoundary;
-        for (auto& sample : boundary)
+        aLateralSupport = aSupport;
+        aLateralU =
+          std::acos(1.0 - 2.0 * (aStation - aPatch.first) / (aPatch.last - aPatch.first)) / THE_PI;
+        aLateralStrip = aMakePart(aCapAtLowU ? aLateralU : 0.0,
+                                  aCapAtLowU ? 1.0 : aLateralU,
+                                  0.0,
+                                  angle - aJoin.lag);
+        if (aJoin.finalBoundary.size() != 33)
         {
-          const double profileStation = 0.5 * (1.0 - std::cos(THE_PI * sample.X()));
-          const double interval       = (profileStation - patch.first) / (patch.last - patch.first);
-          if (interval < 0.0 || interval > 1.0)
-            throw Standard_ConstructionError("Final wheel trim crosses a lateral patch boundary");
-          sample.SetX(std::acos(1.0 - 2.0 * interval) / THE_PI);
+          throw Standard_ConstructionError("Final wheel trim curve is incomplete");
         }
-        addTransition(boundary, capAtLowU ? 1.0 : 0.0, "final-wheel lateral");
+        auto aBoundary = aJoin.finalBoundary;
+        for (auto& aSample : aBoundary)
+        {
+          const double aProfileStation = 0.5 * (1.0 - std::cos(THE_PI * aSample.X()));
+          const double anInterval = (aProfileStation - aPatch.first) / (aPatch.last - aPatch.first);
+          if (anInterval < 0.0 || anInterval > 1.0)
+          {
+            throw Standard_ConstructionError("Final wheel trim crosses a lateral patch boundary");
+          }
+          aSample.SetX(std::acos(1.0 - 2.0 * anInterval) / THE_PI);
+        }
+        anAddTransition(aBoundary, aCapAtLowU ? 1.0 : 0.0, "final-wheel lateral");
       }
     }
-    if (capStrip.IsNull() || lateralStrip.IsNull())
-      throw Standard_ConstructionError("Missing a support face for the front cap trim");
-    for (int i = 0; i <= 128; ++i)
+    if (aCapStrip.IsNull() || aLateralStrip.IsNull())
     {
-      const double t = (angle - join.lag) * i / 128.0;
-      maxGap         = std::max(
-        maxGap,
-        capSupport->Value(join.capU, join.lag + t).Distance(lateralSupport->Value(lateralU, t)));
+      throw Standard_ConstructionError("Missing a support face for the front cap trim");
     }
-    trimmed.Perform();
-    const auto& capImage = trimmed.IsModified(capStrip) ? trimmed.Modified(capStrip) : capStrip;
-    const auto& lateralImage =
-      trimmed.IsModified(lateralStrip) ? trimmed.Modified(lateralStrip) : lateralStrip;
-    int shared = 0;
-    for (TopExp_Explorer first(capImage, TopAbs_EDGE); first.More(); first.Next())
-      for (TopExp_Explorer last(lateralImage, TopAbs_EDGE); last.More(); last.Next())
-        if (first.Current().IsSame(last.Current()))
-          ++shared;
-    if (shared != 1 || maxGap > tolerance)
+    for (int anIndex = 0; anIndex <= 128; ++anIndex)
+    {
+      const double aT = (angle - aJoin.lag) * anIndex / 128.0;
+      aMaxGap         = std::max(aMaxGap,
+                                 aCapSupport->Value(aJoin.capU, aJoin.lag + aT)
+                                   .Distance(aLateralSupport->Value(aLateralU, aT)));
+    }
+    aTrimmed.Perform();
+    const auto& aCapImage =
+      aTrimmed.IsModified(aCapStrip) ? aTrimmed.Modified(aCapStrip) : aCapStrip;
+    const auto& aLateralImage =
+      aTrimmed.IsModified(aLateralStrip) ? aTrimmed.Modified(aLateralStrip) : aLateralStrip;
+    int aShared = 0;
+    for (TopExp_Explorer aFirst(aCapImage, TopAbs_EDGE); aFirst.More(); aFirst.Next())
+    {
+      for (TopExp_Explorer aLast(aLateralImage, TopAbs_EDGE); aLast.More(); aLast.Next())
+      {
+        if (aFirst.Current().IsSame(aLast.Current()))
+        {
+          ++aShared;
+        }
+      }
+    }
+    if (aShared != 1 || aMaxGap > theTolerance)
+    {
       throw Standard_ConstructionError(
         "Front cap and lateral faces did not share the helical trim edge");
-    const auto&                             shell = trimmed.SewedShape();
-    std::array<std::vector<TopoDS_Edge>, 2> endpointLoops;
-    TopoDS_Edge                             oldStartCap, oldStartBand, newStartCap, newStartBand;
-    TopoDS_Face                             startCap, startBand;
-    TopoDS_Shape                            endCapResult, oldEndCap;
-    for (int i = 1; i <= trimmed.NbFreeEdges(); ++i)
+    }
+    const auto&                             aShell = aTrimmed.SewedShape();
+    std::array<std::vector<TopoDS_Edge>, 2> anEndpointLoops;
+    TopoDS_Edge  anOldStartCap, anOldStartBand, aNewStartCap, aNewStartBand;
+    TopoDS_Face  aStartCap, aStartBand;
+    TopoDS_Shape anEndCapResult, anOldEndCap;
+    for (int anIndex = 1; anIndex <= aTrimmed.NbFreeEdges(); ++anIndex)
     {
-      const auto& free = trimmed.FreeEdge(i);
-      double      from, to;
-      const auto  curve = BRep_Tool::Curve(free, from, to);
-      if (!curve.IsNull())
+      const auto& aFree = aTrimmed.FreeEdge(anIndex);
+      double      aFrom, aTo;
+      const auto  aCurve = BRep_Tool::Curve(aFree, aFrom, aTo);
+      if (!aCurve.IsNull())
       {
-        double startPlane = 0.0, endPlane = 0.0;
-        for (int k = 0; k <= 64; ++k)
+        double aStartPlane = 0.0, anEndPlane = 0.0;
+        for (int aStepIndex = 0; aStepIndex <= 64; ++aStepIndex)
         {
-          const auto point = curve->Value(from + (to - from) * k / 64.0);
-          startPlane       = std::max(startPlane, std::abs(gp_Vec(base, point).Dot(axis) - width));
-          endPlane =
-            std::max(endPlane, std::abs(gp_Vec(base, pose(point, -angle)).Dot(axis) - width));
+          const auto aPoint = aCurve->Value(aFrom + (aTo - aFrom) * aStepIndex / 64.0);
+          aStartPlane = std::max(aStartPlane, std::abs(gp_Vec(base, aPoint).Dot(axis) - width));
+          anEndPlane =
+            std::max(anEndPlane, std::abs(gp_Vec(base, pose(aPoint, -angle)).Dot(axis) - width));
         }
-        if (startPlane < tolerance * 0.2)
-          endpointLoops[0].push_back(TopoDS::Edge(free));
-        else if (endPlane < tolerance * 0.2)
-          endpointLoops[1].push_back(TopoDS::Edge(free));
-      }
-      for (const auto& [face, label] : trimInputs)
-      {
-        const auto& image = trimmed.IsModified(face) ? trimmed.Modified(face) : face;
-        for (TopExp_Explorer faces(image, TopAbs_FACE); faces.More(); faces.Next())
+        if (aStartPlane < theTolerance * 0.2)
         {
-          const auto& support = TopoDS::Face(faces.Current());
-          for (TopExp_Explorer edges(support, TopAbs_EDGE); edges.More(); edges.Next())
+          anEndpointLoops[0].push_back(TopoDS::Edge(aFree));
+        }
+        else if (anEndPlane < theTolerance * 0.2)
+        {
+          anEndpointLoops[1].push_back(TopoDS::Edge(aFree));
+        }
+      }
+      for (const auto& [aFace, aLabel] : aTrimInputs)
+      {
+        const auto& anImage = aTrimmed.IsModified(aFace) ? aTrimmed.Modified(aFace) : aFace;
+        for (TopExp_Explorer aFaces(anImage, TopAbs_FACE); aFaces.More(); aFaces.Next())
+        {
+          const auto& aSupport = TopoDS::Face(aFaces.Current());
+          for (TopExp_Explorer anEdges(aSupport, TopAbs_EDGE); anEdges.More(); anEdges.Next())
           {
-            if (!edges.Current().IsSame(free))
+            if (!anEdges.Current().IsSame(aFree))
+            {
               continue;
-            double u0, u1, v0, v1;
-            BRepTools::UVBounds(support, free, u0, u1, v0, v1);
-            if (label.rfind("front cap", 0) == 0 && label.find("side=0") != std::string::npos)
-            {
-              oldStartCap = TopoDS::Edge(free);
-              startCap    = support;
             }
-            if (label.rfind("endpoint band", 0) == 0 && label.find("side=0") != std::string::npos)
+            double aU0, aU1, aV0, aV1;
+            BRepTools::UVBounds(aSupport, aFree, aU0, aU1, aV0, aV1);
+            if (aLabel.rfind("front cap", 0) == 0 && aLabel.find("side=0") != std::string::npos)
             {
-              oldStartBand = TopoDS::Edge(free);
-              startBand    = support;
+              anOldStartCap = TopoDS::Edge(aFree);
+              aStartCap     = aSupport;
             }
-            if (label == "initial-wheel front chord")
+            if (aLabel.rfind("endpoint band", 0) == 0 && aLabel.find("side=0") != std::string::npos)
             {
-              if (v1 <= join.rimLag + Precision::PConfusion())
-                newStartCap = TopoDS::Edge(free);
+              anOldStartBand = TopoDS::Edge(aFree);
+              aStartBand     = aSupport;
+            }
+            if (aLabel == "initial-wheel front chord")
+            {
+              if (aV1 <= aJoin.rimLag + Precision::PConfusion())
+              {
+                aNewStartCap = TopoDS::Edge(aFree);
+              }
               else
-                newStartBand = TopoDS::Edge(free);
+              {
+                aNewStartBand = TopoDS::Edge(aFree);
+              }
             }
           }
         }
       }
     }
-    for (const int end : {0, 1})
+    for (const int anEnd : {0, 1})
     {
-      const auto& loop = endpointLoops[end];
-      if (loop.size() != (end ? 2 : 3))
+      const auto& aLoop = anEndpointLoops[anEnd];
+      if (aLoop.size() != (anEnd ? 2 : 3))
+      {
         continue;
-      const auto cap =
-        std::find_if(inputPatches.begin(), inputPatches.end(), [&](const auto& patch) {
-          return std::string_view(patch.kind) == "front cap" && patch.side == end;
+      }
+      const auto aCap =
+        std::find_if(inputPatches.begin(), inputPatches.end(), [&](const auto& thePatch) {
+          return std::string_view(thePatch.kind) == "front cap" && thePatch.side == anEnd;
         });
-      if (cap == inputPatches.end())
+      if (aCap == inputPatches.end())
+      {
         continue;
-      const BRepAdaptor_Surface support(cap->face);
-      const gp_Pln              plane = support.Plane();
+      }
+      const BRepAdaptor_Surface aSupport(aCap->face);
+      const gp_Pln              aPlane = aSupport.Plane();
       // Intersect the loop with a transverse line midway between its furthest
       // endpoints. Testing the point between the crossings reveals whether
       // this loop needs a cap addition or a cap subtraction.
-      std::vector<gp_Pnt> corners;
-      for (const auto& edge : loop)
+      std::vector<gp_Pnt> aCorners;
+      for (const auto& anEdge : aLoop)
       {
-        double     first, last;
-        const auto curve = BRep_Tool::Curve(edge, first, last);
-        corners.push_back(curve->Value(first));
-        corners.push_back(curve->Value(last));
+        double     aFirst, aLast;
+        const auto aCurve = BRep_Tool::Curve(anEdge, aFirst, aLast);
+        aCorners.push_back(aCurve->Value(aFirst));
+        aCorners.push_back(aCurve->Value(aLast));
       }
-      gp_Pnt a, b;
-      double diameter = 0.0;
-      for (const auto& first : corners)
-        for (const auto& last : corners)
-          if (first.SquareDistance(last) > diameter)
-          {
-            a        = first;
-            b        = last;
-            diameter = first.SquareDistance(last);
-          }
-      const gp_Vec        across(a, b);
-      std::vector<gp_Pnt> crossings;
-      for (const auto& edge : loop)
+      gp_Pnt anA, aB;
+      double aDiameter = 0.0;
+      for (const auto& aFirst : aCorners)
       {
-        double     lo, hi;
-        const auto curve = BRep_Tool::Curve(edge, lo, hi);
-        const auto value = [&](double t) {
-          return gp_Vec(a, curve->Value(t)).Dot(across) - diameter / 2;
-        };
-        const bool sign = value(lo) < 0.0;
-        if (sign == (value(hi) < 0.0))
-          continue;
-        for (int k = 0; k < 40; ++k)
+        for (const auto& aLast : aCorners)
         {
-          const double mid = (lo + hi) / 2.0;
-          if ((value(mid) < 0.0) == sign)
-            lo = mid;
-          else
-            hi = mid;
+          if (aFirst.SquareDistance(aLast) > aDiameter)
+          {
+            anA       = aFirst;
+            aB        = aLast;
+            aDiameter = aFirst.SquareDistance(aLast);
+          }
         }
-        crossings.push_back(curve->Value((lo + hi) / 2.0));
       }
-      if (crossings.size() == 2)
+      const gp_Vec        anAcross(anA, aB);
+      std::vector<gp_Pnt> aCrossings;
+      for (const auto& anEdge : aLoop)
       {
-        const gp_Pnt mid = crossings[0].Translated(0.5 * gp_Vec(crossings[0], crossings[1]));
-        BRepClass_FaceClassifier classify(cap->face, mid, 1e-7);
-        if (end && classify.State() == TopAbs_IN)
+        double     aLo, aHi;
+        const auto aCurve = BRep_Tool::Curve(anEdge, aLo, aHi);
+        const auto aValue = [&](double theT) {
+          return gp_Vec(anA, aCurve->Value(theT)).Dot(anAcross) - aDiameter / 2;
+        };
+        const bool aSign = aValue(aLo) < 0.0;
+        if (aSign == (aValue(aHi) < 0.0))
         {
-          const auto              planeSurface = occ::handle<Geom_Plane>(new Geom_Plane(plane));
-          BRepBuilderAPI_MakeWire wire;
-          for (const auto& edge : loop)
+          continue;
+        }
+        for (int aStepIndex = 0; aStepIndex < 40; ++aStepIndex)
+        {
+          const double aMid = (aLo + aHi) / 2.0;
+          if ((aValue(aMid) < 0.0) == aSign)
           {
-            double     first, last;
-            const auto curve = BRep_Tool::Curve(edge, first, last);
-            const auto projected =
-              GeomProjLib::ProjectOnPlane(curve, planeSurface, plane.Axis().Direction(), true);
-            if (projected.IsNull())
-              throw Standard_ConstructionError("Final cap trim could not be projected");
-            wire.Add(BRepBuilderAPI_MakeEdge(projected, first, last).Edge());
+            aLo = aMid;
           }
-          if (!wire.IsDone())
+          else
+          {
+            aHi = aMid;
+          }
+        }
+        aCrossings.push_back(aCurve->Value((aLo + aHi) / 2.0));
+      }
+      if (aCrossings.size() == 2)
+      {
+        const gp_Pnt aMid = aCrossings[0].Translated(0.5 * gp_Vec(aCrossings[0], aCrossings[1]));
+        BRepClass_FaceClassifier aClassify(aCap->face, aMid, 1e-7);
+        if (anEnd && aClassify.State() == TopAbs_IN)
+        {
+          const auto              aPlaneSurface = occ::handle<Geom_Plane>(new Geom_Plane(aPlane));
+          BRepBuilderAPI_MakeWire aWire;
+          for (const auto& anEdge : aLoop)
+          {
+            double     aFirst, aLast;
+            const auto aCurve = BRep_Tool::Curve(anEdge, aFirst, aLast);
+            const auto aProjected =
+              GeomProjLib::ProjectOnPlane(aCurve, aPlaneSurface, aPlane.Axis().Direction(), true);
+            if (aProjected.IsNull())
+            {
+              throw Standard_ConstructionError("Final cap trim could not be projected");
+            }
+            aWire.Add(BRepBuilderAPI_MakeEdge(aProjected, aFirst, aLast).Edge());
+          }
+          if (!aWire.IsDone())
+          {
             throw Standard_ConstructionError("Final cap trim wire did not close");
-          BRepBuilderAPI_MakeFace region(plane, wire.Wire(), true);
-          if (!region.IsDone() || !BRepCheck_Analyzer(region.Face()).IsValid())
+          }
+          BRepBuilderAPI_MakeFace aRegion(aPlane, aWire.Wire(), true);
+          if (!aRegion.IsDone() || !BRepCheck_Analyzer(aRegion.Face()).IsValid())
+          {
             throw Standard_ConstructionError("Final cap trim region is invalid");
-          const auto& oldEnd =
-            trimmed.IsModified(cap->face) ? trimmed.Modified(cap->face) : cap->face;
-          BRepAlgoAPI_Cut subtract(oldEnd, region.Face());
-          if (subtract.HasErrors() || subtract.Shape().IsNull())
+          }
+          const auto& anOldEnd =
+            aTrimmed.IsModified(aCap->face) ? aTrimmed.Modified(aCap->face) : aCap->face;
+          BRepAlgoAPI_Cut aSubtract(anOldEnd, aRegion.Face());
+          if (aSubtract.HasErrors() || aSubtract.Shape().IsNull())
+          {
             throw Standard_ConstructionError("Final cap trim subtraction failed");
-          oldEndCap    = oldEnd;
-          endCapResult = subtract.Shape();
+          }
+          anOldEndCap    = anOldEnd;
+          anEndCapResult = aSubtract.Shape();
         }
       }
     }
-    if (startCap.IsNull() || startBand.IsNull() || oldStartCap.IsNull() || oldStartBand.IsNull()
-        || newStartCap.IsNull() || newStartBand.IsNull() || oldEndCap.IsNull())
+    if (aStartCap.IsNull() || aStartBand.IsNull() || anOldStartCap.IsNull()
+        || anOldStartBand.IsNull() || aNewStartCap.IsNull() || aNewStartBand.IsNull()
+        || anOldEndCap.IsNull())
+    {
       throw Standard_ConstructionError("Could not identify both start rim trim loops");
-    const auto commonPoint = [](const TopoDS_Edge& a, const TopoDS_Edge& b) {
-      double     a0, a1, b0, b1;
-      const auto ca = BRep_Tool::Curve(a, a0, a1), cb = BRep_Tool::Curve(b, b0, b1);
-      double     distance = 1e100;
-      gp_Pnt     result;
-      for (const double u : {a0, a1})
-        for (const double v : {b0, b1})
-          if (ca->Value(u).SquareDistance(cb->Value(v)) < distance)
-          {
-            result   = ca->Value(u);
-            distance = result.SquareDistance(cb->Value(v));
-          }
-      if (distance > 1e-10)
-        throw Standard_ConstructionError("Start trim curves do not meet at the rim");
-      return result;
-    };
-    const auto oldRim = commonPoint(oldStartCap, oldStartBand);
-    const auto newRim = commonPoint(newStartCap, newStartBand);
-    const auto center = base.Translated(width * axis);
-    const auto radial = [&](const gp_Pnt& point) {
-      const gp_Vec v(center, point);
-      return (v - axis * v.Dot(axis)).Normalized();
-    };
-    const auto    from = radial(oldRim), to = radial(newRim);
-    const double  rimAngle = from.AngleWithRef(to, axis);
-    const gp_Circ circle(gp_Ax2(center, gp_Dir(axis), gp_Dir(from)), frontFaceRadius);
-    const auto    rim =
-      BRepBuilderAPI_MakeEdge(circle, std::min(0.0, rimAngle), std::max(0.0, rimAngle)).Edge();
-    const auto subtractStart = [&](const TopoDS_Face& face,
-                                   const TopoDS_Edge& oldEdge,
-                                   const TopoDS_Edge& newEdge) {
-      const auto              support = BRep_Tool::Surface(face);
-      BRepBuilderAPI_MakeWire wire;
-      for (const auto& edge : {oldEdge, newEdge, rim})
+    }
+    const auto aCommonPoint = [](const TopoDS_Edge& theA, const TopoDS_Edge& theB) {
+      double     a0, a1, aB0, aB1;
+      const auto aCa = BRep_Tool::Curve(theA, a0, a1), aCb = BRep_Tool::Curve(theB, aB0, aB1);
+      double     aDistance = 1e100;
+      gp_Pnt     aResult;
+      for (const double aU : {a0, a1})
       {
-        double     first, last, fitTolerance = 1e-6;
-        const auto curve     = BRep_Tool::Curve(edge, first, last);
-        auto       projected = edge.IsSame(oldEdge)
-                                 ? BRep_Tool::CurveOnSurface(edge, face, first, last)
-                                 : GeomProjLib::Curve2d(curve, first, last, support, fitTolerance);
-        if (projected.IsNull())
+        for (const double aV : {aB0, aB1})
         {
-          constexpr int samples = 25;
-          const auto    points  = occ::handle<NCollection_HArray1<gp_Pnt2d>>(
-            new NCollection_HArray1<gp_Pnt2d>(1, samples));
-          const auto parameters =
-            occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, samples));
-          double u0, u1, v0, v1;
-          BRepTools::UVBounds(face, u0, u1, v0, v1);
-          fitTolerance = 0.0;
-          for (int i = 1; i <= samples; ++i)
+          if (aCa->Value(aU).SquareDistance(aCb->Value(aV)) < aDistance)
           {
-            const double t = first + (last - first) * (i - 1.0) / (samples - 1.0);
-            GeomAPI_ProjectPointOnSurf
-              project(curve->Value(t), support, u0 - 0.01, u1 + 0.01, v0 - 0.01, v1 + 0.01, 1e-9);
-            if (!project.NbPoints())
-              throw Standard_ConstructionError("Cannot project a rounded-rim trim sample");
-            double u, v;
-            project.LowerDistanceParameters(u, v);
-            points->SetValue(i, gp_Pnt2d(u, v));
-            parameters->SetValue(i, t);
-            fitTolerance = std::max(fitTolerance, project.LowerDistance());
+            aResult   = aCa->Value(aU);
+            aDistance = aResult.SquareDistance(aCb->Value(aV));
           }
-          Geom2dAPI_Interpolate interpolate(points, parameters, false, 1e-10);
-          interpolate.Perform();
-          projected = interpolate.Curve();
         }
-        if (fitTolerance > 1e-5)
+      }
+      if (aDistance > 1e-10)
+      {
+        throw Standard_ConstructionError("Start trim curves do not meet at the rim");
+      }
+      return aResult;
+    };
+    const auto anOldRim = aCommonPoint(anOldStartCap, anOldStartBand);
+    const auto aNewRim  = aCommonPoint(aNewStartCap, aNewStartBand);
+    const auto aCenter  = base.Translated(width * axis);
+    const auto aRadial  = [&](const gp_Pnt& thePoint) {
+      const gp_Vec aV(aCenter, thePoint);
+      return (aV - axis * aV.Dot(axis)).Normalized();
+    };
+    const auto    aFrom = aRadial(anOldRim), aTo = aRadial(aNewRim);
+    const double  aRimAngle = aFrom.AngleWithRef(aTo, axis);
+    const gp_Circ aCircle(gp_Ax2(aCenter, gp_Dir(axis), gp_Dir(aFrom)), frontFaceRadius);
+    const auto    aRim =
+      BRepBuilderAPI_MakeEdge(aCircle, std::min(0.0, aRimAngle), std::max(0.0, aRimAngle)).Edge();
+    const auto aSubtractStart = [&](const TopoDS_Face& theFace,
+                                    const TopoDS_Edge& theOldEdge,
+                                    const TopoDS_Edge& theNewEdge) {
+      const auto              aSupport = BRep_Tool::Surface(theFace);
+      BRepBuilderAPI_MakeWire aWire;
+      for (const auto& anEdge : {theOldEdge, theNewEdge, aRim})
+      {
+        double     aFirst, aLast, aFitTolerance = 1e-6;
+        const auto aCurve = BRep_Tool::Curve(anEdge, aFirst, aLast);
+        auto aProjected = anEdge.IsSame(theOldEdge)
+                            ? BRep_Tool::CurveOnSurface(anEdge, theFace, aFirst, aLast)
+                            : GeomProjLib::Curve2d(aCurve, aFirst, aLast, aSupport, aFitTolerance);
+        if (aProjected.IsNull())
+        {
+          constexpr int aSamples = 25;
+          const auto    aPoints  = occ::handle<NCollection_HArray1<gp_Pnt2d>>(
+            new NCollection_HArray1<gp_Pnt2d>(1, aSamples));
+          const auto aParameters =
+            occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, aSamples));
+          double aU0, aU1, aV0, aV1;
+          BRepTools::UVBounds(theFace, aU0, aU1, aV0, aV1);
+          aFitTolerance = 0.0;
+          for (int anIndex = 1; anIndex <= aSamples; ++anIndex)
+          {
+            const double aT = aFirst + (aLast - aFirst) * (anIndex - 1.0) / (aSamples - 1.0);
+            GeomAPI_ProjectPointOnSurf aProject(aCurve->Value(aT),
+                                                aSupport,
+                                                aU0 - 0.01,
+                                                aU1 + 0.01,
+                                                aV0 - 0.01,
+                                                aV1 + 0.01,
+                                                1e-9);
+            if (!aProject.NbPoints())
+            {
+              throw Standard_ConstructionError("Cannot project a rounded-rim trim sample");
+            }
+            double aU, aV;
+            aProject.LowerDistanceParameters(aU, aV);
+            aPoints->SetValue(anIndex, gp_Pnt2d(aU, aV));
+            aParameters->SetValue(anIndex, aT);
+            aFitTolerance = std::max(aFitTolerance, aProject.LowerDistance());
+          }
+          Geom2dAPI_Interpolate anInterpolate(aPoints, aParameters, false, 1e-10);
+          anInterpolate.Perform();
+          aProjected = anInterpolate.Curve();
+        }
+        if (aFitTolerance > 1e-5)
         {
           throw Standard_ConstructionError("Start rim trim could not be projected");
         }
-        const auto projectedEdge = BRepBuilderAPI_MakeEdge(projected, support, first, last).Edge();
-        BRep_Builder builder;
-        for (TopExp_Explorer vertices(projectedEdge, TopAbs_VERTEX); vertices.More();
-             vertices.Next())
-          builder.UpdateVertex(TopoDS::Vertex(vertices.Current()), tolerance * 0.1);
-        wire.Add(projectedEdge);
-        if (!wire.IsDone())
+        const auto aProjectedEdge =
+          BRepBuilderAPI_MakeEdge(aProjected, aSupport, aFirst, aLast).Edge();
+        BRep_Builder aBuilder;
+        for (TopExp_Explorer aVertices(aProjectedEdge, TopAbs_VERTEX); aVertices.More();
+             aVertices.Next())
+        {
+          aBuilder.UpdateVertex(TopoDS::Vertex(aVertices.Current()), theTolerance * 0.1);
+        }
+        aWire.Add(aProjectedEdge);
+        if (!aWire.IsDone())
+        {
           throw Standard_ConstructionError("Projected start trim edge did not join");
+        }
       }
-      if (!wire.IsDone())
+      if (!aWire.IsDone())
+      {
         throw Standard_ConstructionError("Start cap or rounded-band trim loop did not close");
-      BRepBuilderAPI_MakeFace region(support, wire.Wire(), true);
-      if (!region.IsDone() || !BRepLib::BuildCurves3d(region.Face(), 1e-6))
+      }
+      BRepBuilderAPI_MakeFace aRegion(aSupport, aWire.Wire(), true);
+      if (!aRegion.IsDone() || !BRepLib::BuildCurves3d(aRegion.Face(), 1e-6))
+      {
         throw Standard_ConstructionError(
           "Start cap or rounded-band cutter could not build 3D curves");
-      if (!BRepCheck_Analyzer(region.Face()).IsValid())
+      }
+      if (!BRepCheck_Analyzer(aRegion.Face()).IsValid())
+      {
         throw Standard_ConstructionError("Start cap or rounded-band cutter is invalid");
-      BRepAlgoAPI_Cut cut(face, region.Face());
-      if (cut.HasErrors() || cut.Shape().IsNull())
+      }
+      BRepAlgoAPI_Cut aCut(theFace, aRegion.Face());
+      if (aCut.HasErrors() || aCut.Shape().IsNull())
+      {
         throw Standard_ConstructionError("Start cap or rounded-band subtraction failed");
-      return cut.Shape();
+      }
+      return aCut.Shape();
     };
-    const auto            capResult  = subtractStart(startCap, oldStartCap, newStartCap);
-    const auto            bandResult = subtractStart(startBand, oldStartBand, newStartBand);
-    BRepBuilderAPI_Sewing closed(0.8 * tolerance);
-    for (TopExp_Explorer faces(shell, TopAbs_FACE); faces.More(); faces.Next())
-      if (!faces.Current().IsSame(startCap) && !faces.Current().IsSame(startBand)
-          && !faces.Current().IsSame(oldEndCap))
-        closed.Add(faces.Current());
-    for (const auto& replacement : {capResult, bandResult, endCapResult})
-      for (TopExp_Explorer faces(replacement, TopAbs_FACE); faces.More(); faces.Next())
-        closed.Add(faces.Current());
-    closed.Perform();
-    const auto& result = closed.SewedShape();
-    if (!result.IsNull() && result.ShapeType() == TopAbs_SHELL && closed.NbFreeEdges() == 0
-        && closed.NbMultipleEdges() == 0)
+    const auto            aCapResult  = aSubtractStart(aStartCap, anOldStartCap, aNewStartCap);
+    const auto            aBandResult = aSubtractStart(aStartBand, anOldStartBand, aNewStartBand);
+    BRepBuilderAPI_Sewing aClosed(0.8 * theTolerance);
+    for (TopExp_Explorer aFaces(aShell, TopAbs_FACE); aFaces.More(); aFaces.Next())
     {
-      auto       solid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(result)).Solid();
-      const bool valid = BRepLib::OrientClosedSolid(solid) && BRepCheck_Analyzer(solid).IsValid();
-      if (valid)
-        return solid;
+      if (!aFaces.Current().IsSame(aStartCap) && !aFaces.Current().IsSame(aStartBand)
+          && !aFaces.Current().IsSame(anOldEndCap))
+      {
+        aClosed.Add(aFaces.Current());
+      }
+    }
+    for (const auto& aReplacement : {aCapResult, aBandResult, anEndCapResult})
+    {
+      for (TopExp_Explorer aFaces(aReplacement, TopAbs_FACE); aFaces.More(); aFaces.Next())
+      {
+        aClosed.Add(aFaces.Current());
+      }
+    }
+    aClosed.Perform();
+    const auto& aResult = aClosed.SewedShape();
+    if (!aResult.IsNull() && aResult.ShapeType() == TopAbs_SHELL && aClosed.NbFreeEdges() == 0
+        && aClosed.NbMultipleEdges() == 0)
+    {
+      auto       aSolid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(aResult)).Solid();
+      const bool aValid =
+        BRepLib::OrientClosedSolid(aSolid) && BRepCheck_Analyzer(aSolid).IsValid();
+      if (aValid)
+      {
+        return aSolid;
+      }
     }
     throw Standard_ConstructionError("Front cap trim did not close as a valid solid");
   }
 
-  void addInterval(BRepBuilderAPI_Sewing& sewing,
-                   int                    part,
-                   double                 a,
-                   double                 b,
-                   int&                   count,
-                   double&                worst)
+  void addInterval(BRepBuilderAPI_Sewing& theSewing,
+                   int                    thePart,
+                   double                 theA,
+                   double                 theB,
+                   int&                   theCount,
+                   double&                theWorst)
   {
-    for (int branch : {-1, 1})
+    for (int aBranch : {-1, 1})
     {
-      const auto pointAt = [&](double u) { return contact(part, a, b, branch, u); };
-      const auto uPoles  = hermite(1.0, THE_PROFILE_INTERVALS, [&](double u) {
-        const double delta = 1e-4;
-        const double lo = std::max(0.0, u - delta), hi = std::min(1.0, u + delta);
-        return Sample{pointAt(u), gp_Vec(pointAt(lo), pointAt(hi)) / (hi - lo)};
+      const auto aPointAt = [&](double theU) {
+        return contact(thePart, theA, theB, aBranch, theU);
+      };
+      const auto aUPoles = hermite(1.0, THE_PROFILE_INTERVALS, [&](double theU) {
+        const double aDelta = 1e-4;
+        const double aLo = std::max(0.0, theU - aDelta), aHi = std::min(1.0, theU + aDelta);
+        return Sample{aPointAt(theU), gp_Vec(aPointAt(aLo), aPointAt(aHi)) / (aHi - aLo)};
       });
-      const auto patch   = surface(1.0, THE_PROFILE_INTERVALS, 3, angle, timeIntervals, 3, [&](int i) {
-        return hermite(angle, timeIntervals, [&](double t) { return moving(uPoles[i], t); });
-      });
-      BRepBuilderAPI_MakeFace face(patch, 1.0e-7);
-      if (!face.IsDone() || !BRepCheck_Analyzer(face.Face()).IsValid())
-        throw Standard_ConstructionError("Could not build a valid wheel envelope patch");
-      addPatch(sewing, face.Face(), "lateral contact", part, a, b, branch);
-      ++count;
-      for (int i = 0; i < 3 * THE_PROFILE_INTERVALS; ++i)
+      const auto aPatch =
+        surface(1.0, THE_PROFILE_INTERVALS, 3, angle, timeIntervals, 3, [&](int theI) {
+          return hermite(angle, timeIntervals, [&](double theT) {
+            return moving(aUPoles[theI], theT);
+          });
+        });
+      BRepBuilderAPI_MakeFace aFace(aPatch, 1.0e-7);
+      if (!aFace.IsDone() || !BRepCheck_Analyzer(aFace.Face()).IsValid())
       {
-        const double u = (i + 0.5) / (3.0 * THE_PROFILE_INTERVALS);
-        for (int j = 0; j < timeIntervals; ++j)
+        throw Standard_ConstructionError("Could not build a valid wheel envelope patch");
+      }
+      addPatch(theSewing, aFace.Face(), "lateral contact", thePart, theA, theB, aBranch);
+      ++theCount;
+      for (int anIndex = 0; anIndex < 3 * THE_PROFILE_INTERVALS; ++anIndex)
+      {
+        const double aU = (anIndex + 0.5) / (3.0 * THE_PROFILE_INTERVALS);
+        for (int aSecondIndex = 0; aSecondIndex < timeIntervals; ++aSecondIndex)
         {
-          const double t       = angle * (j + 0.5) / timeIntervals;
-          const double anError = pose(pointAt(u), t).Distance(patch->Value(u, t));
+          const double aT      = angle * (aSecondIndex + 0.5) / timeIntervals;
+          const double anError = pose(aPointAt(aU), aT).Distance(aPatch->Value(aU, aT));
           if (!std::isfinite(anError))
           {
             throw Standard_ConstructionError("Non-finite screw envelope fit residual");
           }
-          worst = std::max(worst, anError);
+          theWorst = std::max(theWorst, anError);
         }
       }
     }
   }
 
-  void addEndpointPatch(BRepBuilderAPI_Sewing& sewing,
-                        int                    part,
-                        double                 a,
-                        double                 b,
-                        bool                   last,
-                        bool                   hasContact)
+  void addEndpointPatch(BRepBuilderAPI_Sewing& theSewing,
+                        int                    thePart,
+                        double                 theA,
+                        double                 theB,
+                        bool                   theLast,
+                        bool                   theHasContact)
   {
-    PatchCollector collector(Precision::Confusion());
-    addEndpointBand(collector, part, a, b, last, hasContact);
-    for (int i = 1; i <= collector.Count(); ++i)
-      addPatch(sewing, TopoDS::Face(collector.Input(i)), "endpoint band", part, a, b, last);
+    PatchCollector aCollector(Precision::Confusion());
+    addEndpointBand(aCollector, thePart, theA, theB, theLast, theHasContact);
+    for (int anIndex = 1; anIndex <= aCollector.Count(); ++anIndex)
+    {
+      addPatch(theSewing,
+               TopoDS::Face(aCollector.Input(anIndex)),
+               "endpoint band",
+               thePart,
+               theA,
+               theB,
+               theLast);
+    }
   }
 
-  TopoDS_Solid buildTrimmed(const TopoDS_Solid&          body,
-                            double                       tolerance,
+  TopoDS_Solid buildTrimmed(const TopoDS_Solid&          theBody,
+                            double                       theTolerance,
                             const Message_ProgressRange& theRange)
   {
     Message_ProgressScope aProgress(theRange, "Trim screw envelope", int(bands.size()) + 3);
-    BRepBuilderAPI_Sewing sewing(0.8 * tolerance);
-    int                   count = 0;
-    double                worst = 0.0;
-    for (int part = 0; part < static_cast<int>(bands.size()); ++part)
+    BRepBuilderAPI_Sewing aSewing(0.8 * theTolerance);
+    int                   aCount = 0;
+    double                aWorst = 0.0;
+    for (int aPart = 0; aPart < static_cast<int>(bands.size()); ++aPart)
     {
       if (!aProgress.More())
       {
         return {};
       }
-      const std::vector<double> boundaries = ContactBoundaries(part);
-      for (std::size_t i = 1; i < boundaries.size(); ++i)
+      const std::vector<double> aBoundaries = ContactBoundaries(aPart);
+      for (std::size_t anIndex = 1; anIndex < aBoundaries.size(); ++anIndex)
       {
-        const double a = boundaries[i - 1], b = boundaries[i], mid = 0.5 * (a + b);
-        if (discriminant(part, mid) > 0.0)
+        const double anA = aBoundaries[anIndex - 1], aB = aBoundaries[anIndex],
+                     aMid = 0.5 * (anA + aB);
+        if (discriminant(aPart, aMid) > 0.0)
         {
-          addInterval(sewing, part, a, b, count, worst);
-          addEndpointPatch(sewing, part, a, b, false, true);
-          addEndpointPatch(sewing, part, a, b, true, true);
+          addInterval(aSewing, aPart, anA, aB, aCount, aWorst);
+          addEndpointPatch(aSewing, aPart, anA, aB, false, true);
+          addEndpointPatch(aSewing, aPart, anA, aB, true, true);
         }
         else
         {
-          addEndpointPatch(sewing, part, a, b, equation(profile(part, mid)).c > 0.0, false);
+          addEndpointPatch(aSewing, aPart, anA, aB, equation(profile(aPart, aMid)).c > 0.0, false);
         }
       }
       aProgress.Next();
@@ -1901,26 +2188,26 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     {
       return {};
     }
-    if (count == 0 || worst > tolerance)
+    if (aCount == 0 || aWorst > theTolerance)
     {
       throw Standard_ConstructionError("Screw envelope missed the sampled fit tolerance");
     }
 
-    addCap(sewing, false);
-    addCap(sewing, true);
-    findBackTrimJoins(body);
+    addCap(aSewing, false);
+    addCap(aSewing, true);
+    findBackTrimJoins(theBody);
     aProgress.Next();
     if (!aProgress.More())
     {
       return {};
     }
-    const TopoDS_Solid aFrontTrimmed = sewFrontTrim(tolerance);
+    const TopoDS_Solid aFrontTrimmed = sewFrontTrim(theTolerance);
     aProgress.Next();
     if (!aProgress.More())
     {
       return {};
     }
-    const TopoDS_Solid aResult = checkBackTrim(aFrontTrimmed, tolerance, body);
+    const TopoDS_Solid aResult = checkBackTrim(aFrontTrimmed, theTolerance, theBody);
     return aProgress.More() ? aResult : TopoDS_Solid();
   }
 };

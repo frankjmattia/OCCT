@@ -921,272 +921,329 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     throw Standard_ConstructionError("Endpoint intersection missed the fit tolerance");
   }
 
-  TopoDS_Solid checkBackTrim(const TopoDS_Solid& frontTrimmed,
-                             double              tolerance,
-                             const TopoDS_Solid& body)
+  TopoDS_Solid checkBackTrim(const TopoDS_Solid& theFrontTrimmed,
+                             double              theTolerance,
+                             const TopoDS_Solid& theBody)
   {
     if (backJoins.size() != 1)
+    {
       throw Standard_ConstructionError("Expected one exposed lateral join near the back cap");
-    const auto& join   = backJoins.front();
-    const auto  first  = BRep_Tool::Surface(join.first->face);
-    const auto  second = BRep_Tool::Surface(join.second->face);
-    const auto  backChord =
-      std::find_if(inputPatches.begin(), inputPatches.end(), [](const auto& p) {
-        return std::string_view(p.kind) == "back chord";
+    }
+    const auto& aJoin   = backJoins.front();
+    const auto  aFirst  = BRep_Tool::Surface(aJoin.first->face);
+    const auto  aSecond = BRep_Tool::Surface(aJoin.second->face);
+    const auto  aBackChord =
+      std::find_if(inputPatches.begin(), inputPatches.end(), [](const auto& theP) {
+        return std::string_view(theP.kind) == "back chord";
       });
-    if (backChord == inputPatches.end())
+    if (aBackChord == inputPatches.end())
+    {
       throw Standard_ConstructionError("Missing back cap chord");
-    const auto   buried = BRep_Tool::Surface(backChord->face);
-    const double start = std::max(0.0, join.lag), end = std::min(angle, angle + join.lag);
+    }
+    const auto   aBuried = BRep_Tool::Surface(aBackChord->face);
+    const double aStart = std::max(0.0, aJoin.lag), anEnd = std::min(angle, angle + aJoin.lag);
     // Outside the common helical span, the competing pose is constrained by
     // the finite motion. Check its stationary wheel surface before fitting a
     // continuation of the trim.
-    EndpointTrace initial, final;
-    if (join.lag > 0.0)
+    EndpointTrace anInitial, aFinal;
+    if (aJoin.lag > 0.0)
     {
-      initial = traceEndpoint(*join.first, join.u, join.keepLowFirst, 0.0, start, true);
-      final = traceEndpoint(*join.second, join.v, join.keepLowSecond, end - join.lag, angle, false);
+      anInitial = traceEndpoint(*aJoin.first, aJoin.u, aJoin.keepLowFirst, 0.0, aStart, true);
+      aFinal =
+        traceEndpoint(*aJoin.second, aJoin.v, aJoin.keepLowSecond, anEnd - aJoin.lag, angle, false);
     }
     else
     {
-      initial =
-        traceEndpoint(*join.second, join.v, join.keepLowSecond, 0.0, start - join.lag, true);
-      final = traceEndpoint(*join.first, join.u, join.keepLowFirst, end, angle, false);
+      anInitial =
+        traceEndpoint(*aJoin.second, aJoin.v, aJoin.keepLowSecond, 0.0, aStart - aJoin.lag, true);
+      aFinal = traceEndpoint(*aJoin.first, aJoin.u, aJoin.keepLowFirst, anEnd, angle, false);
     }
-    BRepBuilderAPI_Sewing sewing(0.8 * tolerance);
-    TopoDS_Face           firstStrip, secondStrip;
-    for (TopExp_Explorer faces(frontTrimmed, TopAbs_FACE); faces.More(); faces.Next())
+    BRepBuilderAPI_Sewing aSewing(0.8 * theTolerance);
+    TopoDS_Face           aFirstStrip, aSecondStrip;
+    for (TopExp_Explorer aFaces(theFrontTrimmed, TopAbs_FACE); aFaces.More(); aFaces.Next())
     {
-      const auto& face    = TopoDS::Face(faces.Current());
-      const auto  support = BRep_Tool::Surface(face);
-      if (support == buried)
-        continue;
-      if (support != first && support != second)
+      const auto& aFace    = TopoDS::Face(aFaces.Current());
+      const auto  aSupport = BRep_Tool::Surface(aFace);
+      if (aSupport == aBuried)
       {
-        sewing.Add(face);
         continue;
       }
-      const bool   onFirst = support == first;
-      const double t0      = onFirst ? start : start - join.lag;
-      const double t1      = onFirst ? end : end - join.lag;
-      const double u       = onFirst ? join.u : join.v;
-      const bool   low     = onFirst ? join.keepLowFirst : join.keepLowSecond;
-      const auto   add     = [&](double u0, double u1, double v0, double v1) {
-        BRepBuilderAPI_MakeFace trimmed(support, u0, u1, v0, v1, Precision::Confusion());
-        if (!trimmed.IsDone())
+      if (aSupport != aFirst && aSupport != aSecond)
+      {
+        aSewing.Add(aFace);
+        continue;
+      }
+      const bool   anOnFirst = aSupport == aFirst;
+      const double aT0       = anOnFirst ? aStart : aStart - aJoin.lag;
+      const double aT1       = anOnFirst ? anEnd : anEnd - aJoin.lag;
+      const double aU        = anOnFirst ? aJoin.u : aJoin.v;
+      const bool   aLow      = anOnFirst ? aJoin.keepLowFirst : aJoin.keepLowSecond;
+      const auto   anAdd     = [&](double theU0, double theU1, double theV0, double theV1) {
+        BRepBuilderAPI_MakeFace aTrimmed(aSupport,
+                                         theU0,
+                                         theU1,
+                                         theV0,
+                                         theV1,
+                                         Precision::Confusion());
+        if (!aTrimmed.IsDone())
+        {
           throw Standard_ConstructionError("Could not bound a back trim face");
-        sewing.Add(trimmed.Face());
-        return trimmed.Face();
+        }
+        aSewing.Add(aTrimmed.Face());
+        return aTrimmed.Face();
       };
-      const auto addEndpoint = [&](const EndpointTrace& trace) {
-        const auto&             boundary = trace.points;
-        BRepBuilderAPI_MakeWire wire;
-        int                     segmentIndex = 0;
-        const auto              addTrimEdge  = [&](int first, int last) {
-          const int                 owner = trace.supports.at(segmentIndex++);
-          occ::handle<Geom_Surface> trimSurface;
+      const auto anAddEndpoint = [&](const EndpointTrace& theTrace) {
+        const auto&             aBoundary = theTrace.points;
+        BRepBuilderAPI_MakeWire aWire;
+        int                     aSegmentIndex = 0;
+        const auto              anAddTrimEdge = [&](int theFirst, int theLast) {
+          const int                 anOwner = theTrace.supports.at(aSegmentIndex++);
+          occ::handle<Geom_Surface> aTrimSurface;
           // Curved segments with an interior trace already carry enough
           // constrained samples. A rim segment with only two endpoints
           // needs samples along the actual surface intersection.
-          if (owner < 0 || last - first <= 2)
+          if (anOwner < 0 || theLast - theFirst <= 2)
           {
-            for (const auto& fixed : inputPatches)
+            for (const auto& aFixed : inputPatches)
             {
-              const bool             sameEndpoint = (fixed.side != 0) == (trace.fixedTime != 0.0);
-              const std::string_view kind(fixed.kind);
-              const bool sameFace = owner >= 0 ? kind == "endpoint band" && fixed.part == owner
-                                               : kind == (owner == -1 ? "back cap" : "front cap");
-              if (sameEndpoint && sameFace)
+              const bool aSameEndpoint = (aFixed.side != 0) == (theTrace.fixedTime != 0.0);
+              const std::string_view aKind(aFixed.kind);
+              const bool aSameFace = anOwner >= 0
+                                       ? aKind == "endpoint band" && aFixed.part == anOwner
+                                       : aKind == (anOwner == -1 ? "back cap" : "front cap");
+              if (aSameEndpoint && aSameFace)
               {
-                trimSurface = BRep_Tool::Surface(fixed.face);
+                aTrimSurface = BRep_Tool::Surface(aFixed.face);
                 break;
               }
             }
           }
-          const auto fitted =
-            fitEndpointTrim(support, boundary, first, last, trimSurface, tolerance);
-          const TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(fitted, support).Edge();
-          if (!BRepLib::BuildCurve3d(edge, 0.1 * tolerance))
-            throw Standard_ConstructionError("Could not build a 3D endpoint trim edge");
-          for (const auto& fixed : inputPatches)
+          const auto aFitted =
+            fitEndpointTrim(aSupport, aBoundary, theFirst, theLast, aTrimSurface, theTolerance);
+          const TopoDS_Edge anEdge = BRepBuilderAPI_MakeEdge(aFitted, aSupport).Edge();
+          if (!BRepLib::BuildCurve3d(anEdge, 0.1 * theTolerance))
           {
-            const std::string_view kind         = fixed.kind;
-            const bool             sameEndpoint = (fixed.side != 0) == (trace.fixedTime != 0.0);
-            const bool sameFace = owner >= 0 ? kind == "endpoint band" && fixed.part == owner
-                                             : kind == (owner == -1 ? "back cap" : "front cap");
-            if (!sameEndpoint || !sameFace)
-              continue;
-            const auto stationary = BRep_Tool::Surface(fixed.face);
-            double     from, to;
-            const auto curve               = BRep_Tool::Curve(edge, from, to);
-            double     projectionTolerance = 0.0;
-            const auto plane               = occ::handle<Geom_Plane>::DownCast(stationary);
-            auto pcurve = plane.IsNull()
-                            ? GeomProjLib::Curve2d(curve, from, to, stationary, projectionTolerance)
-                            : GeomAPI::To2d(curve, plane->Pln());
-            const auto checkProjection = [&](const occ::handle<Geom2d_Curve>& projected) {
-              if (projected.IsNull())
-                return RealLast();
-              double residual = 0.0;
-              for (int i = 0; i <= 64; ++i)
-              {
-                const double   t = from + (to - from) * i / 64.0;
-                const gp_Pnt2d p = projected->Value(t);
-                residual =
-                  std::max(residual, stationary->Value(p.X(), p.Y()).Distance(curve->Value(t)));
-              }
-              return residual;
-            };
-            double residual = checkProjection(pcurve);
-            if (residual > 0.5 * tolerance && plane.IsNull())
+            throw Standard_ConstructionError("Could not build a 3D endpoint trim edge");
+          }
+          for (const auto& aFixed : inputPatches)
+          {
+            const std::string_view aKind = aFixed.kind;
+            const bool aSameEndpoint     = (aFixed.side != 0) == (theTrace.fixedTime != 0.0);
+            const bool aSameFace         = anOwner >= 0
+                                             ? aKind == "endpoint band" && aFixed.part == anOwner
+                                             : aKind == (anOwner == -1 ? "back cap" : "front cap");
+            if (!aSameEndpoint || !aSameFace)
             {
-              constexpr int count  = 17;
-              const auto    points = occ::handle<NCollection_HArray1<gp_Pnt2d>>(
-                new NCollection_HArray1<gp_Pnt2d>(1, count));
-              const auto parameters =
-                occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, count));
-              bool complete = true;
-              for (int i = 1; i <= count; ++i)
+              continue;
+            }
+            const auto aStationary = BRep_Tool::Surface(aFixed.face);
+            double     aFrom, aTo;
+            const auto aCurve               = BRep_Tool::Curve(anEdge, aFrom, aTo);
+            double     aProjectionTolerance = 0.0;
+            const auto aPlane               = occ::handle<Geom_Plane>::DownCast(aStationary);
+            auto       aPcurve =
+              aPlane.IsNull()
+                ? GeomProjLib::Curve2d(aCurve, aFrom, aTo, aStationary, aProjectionTolerance)
+                : GeomAPI::To2d(aCurve, aPlane->Pln());
+            const auto aCheckProjection = [&](const occ::handle<Geom2d_Curve>& theProjected) {
+              if (theProjected.IsNull())
               {
-                const double               t = from + (to - from) * (i - 1) / (count - 1.0);
-                GeomAPI_ProjectPointOnSurf project(curve->Value(t), stationary, 1e-9);
-                if (!project.IsDone() || project.NbPoints() == 0)
+                return RealLast();
+              }
+              double aResidual = 0.0;
+              for (int anIndex = 0; anIndex <= 64; ++anIndex)
+              {
+                const double   aT = aFrom + (aTo - aFrom) * anIndex / 64.0;
+                const gp_Pnt2d aP = theProjected->Value(aT);
+                aResidual =
+                  std::max(aResidual,
+                           aStationary->Value(aP.X(), aP.Y()).Distance(aCurve->Value(aT)));
+              }
+              return aResidual;
+            };
+            double aResidual = aCheckProjection(aPcurve);
+            if (aResidual > 0.5 * theTolerance && aPlane.IsNull())
+            {
+              constexpr int aCount  = 17;
+              const auto    aPoints = occ::handle<NCollection_HArray1<gp_Pnt2d>>(
+                new NCollection_HArray1<gp_Pnt2d>(1, aCount));
+              const auto aParameters = occ::handle<NCollection_HArray1<double>>(
+                new NCollection_HArray1<double>(1, aCount));
+              bool aComplete = true;
+              for (int anIndex = 1; anIndex <= aCount; ++anIndex)
+              {
+                const double aT = aFrom + (aTo - aFrom) * (anIndex - 1) / (aCount - 1.0);
+                GeomAPI_ProjectPointOnSurf aProject(aCurve->Value(aT), aStationary, 1e-9);
+                if (!aProject.IsDone() || aProject.NbPoints() == 0)
                 {
-                  complete = false;
+                  aComplete = false;
                   break;
                 }
-                double u, v;
-                project.LowerDistanceParameters(u, v);
-                if (i > 1 && stationary->IsUPeriodic())
+                double aU, aV;
+                aProject.LowerDistanceParameters(aU, aV);
+                if (anIndex > 1 && aStationary->IsUPeriodic())
                 {
-                  const double period = stationary->UPeriod();
-                  u += period * std::round((points->Value(i - 1).X() - u) / period);
+                  const double aPeriod = aStationary->UPeriod();
+                  aU += aPeriod * std::round((aPoints->Value(anIndex - 1).X() - aU) / aPeriod);
                 }
-                points->SetValue(i, gp_Pnt2d(u, v));
-                parameters->SetValue(i, t);
+                aPoints->SetValue(anIndex, gp_Pnt2d(aU, aV));
+                aParameters->SetValue(anIndex, aT);
               }
-              if (complete)
+              if (aComplete)
               {
-                Geom2dAPI_Interpolate fit(points, parameters, false, 1e-10);
-                fit.Perform();
-                if (fit.IsDone())
+                Geom2dAPI_Interpolate aFit(aPoints, aParameters, false, 1e-10);
+                aFit.Perform();
+                if (aFit.IsDone())
                 {
-                  const double fittedResidual = checkProjection(fit.Curve());
-                  if (fittedResidual < residual)
+                  const double aFittedResidual = aCheckProjection(aFit.Curve());
+                  if (aFittedResidual < aResidual)
                   {
-                    residual = fittedResidual;
-                    pcurve   = fit.Curve();
+                    aResidual = aFittedResidual;
+                    aPcurve   = aFit.Curve();
                   }
                 }
               }
             }
-            if (residual > 0.5 * tolerance)
+            if (aResidual > 0.5 * theTolerance)
             {
               continue;
             }
-            BRep_Builder builder;
-            builder.UpdateEdge(edge,
-                               pcurve,
-                               fixed.face,
-                               std::max(residual, Precision::Confusion()));
-            builder.Range(edge, fixed.face, from, to);
+            BRep_Builder aBuilder;
+            aBuilder.UpdateEdge(anEdge,
+                                aPcurve,
+                                aFixed.face,
+                                std::max(aResidual, Precision::Confusion()));
+            aBuilder.Range(anEdge, aFixed.face, aFrom, aTo);
           }
-          wire.Add(edge);
+          aWire.Add(anEdge);
         };
-        int first = 0;
-        for (const int last : trace.seamVertices)
+        int aFirst = 0;
+        for (const int aLast : theTrace.seamVertices)
         {
-          addTrimEdge(first, last);
-          first = last;
+          anAddTrimEdge(aFirst, aLast);
+          aFirst = aLast;
         }
-        addTrimEdge(first, int(boundary.size()) - 1);
-        const double   outer = low ? 0.0 : 1.0;
-        const gp_Pnt2d last(outer, boundary.back().Y()), firstPoint(outer, boundary.front().Y());
-        const auto     segment = [&](const gp_Pnt2d& a, const gp_Pnt2d& b) {
-          if (a.Distance(b) > Precision::PConfusion())
-            wire.Add(BRepBuilderAPI_MakeEdge(GC_MakeSegment2d(a, b).Value(), support).Edge());
+        anAddTrimEdge(aFirst, int(aBoundary.size()) - 1);
+        const double   anOuter = aLow ? 0.0 : 1.0;
+        const gp_Pnt2d aLast(anOuter, aBoundary.back().Y()),
+          aFirstPoint(anOuter, aBoundary.front().Y());
+        const auto aSegment = [&](const gp_Pnt2d& theA, const gp_Pnt2d& theB) {
+          if (theA.Distance(theB) > Precision::PConfusion())
+          {
+            aWire.Add(
+              BRepBuilderAPI_MakeEdge(GC_MakeSegment2d(theA, theB).Value(), aSupport).Edge());
+          }
         };
-        segment(boundary.back(), last);
-        segment(last, firstPoint);
-        segment(firstPoint, boundary.front());
-        BRepBuilderAPI_MakeFace trimmed(support, wire.Wire(), true);
-        if (!trimmed.IsDone() || !BRepLib::BuildCurves3d(trimmed.Face(), 1e-6)
-            || !BRepCheck_Analyzer(trimmed.Face()).IsValid())
+        aSegment(aBoundary.back(), aLast);
+        aSegment(aLast, aFirstPoint);
+        aSegment(aFirstPoint, aBoundary.front());
+        BRepBuilderAPI_MakeFace aTrimmed(aSupport, aWire.Wire(), true);
+        if (!aTrimmed.IsDone() || !BRepLib::BuildCurves3d(aTrimmed.Face(), 1e-6)
+            || !BRepCheck_Analyzer(aTrimmed.Face()).IsValid())
+        {
           throw Standard_ConstructionError("Could not build a finite-motion back trim face");
-        sewing.Add(trimmed.Face());
+        }
+        aSewing.Add(aTrimmed.Face());
       };
-      if (t0 > Precision::Confusion())
-        addEndpoint(initial);
-      if (angle - t1 > Precision::Confusion())
-        addEndpoint(final);
-      (onFirst ? firstStrip : secondStrip) = add(low ? 0.0 : u, low ? u : 1.0, t0, t1);
+      if (aT0 > Precision::Confusion())
+      {
+        anAddEndpoint(anInitial);
+      }
+      if (angle - aT1 > Precision::Confusion())
+      {
+        anAddEndpoint(aFinal);
+      }
+      (anOnFirst ? aFirstStrip : aSecondStrip) = anAdd(aLow ? 0.0 : aU, aLow ? aU : 1.0, aT0, aT1);
     }
-    if (firstStrip.IsNull() || secondStrip.IsNull())
+    if (aFirstStrip.IsNull() || aSecondStrip.IsNull())
+    {
       throw Standard_ConstructionError("Back trim support faces could not be recovered");
-    sewing.Perform();
-    const auto& a = sewing.IsModified(firstStrip) ? sewing.Modified(firstStrip) : firstStrip;
-    const auto& b = sewing.IsModified(secondStrip) ? sewing.Modified(secondStrip) : secondStrip;
-    int         shared = 0;
-    for (TopExp_Explorer ea(a, TopAbs_EDGE); ea.More(); ea.Next())
-      for (TopExp_Explorer eb(b, TopAbs_EDGE); eb.More(); eb.Next())
-        shared += ea.Current().IsSame(eb.Current());
-    if (shared != 1)
+    }
+    aSewing.Perform();
+    const auto& anA = aSewing.IsModified(aFirstStrip) ? aSewing.Modified(aFirstStrip) : aFirstStrip;
+    const auto& aB =
+      aSewing.IsModified(aSecondStrip) ? aSewing.Modified(aSecondStrip) : aSecondStrip;
+    int aShared = 0;
+    for (TopExp_Explorer anEa(anA, TopAbs_EDGE); anEa.More(); anEa.Next())
+    {
+      for (TopExp_Explorer anEb(aB, TopAbs_EDGE); anEb.More(); anEb.Next())
+      {
+        aShared += anEa.Current().IsSame(anEb.Current());
+      }
+    }
+    if (aShared != 1)
+    {
       throw Standard_ConstructionError(
         "The exposed lateral faces did not share their back trim edge");
-    TopoDS_Shape             shell = sewing.SewedShape();
-    std::vector<TopoDS_Edge> freeEdges;
-    const auto               hasOnlyLateralSupports = [](const EndpointTrace& trace) {
-      return std::all_of(trace.supports.begin(), trace.supports.end(), [](int part) {
-        return part >= 0;
+    }
+    TopoDS_Shape             aShell = aSewing.SewedShape();
+    std::vector<TopoDS_Edge> aFreeEdges;
+    const auto               hasOnlyLateralSupports = [](const EndpointTrace& theTrace) {
+      return std::all_of(theTrace.supports.begin(), theTrace.supports.end(), [](int thePart) {
+        return thePart >= 0;
       });
     };
-    const bool multiband = hasOnlyLateralSupports(initial) && hasOnlyLateralSupports(final);
-    if (multiband)
+    const bool aMultiband = hasOnlyLateralSupports(anInitial) && hasOnlyLateralSupports(aFinal);
+    if (aMultiband)
     {
-      BRepSolidSweep::OrbitIntersector oracle(body, 1e-7);
-      const auto                       original = sewing.SewedShape();
-      BRepBuilderAPI_Sewing            exterior(0.8 * tolerance);
-      for (TopExp_Explorer ex(original, TopAbs_FACE); ex.More(); ex.Next())
+      BRepSolidSweep::OrbitIntersector anOracle(theBody, 1e-7);
+      const auto                       anOriginal = aSewing.SewedShape();
+      BRepBuilderAPI_Sewing            anExterior(0.8 * theTolerance);
+      for (TopExp_Explorer anExplorer(anOriginal, TopAbs_FACE); anExplorer.More();
+           anExplorer.Next())
       {
-        const auto face = TopoDS::Face(ex.Current());
-        double     u0, u1, v0, v1;
-        BRepTools::UVBounds(face, u0, u1, v0, v1);
-        const auto surf = BRep_Tool::Surface(face);
+        const auto aFace = TopoDS::Face(anExplorer.Current());
+        double     aU0, aU1, aV0, aV1;
+        BRepTools::UVBounds(aFace, aU0, aU1, aV0, aV1);
+        const auto aSurf = BRep_Tool::Surface(aFace);
         // A single exposed sample is enough to retain this face.
-        bool hasSample         = false;
-        bool allSamplesCovered = true;
-        for (int k = 0; k < 49; ++k)
+        bool hasSample           = false;
+        bool anAllSamplesCovered = true;
+        for (int aStepIndex = 0; aStepIndex < 49; ++aStepIndex)
         {
-          const gp_Pnt2d uv(u0 + (u1 - u0) * (k % 7 + .5) / 7., v0 + (v1 - v0) * (k / 7 + .5) / 7.);
-          if (BRepClass_FaceClassifier(face, uv, 1e-8).State() != TopAbs_IN)
-            continue;
-          gp_Pnt p;
-          gp_Vec du, dv;
-          surf->D1(uv.X(), uv.Y(), p, du, dv);
-          gp_Vec n = du.Crossed(dv);
-          if (n.Magnitude() <= 1e-10)
-            continue;
-          hasSample = true;
-          n.Normalize();
-          if (oracle.Occupied(p.Translated(-tolerance * n), rotation, rise, -angle, 0).empty()
-              || oracle.Occupied(p.Translated(tolerance * n), rotation, rise, -angle, 0).empty())
+          const gp_Pnt2d aUv(aU0 + (aU1 - aU0) * (aStepIndex % 7 + .5) / 7.,
+                             aV0 + (aV1 - aV0) * (aStepIndex / 7 + .5) / 7.);
+          if (BRepClass_FaceClassifier(aFace, aUv, 1e-8).State() != TopAbs_IN)
           {
-            allSamplesCovered = false;
+            continue;
+          }
+          gp_Pnt aP;
+          gp_Vec aDu, aDv;
+          aSurf->D1(aUv.X(), aUv.Y(), aP, aDu, aDv);
+          gp_Vec aN = aDu.Crossed(aDv);
+          if (aN.Magnitude() <= 1e-10)
+          {
+            continue;
+          }
+          hasSample = true;
+          aN.Normalize();
+          if (anOracle.Occupied(aP.Translated(-theTolerance * aN), rotation, rise, -angle, 0)
+                .empty()
+              || anOracle.Occupied(aP.Translated(theTolerance * aN), rotation, rise, -angle, 0)
+                   .empty())
+          {
+            anAllSamplesCovered = false;
             break;
           }
         }
-        if (!hasSample || !allSamplesCovered)
-          exterior.Add(face);
+        if (!hasSample || !anAllSamplesCovered)
+        {
+          anExterior.Add(aFace);
+        }
       }
-      exterior.Perform();
-      shell = exterior.SewedShape();
-      for (int i = 1; i <= exterior.NbFreeEdges(); ++i)
-        freeEdges.push_back(exterior.FreeEdge(i));
+      anExterior.Perform();
+      aShell = anExterior.SewedShape();
+      for (int anIndex = 1; anIndex <= anExterior.NbFreeEdges(); ++anIndex)
+      {
+        aFreeEdges.push_back(anExterior.FreeEdge(anIndex));
+      }
     }
     else
     {
-      for (int i = 1; i <= sewing.NbFreeEdges(); ++i)
-        freeEdges.push_back(sewing.FreeEdge(i));
+      for (int anIndex = 1; anIndex <= aSewing.NbFreeEdges(); ++anIndex)
+      {
+        aFreeEdges.push_back(aSewing.FreeEdge(anIndex));
+      }
     }
 
     struct Gap
@@ -1196,168 +1253,198 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       std::array<gp_Pnt, 2> ends;
     };
 
-    std::vector<Gap> gaps;
-    for (const auto& edge : freeEdges)
+    std::vector<Gap> aGaps;
+    for (const auto& anEdge : aFreeEdges)
     {
-      for (TopExp_Explorer f(shell, TopAbs_FACE); f.More(); f.Next())
+      for (TopExp_Explorer aF(aShell, TopAbs_FACE); aF.More(); aF.Next())
       {
-        const auto sf = BRep_Tool::Surface(TopoDS::Face(f.Current()));
-        for (TopExp_Explorer e(f.Current(), TopAbs_EDGE); e.More(); e.Next())
+        const auto aSf = BRep_Tool::Surface(TopoDS::Face(aF.Current()));
+        for (TopExp_Explorer anE(aF.Current(), TopAbs_EDGE); anE.More(); anE.Next())
         {
-          if (!e.Current().IsSame(edge))
+          if (!anE.Current().IsSame(anEdge))
+          {
             continue;
-          const auto owner =
-            std::find_if(inputPatches.begin(), inputPatches.end(), [&](const auto& p) {
-              return BRep_Tool::Surface(p.face) == sf;
+          }
+          const auto anOwner =
+            std::find_if(inputPatches.begin(), inputPatches.end(), [&](const auto& theP) {
+              return BRep_Tool::Surface(theP.face) == aSf;
             });
-          TopoDS_Vertex v1, v2;
-          TopExp::Vertices(edge, v1, v2);
-          gaps.push_back({edge,
-                          owner == inputPatches.end() ? nullptr : &*owner,
-                          {BRep_Tool::Pnt(v1), BRep_Tool::Pnt(v2)}});
+          TopoDS_Vertex aV1, aV2;
+          TopExp::Vertices(anEdge, aV1, aV2);
+          aGaps.push_back({anEdge,
+                           anOwner == inputPatches.end() ? nullptr : &*anOwner,
+                           {BRep_Tool::Pnt(aV1), BRep_Tool::Pnt(aV2)}});
         }
       }
     }
-    const auto connection = [&](const Gap& a, const Gap& b) -> std::optional<gp_Pnt> {
-      for (const auto& p : a.ends)
-        for (const auto& q : b.ends)
-          if (p.Distance(q) < 0.5 * tolerance)
-            return p;
+    const auto aConnection = [&](const Gap& theA, const Gap& theB) -> std::optional<gp_Pnt> {
+      for (const auto& aP : theA.ends)
+      {
+        for (const auto& aQ : theB.ends)
+        {
+          if (aP.Distance(aQ) < 0.5 * theTolerance)
+          {
+            return aP;
+          }
+        }
+      }
       return std::nullopt;
     };
-    BRepBuilderAPI_Sewing  completed(0.8 * tolerance);
-    BRepBuilderAPI_Sewing* target = &completed;
-    for (TopExp_Explorer f(shell, TopAbs_FACE); f.More(); f.Next())
-      completed.Add(f.Current());
-    const auto add = [&](const InputPatch& owner, const std::vector<TopoDS_Edge>& edges) {
-      const auto& a = edges.front();
-      const auto  surface =
-        occ::handle<Geom_Surface>::DownCast(BRep_Tool::Surface(owner.face)->Copy());
-      double u0, u1, v0, v1;
-      BRepTools::UVBounds(owner.face, u0, u1, v0, v1);
-      BRepBuilderAPI_MakeWire                  wire;
-      std::vector<std::pair<gp_Pnt, gp_Pnt2d>> anchors;
-      for (const auto& edge : edges)
+    BRepBuilderAPI_Sewing  aCompleted(0.8 * theTolerance);
+    BRepBuilderAPI_Sewing* aTarget = &aCompleted;
+    for (TopExp_Explorer aF(aShell, TopAbs_FACE); aF.More(); aF.Next())
+    {
+      aCompleted.Add(aF.Current());
+    }
+    const auto anAdd = [&](const InputPatch& theOwner, const std::vector<TopoDS_Edge>& theEdges) {
+      const auto& anA = theEdges.front();
+      const auto  aSurface =
+        occ::handle<Geom_Surface>::DownCast(BRep_Tool::Surface(theOwner.face)->Copy());
+      double aU0, aU1, aV0, aV1;
+      BRepTools::UVBounds(theOwner.face, aU0, aU1, aV0, aV1);
+      BRepBuilderAPI_MakeWire                  aWire;
+      std::vector<std::pair<gp_Pnt, gp_Pnt2d>> anAnchors;
+      for (const auto& anEdge : theEdges)
       {
-        double                    from, to;
-        const auto                curve = BRep_Tool::Curve(edge, from, to);
-        double                    uvFrom, uvTo;
-        occ::handle<Geom2d_Curve> uv;
-        if (edge.IsSame(a) || (multiband && edge.IsSame(edges.back())))
+        double                    aFrom, aTo;
+        const auto                aCurve = BRep_Tool::Curve(anEdge, aFrom, aTo);
+        double                    aUvFrom, aUvTo;
+        occ::handle<Geom2d_Curve> aUv;
+        if (anEdge.IsSame(anA) || (aMultiband && anEdge.IsSame(theEdges.back())))
         {
-          const auto original = BRep_Tool::CurveOnSurface(edge, owner.face, uvFrom, uvTo);
-          if (!original.IsNull())
-            uv = occ::handle<Geom2d_Curve>::DownCast(original->Copy());
+          const auto anOriginal = BRep_Tool::CurveOnSurface(anEdge, theOwner.face, aUvFrom, aUvTo);
+          if (!anOriginal.IsNull())
+          {
+            aUv = occ::handle<Geom2d_Curve>::DownCast(anOriginal->Copy());
+          }
         }
         {
-          if (uv.IsNull())
+          if (aUv.IsNull())
           {
-            double     fit   = tolerance * 0.2;
-            const auto plane = occ::handle<Geom_Plane>::DownCast(surface);
-            uv               = plane.IsNull() ? GeomProjLib::Curve2d(curve, from, to, surface, fit)
-                                              : GeomAPI::To2d(curve, plane->Pln());
-            if (!plane.IsNull() ? uv.IsNull() || fit > tolerance * 0.5 : true)
+            double     aFit   = theTolerance * 0.2;
+            const auto aPlane = occ::handle<Geom_Plane>::DownCast(aSurface);
+            aUv = aPlane.IsNull() ? GeomProjLib::Curve2d(aCurve, aFrom, aTo, aSurface, aFit)
+                                  : GeomAPI::To2d(aCurve, aPlane->Pln());
+            if (!aPlane.IsNull() ? aUv.IsNull() || aFit > theTolerance * 0.5 : true)
             {
-              const int  count  = multiband ? 65 : 17;
-              const auto points = occ::handle<NCollection_HArray1<gp_Pnt2d>>(
-                new NCollection_HArray1<gp_Pnt2d>(1, count));
-              const auto parameters =
-                occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, count));
-              fit = 0;
-              for (int i = 1; i <= count; ++i)
+              const int  aCount  = aMultiband ? 65 : 17;
+              const auto aPoints = occ::handle<NCollection_HArray1<gp_Pnt2d>>(
+                new NCollection_HArray1<gp_Pnt2d>(1, aCount));
+              const auto aParameters = occ::handle<NCollection_HArray1<double>>(
+                new NCollection_HArray1<double>(1, aCount));
+              aFit = 0;
+              for (int anIndex = 1; anIndex <= aCount; ++anIndex)
               {
-                const double               t = from + (to - from) * (i - 1) / (count - 1.0);
-                GeomAPI_ProjectPointOnSurf projection(curve->Value(t), surface, 1e-9);
-                if (!projection.IsDone() || projection.NbPoints() == 0)
+                const double aT = aFrom + (aTo - aFrom) * (anIndex - 1) / (aCount - 1.0);
+                GeomAPI_ProjectPointOnSurf aProjection(aCurve->Value(aT), aSurface, 1e-9);
+                if (!aProjection.IsDone() || aProjection.NbPoints() == 0)
+                {
                   throw Standard_ConstructionError("Could not project a closure sample");
-                double u, v;
-                projection.LowerDistanceParameters(u, v);
-                if (i > 1 && surface->IsUPeriodic())
-                {
-                  const auto period = surface->UPeriod();
-                  u += period * std::round((points->Value(i - 1).X() - u) / period);
                 }
-                if (i > 1 && surface->IsVPeriodic())
+                double aU, aV;
+                aProjection.LowerDistanceParameters(aU, aV);
+                if (anIndex > 1 && aSurface->IsUPeriodic())
                 {
-                  const double period = surface->VPeriod();
-                  v += period * std::round((points->Value(i - 1).Y() - v) / period);
+                  const auto aPeriod = aSurface->UPeriod();
+                  aU += aPeriod * std::round((aPoints->Value(anIndex - 1).X() - aU) / aPeriod);
                 }
-                if (i == 1 || i == count)
+                if (anIndex > 1 && aSurface->IsVPeriodic())
                 {
-                  for (const auto& anchor : anchors)
-                    if (anchor.first.Distance(curve->Value(t)) < 0.5 * tolerance)
+                  const double aPeriod = aSurface->VPeriod();
+                  aV += aPeriod * std::round((aPoints->Value(anIndex - 1).Y() - aV) / aPeriod);
+                }
+                if (anIndex == 1 || anIndex == aCount)
+                {
+                  for (const auto& anAnchor : anAnchors)
+                  {
+                    if (anAnchor.first.Distance(aCurve->Value(aT)) < 0.5 * theTolerance)
                     {
-                      const double period = surface->IsUPeriodic() ? surface->UPeriod() : 0.0;
-                      u = anchor.second.X()
-                          + (period == 0.0 ? 0.0
-                                           : period * std::round((u - anchor.second.X()) / period));
-                      const double vPeriod = surface->IsVPeriodic() ? surface->VPeriod() : 0.0;
-                      v = anchor.second.Y()
-                          + (vPeriod == 0.0
-                               ? 0.0
-                               : vPeriod * std::round((v - anchor.second.Y()) / vPeriod));
+                      const double aPeriod = aSurface->IsUPeriodic() ? aSurface->UPeriod() : 0.0;
+                      aU = anAnchor.second.X()
+                           + (aPeriod == 0.0
+                                ? 0.0
+                                : aPeriod * std::round((aU - anAnchor.second.X()) / aPeriod));
+                      const double aVPeriod = aSurface->IsVPeriodic() ? aSurface->VPeriod() : 0.0;
+                      aV = anAnchor.second.Y()
+                           + (aVPeriod == 0.0
+                                ? 0.0
+                                : aVPeriod * std::round((aV - anAnchor.second.Y()) / aVPeriod));
                       break;
                     }
+                  }
                 }
-                points->SetValue(i, gp_Pnt2d(u, v));
-                parameters->SetValue(i, t);
-                fit = std::max(fit, projection.LowerDistance());
+                aPoints->SetValue(anIndex, gp_Pnt2d(aU, aV));
+                aParameters->SetValue(anIndex, aT);
+                aFit = std::max(aFit, aProjection.LowerDistance());
               }
-              if (fit > tolerance * 0.5)
+              if (aFit > theTolerance * 0.5)
+              {
                 throw Standard_ConstructionError(
                   "Could not project a closure edge to its endpoint face");
-              Geom2dAPI_Interpolate fitCurve(points, parameters, false, 1e-10);
-              fitCurve.Perform();
-              uv = fitCurve.Curve();
+              }
+              Geom2dAPI_Interpolate aFitCurve(aPoints, aParameters, false, 1e-10);
+              aFitCurve.Perform();
+              aUv = aFitCurve.Curve();
             }
           }
-          BRep_Builder builder;
-          if (surface->IsUPeriodic())
+          BRep_Builder aBuilder;
+          if (aSurface->IsUPeriodic())
           {
-            const double period = surface->UPeriod();
-            const double middle = uv->Value((from + to) / 2).X();
-            uv->Translate(gp_Vec2d(period * std::round(((u0 + u1) / 2 - middle) / period), 0));
+            const double aPeriod = aSurface->UPeriod();
+            const double aMiddle = aUv->Value((aFrom + aTo) / 2).X();
+            aUv->Translate(
+              gp_Vec2d(aPeriod * std::round(((aU0 + aU1) / 2 - aMiddle) / aPeriod), 0));
           }
-          if (surface->IsVPeriodic())
+          if (aSurface->IsVPeriodic())
           {
-            const double period = surface->VPeriod();
-            const double middle = uv->Value((from + to) / 2).Y();
-            uv->Translate(gp_Vec2d(0, period * std::round(((v0 + v1) / 2 - middle) / period)));
+            const double aPeriod = aSurface->VPeriod();
+            const double aMiddle = aUv->Value((aFrom + aTo) / 2).Y();
+            aUv->Translate(
+              gp_Vec2d(0, aPeriod * std::round(((aV0 + aV1) / 2 - aMiddle) / aPeriod)));
           }
-          double residual = 0.0;
-          for (int i = 0; i <= 64; ++i)
+          double aResidual = 0.0;
+          for (int anIndex = 0; anIndex <= 64; ++anIndex)
           {
-            const double t  = from + (to - from) * i / 64.0;
-            const auto   xy = uv->Value(t);
-            residual = std::max(residual, surface->Value(xy.X(), xy.Y()).Distance(curve->Value(t)));
+            const double aT  = aFrom + (aTo - aFrom) * anIndex / 64.0;
+            const auto   aXy = aUv->Value(aT);
+            aResidual =
+              std::max(aResidual, aSurface->Value(aXy.X(), aXy.Y()).Distance(aCurve->Value(aT)));
           }
-          if (residual > tolerance * 0.5)
-            throw Standard_ConstructionError(("Closure pcurve residual " + std::to_string(residual)
-                                              + " on " + owner.kind + " anchors "
-                                              + std::to_string(anchors.size()))
+          if (aResidual > theTolerance * 0.5)
+          {
+            throw Standard_ConstructionError(("Closure pcurve residual " + std::to_string(aResidual)
+                                              + " on " + theOwner.kind + " anchors "
+                                              + std::to_string(anAnchors.size()))
                                                .c_str());
-          builder.UpdateEdge(edge,
-                             uv,
-                             surface,
-                             TopLoc_Location(),
-                             std::max(residual, Precision::Confusion()));
-          builder.Range(edge, surface, TopLoc_Location(), from, to);
-          anchors.push_back({curve->Value(from), uv->Value(from)});
-          anchors.push_back({curve->Value(to), uv->Value(to)});
+          }
+          aBuilder.UpdateEdge(anEdge,
+                              aUv,
+                              aSurface,
+                              TopLoc_Location(),
+                              std::max(aResidual, Precision::Confusion()));
+          aBuilder.Range(anEdge, aSurface, TopLoc_Location(), aFrom, aTo);
+          anAnchors.push_back({aCurve->Value(aFrom), aUv->Value(aFrom)});
+          anAnchors.push_back({aCurve->Value(aTo), aUv->Value(aTo)});
         }
-        wire.Add(edge);
+        aWire.Add(anEdge);
       }
-      if (!wire.IsDone())
+      if (!aWire.IsDone())
+      {
         throw Standard_ConstructionError("Could not build endpoint closure wire");
-      BRepBuilderAPI_MakeFace face(surface, wire.Wire(), true);
-      if (!face.IsDone())
+      }
+      BRepBuilderAPI_MakeFace aFace(aSurface, aWire.Wire(), true);
+      if (!aFace.IsDone())
+      {
         throw Standard_ConstructionError("Endpoint closure face builder failed");
-      BRepLib::SameParameter(face.Face(), 0.1 * tolerance, true);
-      if (!BRepCheck_Analyzer(face.Face()).IsValid())
+      }
+      BRepLib::SameParameter(aFace.Face(), 0.1 * theTolerance, true);
+      if (!BRepCheck_Analyzer(aFace.Face()).IsValid())
+      {
         throw Standard_ConstructionError("Endpoint closure patch invalid");
-      target->Add(face.Face());
+      }
+      aTarget->Add(aFace.Face());
     };
-    if (multiband)
+    if (aMultiband)
     {
       struct Arc
       {
@@ -1365,207 +1452,275 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         TopoDS_Edge edge;
       };
 
-      std::vector<Arc> arcs;
-      const auto       bridge = [&](const gp_Pnt& p, const gp_Pnt& q, const InputPatch& fixed) {
-        if (p.Distance(q) < 0.25 * tolerance)
-          return TopoDS_Edge{};
-        for (const auto& arc : arcs)
-          if ((arc.first.Distance(p) < 0.25 * tolerance && arc.last.Distance(q) < 0.25 * tolerance)
-              || (arc.first.Distance(q) < 0.25 * tolerance
-                  && arc.last.Distance(p) < 0.25 * tolerance))
-            return arc.edge;
-        const double  t        = fixed.side ? angle : 0.0;
-        const double  position = gp_Vec(base, pose(p, -t)).Dot(axis);
-        const auto    a = profile(fixed.part, 0.0), b = profile(fixed.part, 1.0);
-        const auto&   station = std::abs(position - a.z) < std::abs(position - b.z) ? a : b;
-        const auto    center  = pose(base.Translated(station.z * axis), t);
-        const gp_Vec  normal(axis.Rotated(rotation, t));
-        const gp_Vec  rp(center, p), rq(center, q);
-        const gp_Vec  radial = rp - rp.Dot(normal) * normal;
-        const gp_Vec  target = rq - rq.Dot(normal) * normal;
-        const double  sweep  = radial.AngleWithRef(target, normal);
-        const gp_Circ circle(gp_Ax2(center, gp_Dir(normal), gp_Dir(radial)), station.r);
-        const auto    edge =
-          BRepBuilderAPI_MakeEdge(circle, std::min(0.0, sweep), std::max(0.0, sweep)).Edge();
-        arcs.push_back({p, q, edge});
-        return edge;
-      };
-      for (const auto& fixed : gaps)
-      {
-        if (!fixed.owner || std::string_view(fixed.owner->kind) != "endpoint band")
-          continue;
-        const auto sf = BRep_Tool::Surface(fixed.owner->face);
-        for (const auto& moving : gaps)
+      std::vector<Arc> anArcs;
+      const auto aBridge = [&](const gp_Pnt& theP, const gp_Pnt& theQ, const InputPatch& theFixed) {
+        if (theP.Distance(theQ) < 0.25 * theTolerance)
         {
-          if (!moving.owner || std::string_view(moving.owner->kind) != "lateral contact")
-            continue;
-          double     begin, finish;
-          const auto curve    = BRep_Tool::Curve(moving.edge, begin, finish);
-          double     residual = 0.0;
-          for (const double fraction : {0.0, 0.5, 1.0})
+          return TopoDS_Edge{};
+        }
+        for (const auto& anArc : anArcs)
+        {
+          if ((anArc.first.Distance(theP) < 0.25 * theTolerance
+               && anArc.last.Distance(theQ) < 0.25 * theTolerance)
+              || (anArc.first.Distance(theQ) < 0.25 * theTolerance
+                  && anArc.last.Distance(theP) < 0.25 * theTolerance))
           {
-            GeomAPI_ProjectPointOnSurf projection(curve->Value(begin + fraction * (finish - begin)),
-                                                  sf,
-                                                  1e-9);
-            if (!projection.IsDone() || projection.NbPoints() == 0)
+            return anArc.edge;
+          }
+        }
+        const double aT        = theFixed.side ? angle : 0.0;
+        const double aPosition = gp_Vec(base, pose(theP, -aT)).Dot(axis);
+        const auto   anA = profile(theFixed.part, 0.0), aB = profile(theFixed.part, 1.0);
+        const auto&  aStation = std::abs(aPosition - anA.z) < std::abs(aPosition - aB.z) ? anA : aB;
+        const auto   aCenter  = pose(base.Translated(aStation.z * axis), aT);
+        const gp_Vec aNormal(axis.Rotated(rotation, aT));
+        const gp_Vec aRp(aCenter, theP), aRq(aCenter, theQ);
+        const gp_Vec aRadial = aRp - aRp.Dot(aNormal) * aNormal;
+        const gp_Vec aTarget = aRq - aRq.Dot(aNormal) * aNormal;
+        const double aSweep  = aRadial.AngleWithRef(aTarget, aNormal);
+        const gp_Circ aCircle(gp_Ax2(aCenter, gp_Dir(aNormal), gp_Dir(aRadial)), aStation.r);
+        const auto    anEdge =
+          BRepBuilderAPI_MakeEdge(aCircle, std::min(0.0, aSweep), std::max(0.0, aSweep)).Edge();
+        anArcs.push_back({theP, theQ, anEdge});
+        return anEdge;
+      };
+      for (const auto& aFixed : aGaps)
+      {
+        if (!aFixed.owner || std::string_view(aFixed.owner->kind) != "endpoint band")
+        {
+          continue;
+        }
+        const auto aSf = BRep_Tool::Surface(aFixed.owner->face);
+        for (const auto& aMoving : aGaps)
+        {
+          if (!aMoving.owner || std::string_view(aMoving.owner->kind) != "lateral contact")
+          {
+            continue;
+          }
+          double     aBegin, aFinish;
+          const auto aCurve    = BRep_Tool::Curve(aMoving.edge, aBegin, aFinish);
+          double     aResidual = 0.0;
+          for (const double aFraction : {0.0, 0.5, 1.0})
+          {
+            GeomAPI_ProjectPointOnSurf aProjection(
+              aCurve->Value(aBegin + aFraction * (aFinish - aBegin)),
+              aSf,
+              1e-9);
+            if (!aProjection.IsDone() || aProjection.NbPoints() == 0)
             {
-              residual = RealLast();
+              aResidual = RealLast();
               break;
             }
-            residual = std::max(residual, projection.LowerDistance());
+            aResidual = std::max(aResidual, aProjection.LowerDistance());
           }
-          if (residual > 0.15 * tolerance)
+          if (aResidual > 0.15 * theTolerance)
+          {
             continue;
+          }
           // Matching endpoint circles must agree axially in the fixed frame.
-          const double t  = fixed.owner->side ? angle : 0.0;
-          const auto   z  = [&](const gp_Pnt& p) { return gp_Vec(base, pose(p, -t)).Dot(axis); };
-          const auto   e0 = moving.ends[0], e1 = moving.ends[1];
-          const bool   forward =
-            std::abs(z(fixed.ends[0]) - z(e0)) < std::abs(z(fixed.ends[0]) - z(e1));
-          const auto& p = forward ? e0 : e1;
-          const auto& q = forward ? e1 : e0;
-          if (std::abs(z(fixed.ends[0]) - z(p)) > 0.5 * tolerance
-              || std::abs(z(fixed.ends[1]) - z(q)) > 0.5 * tolerance)
+          const double aT = aFixed.owner->side ? angle : 0.0;
+          const auto   aZ = [&](const gp_Pnt& theP) {
+            return gp_Vec(base, pose(theP, -aT)).Dot(axis);
+          };
+          const auto anE0 = aMoving.ends[0], anE1 = aMoving.ends[1];
+          const bool aForward =
+            std::abs(aZ(aFixed.ends[0]) - aZ(anE0)) < std::abs(aZ(aFixed.ends[0]) - aZ(anE1));
+          const auto& aP = aForward ? anE0 : anE1;
+          const auto& aQ = aForward ? anE1 : anE0;
+          if (std::abs(aZ(aFixed.ends[0]) - aZ(aP)) > 0.5 * theTolerance
+              || std::abs(aZ(aFixed.ends[1]) - aZ(aQ)) > 0.5 * theTolerance)
+          {
             continue;
-          std::vector<TopoDS_Edge> boundary{fixed.edge};
-          for (const auto& edge :
-               {bridge(fixed.ends[0], p, *fixed.owner), bridge(fixed.ends[1], q, *fixed.owner)})
-            if (!edge.IsNull())
-              boundary.push_back(edge);
-          boundary.push_back(moving.edge);
-          add(*fixed.owner, boundary);
+          }
+          std::vector<TopoDS_Edge> aBoundary{aFixed.edge};
+          for (const auto& anEdge : {aBridge(aFixed.ends[0], aP, *aFixed.owner),
+                                     aBridge(aFixed.ends[1], aQ, *aFixed.owner)})
+          {
+            if (!anEdge.IsNull())
+            {
+              aBoundary.push_back(anEdge);
+            }
+          }
+          aBoundary.push_back(aMoving.edge);
+          anAdd(*aFixed.owner, aBoundary);
         }
       }
     }
     else
-      for (const auto& cap : gaps)
+    {
+      for (const auto& aCap : aGaps)
       {
-        if (!cap.owner || std::string_view(cap.owner->kind) != "back cap")
-          continue;
-        for (const auto& rim : gaps)
+        if (!aCap.owner || std::string_view(aCap.owner->kind) != "back cap")
         {
-          if (!rim.owner || std::string_view(rim.owner->kind) != "endpoint band"
-              || rim.owner->side != cap.owner->side)
-            continue;
-          const auto oldJoin = connection(cap, rim);
-          if (!oldJoin)
-            continue;
-          for (const auto& capCurve : gaps)
+          continue;
+        }
+        for (const auto& aRim : aGaps)
+        {
+          if (!aRim.owner || std::string_view(aRim.owner->kind) != "endpoint band"
+              || aRim.owner->side != aCap.owner->side)
           {
-            if (&capCurve == &cap || &capCurve == &rim || !connection(cap, capCurve))
-              continue;
-            for (const auto& rimCurve : gaps)
+            continue;
+          }
+          const auto anOldJoin = aConnection(aCap, aRim);
+          if (!anOldJoin)
+          {
+            continue;
+          }
+          for (const auto& aCapCurve : aGaps)
+          {
+            if (&aCapCurve == &aCap || &aCapCurve == &aRim || !aConnection(aCap, aCapCurve))
             {
-              if (&rimCurve == &cap || &rimCurve == &rim || &rimCurve == &capCurve
-                  || !connection(rim, rimCurve))
+              continue;
+            }
+            for (const auto& aRimCurve : aGaps)
+            {
+              if (&aRimCurve == &aCap || &aRimCurve == &aRim || &aRimCurve == &aCapCurve
+                  || !aConnection(aRim, aRimCurve))
+              {
                 continue;
-              const auto newJoin = connection(capCurve, rimCurve);
-              if (!newJoin)
+              }
+              const auto aNewJoin = aConnection(aCapCurve, aRimCurve);
+              if (!aNewJoin)
+              {
                 continue;
-              const double  t      = cap.owner->side ? angle : 0.0;
-              const auto    center = pose(base, t);
-              const gp_Vec  radial(center, *oldJoin);
-              const gp_Vec  newRadial(center, *newJoin);
-              const gp_Vec  normal(axis.Rotated(rotation, t));
-              const double  sweep = radial.AngleWithRef(newRadial, normal);
-              const gp_Circ circle(gp_Ax2(center, gp_Dir(normal), gp_Dir(radial)), backFaceRadius);
-              const auto    seam =
-                BRepBuilderAPI_MakeEdge(circle, std::min(0.0, sweep), std::max(0.0, sweep)).Edge();
-              add(*cap.owner, {cap.edge, seam, capCurve.edge});
-              add(*rim.owner, {rim.edge, seam, rimCurve.edge});
+              }
+              const double  aT      = aCap.owner->side ? angle : 0.0;
+              const auto    aCenter = pose(base, aT);
+              const gp_Vec  aRadial(aCenter, *anOldJoin);
+              const gp_Vec  aNewRadial(aCenter, *aNewJoin);
+              const gp_Vec  aNormal(axis.Rotated(rotation, aT));
+              const double  aSweep = aRadial.AngleWithRef(aNewRadial, aNormal);
+              const gp_Circ aCircle(gp_Ax2(aCenter, gp_Dir(aNormal), gp_Dir(aRadial)),
+                                    backFaceRadius);
+              const auto    aSeam =
+                BRepBuilderAPI_MakeEdge(aCircle, std::min(0.0, aSweep), std::max(0.0, aSweep))
+                  .Edge();
+              anAdd(*aCap.owner, {aCap.edge, aSeam, aCapCurve.edge});
+              anAdd(*aRim.owner, {aRim.edge, aSeam, aRimCurve.edge});
             }
           }
         }
       }
-    completed.Perform();
-    BRepBuilderAPI_Sewing capClosure(0.8 * tolerance);
-    if (multiband)
-    {
-      target = &capClosure;
-      for (TopExp_Explorer ex(completed.SewedShape(), TopAbs_FACE); ex.More(); ex.Next())
-        capClosure.Add(ex.Current());
-      auto edges =
-        occ::handle<NCollection_HSequence<TopoDS_Shape>>(new NCollection_HSequence<TopoDS_Shape>);
-      for (int i = 1; i <= completed.NbFreeEdges(); ++i)
-        edges->Append(completed.FreeEdge(i));
-      const auto wires =
-        ShapeAnalysis_FreeBounds::ConnectEdgesToWires(edges, 0.5 * tolerance, false);
-      for (const auto& wire : *wires)
-      {
-        std::vector<TopoDS_Edge> loop;
-        for (BRepTools_WireExplorer ex(TopoDS::Wire(wire)); ex.More(); ex.Next())
-          loop.push_back(ex.Current());
-        const InputPatch* owner = nullptr;
-        double            best  = RealLast();
-        for (const auto& fixed : inputPatches)
-        {
-          if (std::string_view(fixed.kind) != "back cap")
-            continue;
-          const auto plane = occ::handle<Geom_Plane>::DownCast(BRep_Tool::Surface(fixed.face));
-          if (plane.IsNull())
-            continue;
-          double error = 0.0;
-          for (const auto& edge : loop)
-          {
-            double     firstParameter, lastParameter;
-            const auto curve = BRep_Tool::Curve(edge, firstParameter, lastParameter);
-            for (int i = 0; i <= 8; ++i)
-              error = std::max(error,
-                               plane->Pln().Distance(curve->Value(
-                                 firstParameter + (lastParameter - firstParameter) * i / 8.0)));
-          }
-          if (error < best)
-          {
-            best  = error;
-            owner = &fixed;
-          }
-        }
-        if (owner && best <= 0.3 * tolerance)
-          add(*owner, loop);
-      }
-      capClosure.Perform();
     }
-    const auto& finalSewing = multiband ? capClosure : completed;
-    if (finalSewing.NbFreeEdges() != 0 || finalSewing.NbMultipleEdges() != 0)
-      throw Standard_ConstructionError("Endpoint closure did not close the envelope");
-    TopoDS_Solid result;
-    for (TopExp_Explorer ex(finalSewing.SewedShape(), TopAbs_SHELL); ex.More(); ex.Next())
+    aCompleted.Perform();
+    BRepBuilderAPI_Sewing aCapClosure(0.8 * theTolerance);
+    if (aMultiband)
     {
-      auto         solid    = BRepBuilderAPI_MakeSolid(TopoDS::Shell(ex.Current())).Solid();
-      const bool   oriented = BRepLib::OrientClosedSolid(solid);
-      const bool   valid    = BRepCheck_Analyzer(solid).IsValid();
-      GProp_GProps props;
-      BRepGProp::VolumeProperties(solid, props);
-      if (!oriented || !valid)
-        throw Standard_ConstructionError("Endpoint closure produced an invalid shell");
-      if (std::abs(props.Mass()) <= std::pow(Precision::Confusion(), 3))
+      aTarget = &aCapClosure;
+      for (TopExp_Explorer anExplorer(aCompleted.SewedShape(), TopAbs_FACE); anExplorer.More();
+           anExplorer.Next())
       {
-        int                     faces = 0;
-        occ::handle<Geom_Plane> plane;
-        for (TopExp_Explorer face(solid, TopAbs_FACE); face.More(); face.Next())
+        aCapClosure.Add(anExplorer.Current());
+      }
+      auto anEdges =
+        occ::handle<NCollection_HSequence<TopoDS_Shape>>(new NCollection_HSequence<TopoDS_Shape>);
+      for (int anIndex = 1; anIndex <= aCompleted.NbFreeEdges(); ++anIndex)
+      {
+        anEdges->Append(aCompleted.FreeEdge(anIndex));
+      }
+      const auto aWires =
+        ShapeAnalysis_FreeBounds::ConnectEdgesToWires(anEdges, 0.5 * theTolerance, false);
+      for (const auto& aWire : *aWires)
+      {
+        std::vector<TopoDS_Edge> aLoop;
+        for (BRepTools_WireExplorer anExplorer(TopoDS::Wire(aWire)); anExplorer.More();
+             anExplorer.Next())
         {
-          ++faces;
-          const auto current =
-            occ::handle<Geom_Plane>::DownCast(BRep_Tool::Surface(TopoDS::Face(face.Current())));
-          if (current.IsNull()
-              || (!plane.IsNull()
-                  && (!current->Axis().Direction().IsParallel(plane->Axis().Direction(),
-                                                              Precision::Angular())
-                      || plane->Pln().Distance(current->Location()) > Precision::Confusion())))
-            throw Standard_ConstructionError("Unexpected nonplanar zero-volume shell");
-          plane = current;
+          aLoop.push_back(anExplorer.Current());
         }
-        if (faces != 2)
+        const InputPatch* anOwner = nullptr;
+        double            aBest   = RealLast();
+        for (const auto& aFixed : inputPatches)
+        {
+          if (std::string_view(aFixed.kind) != "back cap")
+          {
+            continue;
+          }
+          const auto aPlane = occ::handle<Geom_Plane>::DownCast(BRep_Tool::Surface(aFixed.face));
+          if (aPlane.IsNull())
+          {
+            continue;
+          }
+          double anError = 0.0;
+          for (const auto& anEdge : aLoop)
+          {
+            double     aFirstParameter, aLastParameter;
+            const auto aCurve = BRep_Tool::Curve(anEdge, aFirstParameter, aLastParameter);
+            for (int anIndex = 0; anIndex <= 8; ++anIndex)
+            {
+              anError =
+                std::max(anError,
+                         aPlane->Pln().Distance(aCurve->Value(
+                           aFirstParameter + (aLastParameter - aFirstParameter) * anIndex / 8.0)));
+            }
+          }
+          if (anError < aBest)
+          {
+            aBest   = anError;
+            anOwner = &aFixed;
+          }
+        }
+        if (anOwner && aBest <= 0.3 * theTolerance)
+        {
+          anAdd(*anOwner, aLoop);
+        }
+      }
+      aCapClosure.Perform();
+    }
+    const auto& aFinalSewing = aMultiband ? aCapClosure : aCompleted;
+    if (aFinalSewing.NbFreeEdges() != 0 || aFinalSewing.NbMultipleEdges() != 0)
+    {
+      throw Standard_ConstructionError("Endpoint closure did not close the envelope");
+    }
+    TopoDS_Solid aResult;
+    for (TopExp_Explorer anExplorer(aFinalSewing.SewedShape(), TopAbs_SHELL); anExplorer.More();
+         anExplorer.Next())
+    {
+      auto         aSolid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(anExplorer.Current())).Solid();
+      const bool   anOriented = BRepLib::OrientClosedSolid(aSolid);
+      const bool   aValid     = BRepCheck_Analyzer(aSolid).IsValid();
+      GProp_GProps aProps;
+      BRepGProp::VolumeProperties(aSolid, aProps);
+      if (!anOriented || !aValid)
+      {
+        throw Standard_ConstructionError("Endpoint closure produced an invalid shell");
+      }
+      if (std::abs(aProps.Mass()) <= std::pow(Precision::Confusion(), 3))
+      {
+        int                     aFaces = 0;
+        occ::handle<Geom_Plane> aPlane;
+        for (TopExp_Explorer aFace(aSolid, TopAbs_FACE); aFace.More(); aFace.Next())
+        {
+          ++aFaces;
+          const auto aCurrent =
+            occ::handle<Geom_Plane>::DownCast(BRep_Tool::Surface(TopoDS::Face(aFace.Current())));
+          if (aCurrent.IsNull()
+              || (!aPlane.IsNull()
+                  && (!aCurrent->Axis().Direction().IsParallel(aPlane->Axis().Direction(),
+                                                               Precision::Angular())
+                      || aPlane->Pln().Distance(aCurrent->Location()) > Precision::Confusion())))
+          {
+            throw Standard_ConstructionError("Unexpected nonplanar zero-volume shell");
+          }
+          aPlane = aCurrent;
+        }
+        if (aFaces != 2)
+        {
           throw Standard_ConstructionError("Unexpected zero-volume shell");
+        }
         continue;
       }
-      if (!result.IsNull())
+      if (!aResult.IsNull())
+      {
         throw Standard_ConstructionError("Endpoint closure produced multiple volumetric shells");
-      result = solid;
+      }
+      aResult = aSolid;
     }
-    if (result.IsNull())
+    if (aResult.IsNull())
+    {
       throw Standard_ConstructionError("No valid closed main shell");
-    return result;
+    }
+    return aResult;
   }
 
   void addPatch(BRepBuilderAPI_Sewing& theSewing,

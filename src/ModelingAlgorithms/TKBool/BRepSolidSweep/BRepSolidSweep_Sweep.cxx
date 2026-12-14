@@ -299,141 +299,149 @@ struct HelixSpan
   int                     Intervals = 0;
   double                  Step      = 0.0;
 
-  HelixFrame                       frameAt(double t) const;
-  HelixControl                     controlAt(const HelixFrame& frame, int patch, int index) const;
-  occ::handle<Geom_BSplineSurface> makePatch(int patch) const;
-  gp_Pnt       analyticPoint(const HelixFrame& frame, int patch, double u) const;
-  void         addEndpoint(BRepBuilderAPI_Sewing& sewing, const HelixFrame& frame, bool last) const;
+  HelixFrame   frameAt(double theT) const;
+  HelixControl controlAt(const HelixFrame& theFrame, int thePatch, int theIndex) const;
+  occ::handle<Geom_BSplineSurface> makePatch(int thePatch) const;
+  gp_Pnt       analyticPoint(const HelixFrame& theFrame, int thePatch, double theU) const;
+  void         addEndpoint(BRepBuilderAPI_Sewing& theSewing,
+                           const HelixFrame&      theFrame,
+                           bool                   theLast) const;
   TopoDS_Face  uprightWall(double theRadius) const;
-  TopoDS_Solid build(double tolerance, bool theExactWalls, const Message_ProgressRange& theRange);
+  TopoDS_Solid build(double                       theTolerance,
+                     bool                         theExactWalls,
+                     const Message_ProgressRange& theRange);
 };
 
-HelixFrame HelixSpan::frameAt(double t) const
+HelixFrame HelixSpan::frameAt(double theT) const
 {
-  const double angle        = Begin + t;
-  const gp_Vec radial       = std::cos(angle) * Radial + std::sin(angle) * Tangent;
-  const gp_Pnt base         = Cylinder.Base.Translated(radial - Radial + angle * Advance);
-  const gp_Vec velocity     = -std::sin(angle) * Radial + std::cos(angle) * Tangent + Advance;
-  const gp_Vec acceleration = -radial;
-  const gp_Vec axis(Cylinder.Axis);
-  const gp_Vec transverse       = velocity - velocity.Dot(axis) * axis;
-  const double aTransverseSpeed = transverse.Magnitude();
-  if (!IsFinite(base.XYZ()) || !std::isfinite(aTransverseSpeed)
+  const double anAngle        = Begin + theT;
+  const gp_Vec aRadial        = std::cos(anAngle) * Radial + std::sin(anAngle) * Tangent;
+  const gp_Pnt aBase          = Cylinder.Base.Translated(aRadial - Radial + anAngle * Advance);
+  const gp_Vec aVelocity      = -std::sin(anAngle) * Radial + std::cos(anAngle) * Tangent + Advance;
+  const gp_Vec anAcceleration = -aRadial;
+  const gp_Vec anAxis(Cylinder.Axis);
+  const gp_Vec aTransverse      = aVelocity - aVelocity.Dot(anAxis) * anAxis;
+  const double aTransverseSpeed = aTransverse.Magnitude();
+  if (!IsFinite(aBase.XYZ()) || !std::isfinite(aTransverseSpeed)
       || aTransverseSpeed <= Precision::Confusion())
   {
     throw Standard_ConstructionError("Helical sweep has an undefined lateral silhouette");
   }
-  const gp_Vec transverseDerivative = acceleration - acceleration.Dot(axis) * axis;
-  const gp_Vec u                    = transverse.Normalized();
-  const gp_Vec du = (transverseDerivative - u.Dot(transverseDerivative) * u) / aTransverseSpeed;
-  const gp_Vec w  = axis.Crossed(u);
-  const gp_Vec dw = axis.Crossed(du);
-  return {base, velocity, {u, w, -u, -w, u}, {du, dw, -du, -dw, du}};
+  const gp_Vec aTransverseDerivative = anAcceleration - anAcceleration.Dot(anAxis) * anAxis;
+  const gp_Vec aU                    = aTransverse.Normalized();
+  const gp_Vec aDu =
+    (aTransverseDerivative - aU.Dot(aTransverseDerivative) * aU) / aTransverseSpeed;
+  const gp_Vec aW  = anAxis.Crossed(aU);
+  const gp_Vec aDw = anAxis.Crossed(aDu);
+  return {aBase, aVelocity, {aU, aW, -aU, -aW, aU}, {aDu, aDw, -aDu, -aDw, aDu}};
 }
 
-HelixControl HelixSpan::controlAt(const HelixFrame& frame, int patch, int index) const
+HelixControl HelixSpan::controlAt(const HelixFrame& theFrame, int thePatch, int theIndex) const
 {
-  gp_Vec direction;
-  gp_Vec derivative;
-  double elevation;
-  if (patch < 4)
+  gp_Vec aDirection;
+  gp_Vec aDerivative;
+  double anElevation;
+  if (thePatch < 4)
   {
-    direction  = frame.normal[patch + (index == 3 ? 1 : 0)];
-    derivative = frame.derivative[patch + (index == 3 ? 1 : 0)];
-    if (index == 2)
+    aDirection  = theFrame.normal[thePatch + (theIndex == 3 ? 1 : 0)];
+    aDerivative = theFrame.derivative[thePatch + (theIndex == 3 ? 1 : 0)];
+    if (theIndex == 2)
     {
-      direction += frame.normal[patch + 1];
-      derivative += frame.derivative[patch + 1];
+      aDirection += theFrame.normal[thePatch + 1];
+      aDerivative += theFrame.derivative[thePatch + 1];
     }
-    elevation = ((patch == 0 || patch == 3) == PositiveAxial) ? 0.0 : Cylinder.Height;
+    anElevation = ((thePatch == 0 || thePatch == 3) == PositiveAxial) ? 0.0 : Cylinder.Height;
   }
   else
   {
-    const int seam = patch == 4 ? 1 : 3;
-    direction      = frame.normal[seam];
-    derivative     = frame.derivative[seam];
-    elevation      = index == 1 ? 0.0 : Cylinder.Height;
+    const int aSeam = thePatch == 4 ? 1 : 3;
+    aDirection      = theFrame.normal[aSeam];
+    aDerivative     = theFrame.derivative[aSeam];
+    anElevation     = theIndex == 1 ? 0.0 : Cylinder.Height;
   }
-  return {frame.base.Translated(Cylinder.Radius * direction + elevation * gp_Vec(Cylinder.Axis)),
-          frame.velocity + Cylinder.Radius * derivative};
+  return {
+    theFrame.base.Translated(Cylinder.Radius * aDirection + anElevation * gp_Vec(Cylinder.Axis)),
+    theFrame.velocity + Cylinder.Radius * aDerivative};
 }
 
-occ::handle<Geom_BSplineSurface> HelixSpan::makePatch(int patch) const
+occ::handle<Geom_BSplineSurface> HelixSpan::makePatch(int thePatch) const
 {
-  const int                  degree = patch < 4 ? 2 : 1;
-  NCollection_Array2<gp_Pnt> poles(1, degree + 1, 1, 3 * Intervals + 1);
-  NCollection_Array2<double> weights(1, degree + 1, 1, 3 * Intervals + 1);
-  NCollection_Array1<double> uk(1, 2), vk(1, Intervals + 1);
-  NCollection_Array1<int>    um(1, 2), vm(1, Intervals + 1);
-  uk(1) = 0.0;
-  uk(2) = 1.0;
-  um.Init(degree + 1);
-  for (int i = 0; i <= Intervals; ++i)
+  const int                  aDegree = thePatch < 4 ? 2 : 1;
+  NCollection_Array2<gp_Pnt> aPoles(1, aDegree + 1, 1, 3 * Intervals + 1);
+  NCollection_Array2<double> aWeights(1, aDegree + 1, 1, 3 * Intervals + 1);
+  NCollection_Array1<double> aUKnots(1, 2), aVKnots(1, Intervals + 1);
+  NCollection_Array1<int>    aUMults(1, 2), aVMults(1, Intervals + 1);
+  aUKnots(1) = 0.0;
+  aUKnots(2) = 1.0;
+  aUMults.Init(aDegree + 1);
+  for (int aStationIndex = 0; aStationIndex <= Intervals; ++aStationIndex)
   {
-    vk(i + 1) = i * Step;
-    vm(i + 1) = (i == 0 || i == Intervals) ? 4 : 3;
+    aVKnots(aStationIndex + 1) = aStationIndex * Step;
+    aVMults(aStationIndex + 1) = (aStationIndex == 0 || aStationIndex == Intervals) ? 4 : 3;
   }
-  for (int leg = 0; leg < Intervals; ++leg)
+  for (int aLeg = 0; aLeg < Intervals; ++aLeg)
   {
-    const HelixFrame start = frameAt(leg * Step);
-    const HelixFrame end   = frameAt((leg + 1) * Step);
-    for (int i = 1; i <= degree + 1; ++i)
+    const HelixFrame aStart = frameAt(aLeg * Step);
+    const HelixFrame anEnd  = frameAt((aLeg + 1) * Step);
+    for (int aPoleIndex = 1; aPoleIndex <= aDegree + 1; ++aPoleIndex)
     {
-      const HelixControl first  = controlAt(start, patch, i);
-      const HelixControl last   = controlAt(end, patch, i);
-      const int          column = 3 * leg + 1;
-      poles(i, column)          = first.point;
-      poles(i, column + 1)      = first.point.Translated((Step / 3.0) * first.derivative);
-      poles(i, column + 2)      = last.point.Translated((-Step / 3.0) * last.derivative);
-      poles(i, column + 3)      = last.point;
-      const double weight       = degree == 2 && i == 2 ? std::sqrt(0.5) : 1.0;
-      for (int sample = 0; sample < 4; ++sample)
+      const HelixControl aFirst       = controlAt(aStart, thePatch, aPoleIndex);
+      const HelixControl aLast        = controlAt(anEnd, thePatch, aPoleIndex);
+      const int          aColumn      = 3 * aLeg + 1;
+      aPoles(aPoleIndex, aColumn)     = aFirst.point;
+      aPoles(aPoleIndex, aColumn + 1) = aFirst.point.Translated((Step / 3.0) * aFirst.derivative);
+      aPoles(aPoleIndex, aColumn + 2) = aLast.point.Translated((-Step / 3.0) * aLast.derivative);
+      aPoles(aPoleIndex, aColumn + 3) = aLast.point;
+      const double aWeight            = aDegree == 2 && aPoleIndex == 2 ? std::sqrt(0.5) : 1.0;
+      for (int aSample = 0; aSample < 4; ++aSample)
       {
-        if (!IsFinite(poles(i, column + sample).XYZ()))
+        if (!IsFinite(aPoles(aPoleIndex, aColumn + aSample).XYZ()))
         {
           throw Standard_ConstructionError("Helical envelope control points are not finite");
         }
-        weights(i, column + sample) = weight;
+        aWeights(aPoleIndex, aColumn + aSample) = aWeight;
       }
     }
   }
-  return new Geom_BSplineSurface(poles, weights, uk, vk, um, vm, degree, 3);
+  return new Geom_BSplineSurface(aPoles, aWeights, aUKnots, aVKnots, aUMults, aVMults, aDegree, 3);
 }
 
-gp_Pnt HelixSpan::analyticPoint(const HelixFrame& frame, int patch, double u) const
+gp_Pnt HelixSpan::analyticPoint(const HelixFrame& theFrame, int thePatch, double theU) const
 {
-  if (patch >= 4)
+  if (thePatch >= 4)
   {
-    const HelixControl first = controlAt(frame, patch, 1);
-    return first.point.Translated((u * Cylinder.Height) * gp_Vec(Cylinder.Axis));
+    const HelixControl aFirst = controlAt(theFrame, thePatch, 1);
+    return aFirst.point.Translated((theU * Cylinder.Height) * gp_Vec(Cylinder.Axis));
   }
-  const double b0 = (1.0 - u) * (1.0 - u);
-  const double b1 = std::sqrt(2.0) * u * (1.0 - u);
-  const double b2 = u * u;
-  return gp_Pnt((b0 * controlAt(frame, patch, 1).point.XYZ()
-                 + b1 * controlAt(frame, patch, 2).point.XYZ()
-                 + b2 * controlAt(frame, patch, 3).point.XYZ())
-                / (b0 + b1 + b2));
+  const double aB0 = (1.0 - theU) * (1.0 - theU);
+  const double aB1 = std::sqrt(2.0) * theU * (1.0 - theU);
+  const double aB2 = theU * theU;
+  return gp_Pnt((aB0 * controlAt(theFrame, thePatch, 1).point.XYZ()
+                 + aB1 * controlAt(theFrame, thePatch, 2).point.XYZ()
+                 + aB2 * controlAt(theFrame, thePatch, 3).point.XYZ())
+                / (aB0 + aB1 + aB2));
 }
 
-void HelixSpan::addEndpoint(BRepBuilderAPI_Sewing& sewing, const HelixFrame& frame, bool last) const
+void HelixSpan::addEndpoint(BRepBuilderAPI_Sewing& theSewing,
+                            const HelixFrame&      theFrame,
+                            bool                   theLast) const
 {
-  const double            pi        = std::acos(-1.0);
-  const gp_Dir&           direction = Cylinder.Axis;
-  const gp_Dir            x(frame.normal[0]);
-  const gp_Cylinder       cylinder(gp_Ax3(frame.base, direction, x), Cylinder.Radius);
-  BRepBuilderAPI_MakeFace side(cylinder,
-                               last ? -pi / 2.0 : pi / 2.0,
-                               last ? pi / 2.0 : 3.0 * pi / 2.0,
-                               0.0,
-                               Cylinder.Height);
-  sewing.Add(side.Face());
-  const gp_Pnt capCenter =
-    frame.base.Translated(last == PositiveAxial ? Cylinder.Height * gp_Vec(direction) : gp_Vec());
-  BRepBuilderAPI_MakeEdge rim(gp_Circ(gp_Ax2(capCenter, direction, x), Cylinder.Radius));
-  BRepBuilderAPI_MakeWire outline(rim.Edge());
-  BRepBuilderAPI_MakeFace cap(outline.Wire());
-  sewing.Add(cap.Face());
+  const double            aPi        = std::acos(-1.0);
+  const gp_Dir&           aDirection = Cylinder.Axis;
+  const gp_Dir            anX(theFrame.normal[0]);
+  const gp_Cylinder       aCylinder(gp_Ax3(theFrame.base, aDirection, anX), Cylinder.Radius);
+  BRepBuilderAPI_MakeFace aSide(aCylinder,
+                                theLast ? -aPi / 2.0 : aPi / 2.0,
+                                theLast ? aPi / 2.0 : 3.0 * aPi / 2.0,
+                                0.0,
+                                Cylinder.Height);
+  theSewing.Add(aSide.Face());
+  const gp_Pnt aCapCenter = theFrame.base.Translated(
+    theLast == PositiveAxial ? Cylinder.Height * gp_Vec(aDirection) : gp_Vec());
+  BRepBuilderAPI_MakeEdge aRim(gp_Circ(gp_Ax2(aCapCenter, aDirection, anX), Cylinder.Radius));
+  BRepBuilderAPI_MakeWire anOutline(aRim.Edge());
+  BRepBuilderAPI_MakeFace aCap(anOutline.Wire());
+  theSewing.Add(aCap.Face());
 }
 
 TopoDS_Face HelixSpan::uprightWall(double theRadius) const
@@ -454,9 +462,10 @@ TopoDS_Face HelixSpan::uprightWall(double theRadius) const
                                          gp_Pnt2d(End, End * aRise + aHigh),
                                          gp_Pnt2d(Begin, Begin * aRise + aHigh)};
   BRepBuilderAPI_MakeWire       aWire;
-  for (std::size_t i = 0; i < aCorners.size(); ++i)
+  for (std::size_t aCornerIndex = 0; aCornerIndex < aCorners.size(); ++aCornerIndex)
   {
-    GC_MakeSegment2d        aSegment(aCorners[i], aCorners[(i + 1) % aCorners.size()]);
+    GC_MakeSegment2d        aSegment(aCorners[aCornerIndex],
+                                     aCorners[(aCornerIndex + 1) % aCorners.size()]);
     BRepBuilderAPI_MakeEdge anEdge(aSegment.Value(), aSurface);
     aWire.Add(anEdge.Edge());
   }
@@ -468,23 +477,23 @@ TopoDS_Face HelixSpan::uprightWall(double theRadius) const
   return aFace.Face();
 }
 
-TopoDS_Solid HelixSpan::build(double                       tolerance,
+TopoDS_Solid HelixSpan::build(double                       theTolerance,
                               bool                         theExactWalls,
                               const Message_ProgressRange& theRange)
 {
   Message_ProgressScope aProgress(theRange, "Fit helical envelope", 2);
-  const double          length    = End - Begin;
-  const double          anInitial = std::ceil(length / THE_HELIX_INITIAL_STEP);
+  const double          aLength   = End - Begin;
+  const double          anInitial = std::ceil(aLength / THE_HELIX_INITIAL_STEP);
   if (!std::isfinite(anInitial) || anInitial < 1.0 || anInitial > THE_HELIX_MAX_INTERVALS)
   {
     throw Standard_ConstructionError("Helical envelope exceeds the fitting interval limit");
   }
   Intervals = std::max(2, static_cast<int>(anInitial));
-  std::array<occ::handle<Geom_BSplineSurface>, 6> surfaces;
+  std::array<occ::handle<Geom_BSplineSurface>, 6> aSurfaces;
   const int                                       aPatchCount = theExactWalls ? 4 : 6;
   if (theExactWalls)
   {
-    tolerance = std::min(tolerance, Precision::Confusion());
+    theTolerance = std::min(theTolerance, Precision::Confusion());
   }
   {
     // Adaptive fitting may finish at any refinement level.
@@ -497,41 +506,41 @@ TopoDS_Solid HelixSpan::build(double                       tolerance,
         return {};
       }
       Message_ProgressScope aPatchProgress(aFitProgress.Next(), "Fit patches", aPatchCount);
-      Step             = length / Intervals;
-      double deviation = 0.0;
-      for (int patch = 0; patch < aPatchCount; ++patch)
+      Step              = aLength / Intervals;
+      double aDeviation = 0.0;
+      for (int aPatch = 0; aPatch < aPatchCount; ++aPatch)
       {
         if (aPatchProgress.UserBreak())
         {
           return {};
         }
         const Message_ProgressRange aPatchRange = aPatchProgress.Next();
-        surfaces[patch]                         = makePatch(patch);
-        for (int interval = 0; interval < Intervals; ++interval)
+        aSurfaces[aPatch]                       = makePatch(aPatch);
+        for (int anInterval = 0; anInterval < Intervals; ++anInterval)
         {
           if (aPatchRange.UserBreak())
           {
             return {};
           }
-          for (const double fraction : {0.25, 0.5, 0.75})
+          for (const double aFraction : {0.25, 0.5, 0.75})
           {
-            const double     t     = (interval + fraction) * Step;
-            const HelixFrame frame = frameAt(t);
-            for (int i = 0; i <= 8; ++i)
+            const double     aT     = (anInterval + aFraction) * Step;
+            const HelixFrame aFrame = frameAt(aT);
+            for (int aSampleIndex = 0; aSampleIndex <= 8; ++aSampleIndex)
             {
-              const double u = i / 8.0;
+              const double aU = aSampleIndex / 8.0;
               const double anError =
-                analyticPoint(frame, patch, u).Distance(surfaces[patch]->Value(u, t));
+                analyticPoint(aFrame, aPatch, aU).Distance(aSurfaces[aPatch]->Value(aU, aT));
               if (!std::isfinite(anError))
               {
                 throw Standard_ConstructionError("Helical envelope deviation is not finite");
               }
-              deviation = std::max(deviation, anError);
+              aDeviation = std::max(aDeviation, anError);
             }
           }
         }
       }
-      if (deviation <= tolerance)
+      if (aDeviation <= theTolerance)
       {
         break;
       }
@@ -547,40 +556,40 @@ TopoDS_Solid HelixSpan::build(double                       tolerance,
     return {};
   }
 
-  BRepBuilderAPI_Sewing sewing(10.0 * Precision::Confusion());
-  for (int patch = 0; patch < aPatchCount; ++patch)
+  BRepBuilderAPI_Sewing aSewing(10.0 * Precision::Confusion());
+  for (int aPatch = 0; aPatch < aPatchCount; ++aPatch)
   {
-    BRepBuilderAPI_MakeFace face(surfaces[patch], Precision::Confusion());
-    if (!face.IsDone())
+    BRepBuilderAPI_MakeFace aFace(aSurfaces[aPatch], Precision::Confusion());
+    if (!aFace.IsDone())
     {
       throw Standard_ConstructionError("Unable to build a helical envelope face");
     }
-    sewing.Add(face.Face());
+    aSewing.Add(aFace.Face());
   }
   if (theExactWalls)
   {
     const double aPathRadius = Radial.Magnitude();
-    sewing.Add(uprightWall(aPathRadius - Cylinder.Radius));
-    sewing.Add(uprightWall(aPathRadius + Cylinder.Radius));
+    aSewing.Add(uprightWall(aPathRadius - Cylinder.Radius));
+    aSewing.Add(uprightWall(aPathRadius + Cylinder.Radius));
   }
-  addEndpoint(sewing, frameAt(0.0), false);
-  addEndpoint(sewing, frameAt(length), true);
-  sewing.Perform(aProgress.Next());
+  addEndpoint(aSewing, frameAt(0.0), false);
+  addEndpoint(aSewing, frameAt(aLength), true);
+  aSewing.Perform(aProgress.Next());
   if (aProgress.UserBreak())
   {
     return {};
   }
-  const TopoDS_Shape& shell = sewing.SewedShape();
-  if (shell.IsNull() || shell.ShapeType() != TopAbs_SHELL || sewing.NbFreeEdges() != 0)
+  const TopoDS_Shape& aShell = aSewing.SewedShape();
+  if (aShell.IsNull() || aShell.ShapeType() != TopAbs_SHELL || aSewing.NbFreeEdges() != 0)
   {
     throw Standard_ConstructionError("Helical envelope did not close");
   }
-  TopoDS_Solid result = BRepBuilderAPI_MakeSolid(TopoDS::Shell(shell)).Solid();
-  if (!BRepLib::OrientClosedSolid(result) || !BRepCheck_Analyzer(result).IsValid())
+  TopoDS_Solid aResult = BRepBuilderAPI_MakeSolid(TopoDS::Shell(aShell)).Solid();
+  if (!BRepLib::OrientClosedSolid(aResult) || !BRepCheck_Analyzer(aResult).IsValid())
   {
     throw Standard_ConstructionError("Helical envelope did not produce a valid solid");
   }
-  return result;
+  return aResult;
 }
 } // namespace
 
@@ -606,21 +615,21 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
   }
 
   CheckSolid(theSolid);
-  const CylinderGeometry cylinder = ReadCylinder(theSolid);
-  const double           angle    = std::abs(theMotion.Angle);
-  if (angle <= Precision::Angular())
+  const CylinderGeometry aCylinder = ReadCylinder(theSolid);
+  const double           anAngle   = std::abs(theMotion.Angle);
+  if (anAngle <= Precision::Angular())
   {
     return theRange.More() ? theSolid : TopoDS_Solid();
   }
 
-  const double pi       = std::acos(-1.0);
-  const double fullTurn = 2.0 * pi;
-  const gp_Vec pathAxis(theMotion.Axis.Direction());
-  const gp_Vec fromAxis(theMotion.Axis.Location(), cylinder.Base);
-  const gp_Vec radial        = fromAxis - fromAxis.Dot(pathAxis) * pathAxis;
-  const gp_Vec advance       = (theMotion.AdvancePerTurn / fullTurn) * pathAxis;
-  const double aPathRadius   = radial.Magnitude();
-  const gp_Vec anAxialTravel = angle * advance;
+  const double aPi       = std::acos(-1.0);
+  const double aFullTurn = 2.0 * aPi;
+  const gp_Vec aPathAxis(theMotion.Axis.Direction());
+  const gp_Vec aFromAxis(theMotion.Axis.Location(), aCylinder.Base);
+  const gp_Vec aRadial       = aFromAxis - aFromAxis.Dot(aPathAxis) * aPathAxis;
+  const gp_Vec anAdvance     = (theMotion.AdvancePerTurn / aFullTurn) * aPathAxis;
+  const double aPathRadius   = aRadial.Magnitude();
+  const gp_Vec anAxialTravel = anAngle * anAdvance;
   if (!std::isfinite(aPathRadius) || !std::isfinite(anAxialTravel.SquareMagnitude()))
   {
     throw Standard_ConstructionError("Helical path radius or axial travel is not finite");
@@ -630,60 +639,60 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
     return SweepTranslation(theSolid, anAxialTravel, theRange);
   }
   // Bound the overall angular extent before generating turn or velocity cuts.
-  if (angle > THE_HELIX_MAX_SPANS * pi)
+  if (anAngle > THE_HELIX_MAX_SPANS * aPi)
   {
     throw Standard_ConstructionError("Helical path exceeds the angular limit");
   }
-  const gp_Vec tangent = (theMotion.Angle < 0.0 ? -1.0 : 1.0) * pathAxis.Crossed(radial);
-  const gp_Vec axis(cylinder.Axis);
+  const gp_Vec aTangent = (theMotion.Angle < 0.0 ? -1.0 : 1.0) * aPathAxis.Crossed(aRadial);
+  const gp_Vec anAxis(aCylinder.Axis);
 
   // The axial velocity is a sinusoid plus a constant. Its sign determines
   // which half of each cap rim contributes to the envelope.
-  const double cosine    = tangent.Dot(axis);
-  const double sine      = -radial.Dot(axis);
-  const double constant  = advance.Dot(axis);
-  const double amplitude = std::hypot(cosine, sine);
-  if (!std::isfinite(amplitude) || !std::isfinite(constant))
+  const double aCosine     = aTangent.Dot(anAxis);
+  const double aSine       = -aRadial.Dot(anAxis);
+  const double aConstant   = anAdvance.Dot(anAxis);
+  const double anAmplitude = std::hypot(aCosine, aSine);
+  if (!std::isfinite(anAmplitude) || !std::isfinite(aConstant))
   {
     throw Standard_ConstructionError("Helical velocity is not finite");
   }
-  if (amplitude <= Precision::Confusion() && std::abs(constant) <= Precision::Confusion())
+  if (anAmplitude <= Precision::Confusion() && std::abs(aConstant) <= Precision::Confusion())
   {
     throw Standard_ConstructionError("Helical envelope requires axial motion on each span");
   }
 
-  std::vector<double> boundaries{0.0, angle};
-  const double        anExtraAngle = angle - fullTurn;
+  std::vector<double> aBoundaries{0.0, anAngle};
+  const double        anExtraAngle = anAngle - aFullTurn;
   // For parallel axes and a partial second turn, put the two temporary
   // section cuts in the repeated azimuth range if the middle cell can still
   // leave enough angular clearance between its endpoint cylinders.
   const bool useOverlapCuts =
-    cylinder.Axis.IsParallel(theMotion.Axis.Direction(), Precision::Angular())
-    && std::abs(theMotion.AdvancePerTurn) < cylinder.Height && cylinder.Radius < aPathRadius
-    && anExtraAngle > 0.0 && anExtraAngle < pi
-    && 0.6 * anExtraAngle > 2.0 * std::asin(cylinder.Radius / aPathRadius);
-  if (amplitude > std::abs(constant))
+    aCylinder.Axis.IsParallel(theMotion.Axis.Direction(), Precision::Angular())
+    && std::abs(theMotion.AdvancePerTurn) < aCylinder.Height && aCylinder.Radius < aPathRadius
+    && anExtraAngle > 0.0 && anExtraAngle < aPi
+    && 0.6 * anExtraAngle > 2.0 * std::asin(aCylinder.Radius / aPathRadius);
+  if (anAmplitude > std::abs(aConstant))
   {
-    const double phase      = std::atan2(sine, cosine);
-    const double root       = std::acos(-constant / amplitude);
-    const int    aTurnCount = static_cast<int>(std::ceil(angle / fullTurn));
-    for (const double offset : {phase - root, phase + root})
+    const double aPhase     = std::atan2(aSine, aCosine);
+    const double aRoot      = std::acos(-aConstant / anAmplitude);
+    const int    aTurnCount = static_cast<int>(std::ceil(anAngle / aFullTurn));
+    for (const double anOffset : {aPhase - aRoot, aPhase + aRoot})
     {
-      const double aFirstRoot = offset + fullTurn * std::ceil(-offset / fullTurn);
+      const double aFirstRoot = anOffset + aFullTurn * std::ceil(-anOffset / aFullTurn);
       for (int aTurnIndex = 0; aTurnIndex < aTurnCount; ++aTurnIndex)
       {
-        const double t = aFirstRoot + aTurnIndex * fullTurn;
-        if (t > Precision::Angular() && angle - t > Precision::Angular())
+        const double aT = aFirstRoot + aTurnIndex * aFullTurn;
+        if (aT > Precision::Angular() && anAngle - aT > Precision::Angular())
         {
-          boundaries.push_back(t);
+          aBoundaries.push_back(aT);
         }
       }
     }
   }
-  const auto buildSweep = [&](std::vector<double>          theBoundaries,
-                              const Message_ProgressRange& theSubRange,
-                              bool                         theSimplify,
-                              bool                         theExactWalls = false) -> TopoDS_Solid {
+  const auto aBuildSweep = [&](std::vector<double>          theBoundaries,
+                               const Message_ProgressRange& theSubRange,
+                               bool                         theSimplify,
+                               bool                         theExactWalls = false) -> TopoDS_Solid {
     std::sort(theBoundaries.begin(), theBoundaries.end());
     theBoundaries.erase(std::unique(theBoundaries.begin(), theBoundaries.end()),
                         theBoundaries.end());
@@ -694,46 +703,47 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
     Message_ProgressScope          aProgress(theSubRange,
                                              "Build helical spans",
                                              static_cast<double>(theBoundaries.size()));
-    TopoDS_Solid                   firstSpan;
-    NCollection_List<TopoDS_Shape> otherSpans;
-    for (std::size_t i = 1; i < theBoundaries.size(); ++i)
+    TopoDS_Solid                   aFirstSpan;
+    NCollection_List<TopoDS_Shape> anOtherSpans;
+    for (std::size_t aBoundaryIndex = 1; aBoundaryIndex < theBoundaries.size(); ++aBoundaryIndex)
     {
       if (aProgress.UserBreak())
       {
         return {};
       }
       const Message_ProgressRange aSpanRange = aProgress.Next();
-      const double                begin      = theBoundaries[i - 1];
-      const double                end        = theBoundaries[i];
-      if (end - begin <= Precision::Angular())
+      const double                aBegin     = theBoundaries[aBoundaryIndex - 1];
+      const double                anEnd      = theBoundaries[aBoundaryIndex];
+      if (anEnd - aBegin <= Precision::Angular())
       {
         continue;
       }
-      const double middle   = 0.5 * (begin + end);
-      const bool   positive = cosine * std::cos(middle) + sine * std::sin(middle) + constant > 0.0;
-      HelixSpan    span{cylinder, radial, tangent, advance, begin, end, positive};
-      const TopoDS_Solid sweptSpan =
-        span.build(theMotion.SurfaceTolerance, theExactWalls, aSpanRange);
+      const double aMiddle = 0.5 * (aBegin + anEnd);
+      const bool   aPositive =
+        aCosine * std::cos(aMiddle) + aSine * std::sin(aMiddle) + aConstant > 0.0;
+      HelixSpan          aSpan{aCylinder, aRadial, aTangent, anAdvance, aBegin, anEnd, aPositive};
+      const TopoDS_Solid aSweptSpan =
+        aSpan.build(theMotion.SurfaceTolerance, theExactWalls, aSpanRange);
       if (aProgress.UserBreak())
       {
         return {};
       }
-      if (firstSpan.IsNull())
+      if (aFirstSpan.IsNull())
       {
-        firstSpan = sweptSpan;
+        aFirstSpan = aSweptSpan;
       }
       else
       {
-        otherSpans.Append(sweptSpan);
+        anOtherSpans.Append(aSweptSpan);
       }
     }
-    return FuseSweep(firstSpan, otherSpans, aProgress.Next(), theSimplify);
+    return FuseSweep(aFirstSpan, anOtherSpans, aProgress.Next(), theSimplify);
   };
 
   const bool useContinuousSpan =
-    cylinder.Axis.IsParallel(theMotion.Axis.Direction(), Precision::Angular())
-    && std::abs(theMotion.AdvancePerTurn) / 2.0 > cylinder.Height
-    && aPathRadius - cylinder.Radius > Precision::Confusion();
+    aCylinder.Axis.IsParallel(theMotion.Axis.Direction(), Precision::Angular())
+    && std::abs(theMotion.AdvancePerTurn) / 2.0 > aCylinder.Height
+    && aPathRadius - aCylinder.Radius > Precision::Confusion();
   Message_ProgressScope aProgress(theRange,
                                   "Helical sweep",
                                   useContinuousSpan ? 2 : (useOverlapCuts ? 3 : 1));
@@ -744,7 +754,7 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
   {
     try
     {
-      return buildSweep({0.0, angle}, aProgress.Next(), false);
+      return aBuildSweep({0.0, anAngle}, aProgress.Next(), false);
     }
     catch (const Standard_Failure&)
     {
@@ -761,10 +771,10 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
     TopoDS_Solid aResult;
     try
     {
-      aResult = buildSweep({0.0, 0.8 * anExtraAngle, fullTurn + 0.2 * anExtraAngle, angle},
-                           aProgress.Next(),
-                           false,
-                           true);
+      aResult = aBuildSweep({0.0, 0.8 * anExtraAngle, aFullTurn + 0.2 * anExtraAngle, anAngle},
+                            aProgress.Next(),
+                            false,
+                            true);
     }
     catch (const Standard_Failure&)
     {
@@ -772,9 +782,9 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
       {
         try
         {
-          aResult = buildSweep({0.0, 0.8 * anExtraAngle, fullTurn + 0.2 * anExtraAngle, angle},
-                               aProgress.Next(),
-                               false);
+          aResult = aBuildSweep({0.0, 0.8 * anExtraAngle, aFullTurn + 0.2 * anExtraAngle, anAngle},
+                                aProgress.Next(),
+                                false);
         }
         catch (const Standard_Failure&)
         {
@@ -809,14 +819,14 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
   }
   for (int anIndex = 1; anIndex < THE_HELIX_MAX_SPANS; ++anIndex)
   {
-    const double t = anIndex * pi;
-    if (t >= angle)
+    const double aT = anIndex * aPi;
+    if (aT >= anAngle)
     {
       break;
     }
-    boundaries.push_back(t);
+    aBoundaries.push_back(aT);
   }
-  return aProgress.More() ? buildSweep(boundaries, aProgress.Next(), true) : TopoDS_Solid();
+  return aProgress.More() ? aBuildSweep(aBoundaries, aProgress.Next(), true) : TopoDS_Solid();
 }
 
 TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&                 theSolid,

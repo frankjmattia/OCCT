@@ -156,14 +156,14 @@ TopoDS_Solid makeRoundedFrustum(const gp_Ax2& theFrame,
     aSewing.Add(BRepBuilderAPI_MakeFace(aCone, 0.0, 2.0 * aPi, 0.5 * aLength, aLength).Face());
   }
 
-  const auto addCap = [&](double theZ, double theRadius) {
+  const auto anAddCap = [&](double theZ, double theRadius) {
     const gp_Ax2            aFrame(aLocation(theZ), theFrame.Direction(), theFrame.XDirection());
     BRepBuilderAPI_MakeEdge anEdge(gp_Circ(aFrame, theRadius));
     BRepBuilderAPI_MakeWire aWire(anEdge.Edge());
     aSewing.Add(BRepBuilderAPI_MakeFace(aWire.Wire()).Face());
   };
-  addCap(0.0, aBackRadius);
-  addCap(theWidth, aFrontRadius);
+  anAddCap(0.0, aBackRadius);
+  anAddCap(theWidth, aFrontRadius);
 
   aSewing.Perform();
   const TopoDS_Shape& aShell = aSewing.SewedShape();
@@ -351,15 +351,15 @@ TEST(BRepOffsetAPI_MakeSolidSweepTest, TetrahedronAlongZ)
   const gp_Pnt aZ(0.0, 0.0, 2.0);
 
   BRepBuilderAPI_Sewing aSewing;
-  const auto            addTriangle =
+  const auto            anAddTriangle =
     [&aSewing](const gp_Pnt& theFirst, const gp_Pnt& theSecond, const gp_Pnt& theThird) {
       BRepBuilderAPI_MakePolygon aTriangle(theFirst, theSecond, theThird, true);
       aSewing.Add(BRepBuilderAPI_MakeFace(aTriangle.Wire()).Face());
     };
-  addTriangle(anOrigin, anY, anX);
-  addTriangle(anOrigin, anX, aZ);
-  addTriangle(anOrigin, aZ, anY);
-  addTriangle(anX, anY, aZ);
+  anAddTriangle(anOrigin, anY, anX);
+  anAddTriangle(anOrigin, anX, aZ);
+  anAddTriangle(anOrigin, aZ, anY);
+  anAddTriangle(anX, anY, aZ);
   aSewing.Perform();
   const TopoDS_Shape& aShell = aSewing.SewedShape();
   ASSERT_FALSE(aShell.IsNull());
@@ -950,24 +950,26 @@ void checkRevolvingBox(double theRadialDrift)
   ASSERT_TRUE(BRepCheck_Analyzer(aSweep).IsValid());
   BRepClass3d_SolidClassifier aClassifier(aSweep);
   int                         anInside = 0, anOutside = 0;
-  for (double x : {0.19, 0.6, 1.2, 1.65, 2.2})
+  for (double anX : {0.19, 0.6, 1.2, 1.65, 2.2})
   {
-    for (double y : {1.7, 2.26, 2.53, 2.89, 3.26, 3.5})
+    for (double aY : {1.7, 2.26, 2.53, 2.89, 3.26, 3.5})
     {
-      for (double z : {-0.2, 0.32, 0.82, 1.27, 1.81, 2.1})
+      for (double aZ : {-0.2, 0.32, 0.82, 1.27, 1.81, 2.1})
       {
-        const gp_Pnt aPoint(x, y, z);
+        const gp_Pnt aPoint(anX, aY, aZ);
         double       aDistance = 10.0;
-        for (int i = 0; i <= 1024; ++i)
+        for (int aStationIndex = 0; aStationIndex <= 1024; ++aStationIndex)
         {
-          const double t      = aLength * i / 1024.0;
-          const double aPhase = (aRate / aSlope) * std::log(1.0 + aSlope * t);
-          const double yLocal = y * std::cos(aPhase) + z * std::sin(aPhase) - theRadialDrift * t;
-          const double zLocal = z * std::cos(aPhase) - y * std::sin(aPhase) + 0.05 * t;
-          const double xLocal = x - t;
-          aDistance           = std::min(
+          const double aT     = aLength * aStationIndex / 1024.0;
+          const double aPhase = (aRate / aSlope) * std::log(1.0 + aSlope * aT);
+          const double aYLocal =
+            aY * std::cos(aPhase) + aZ * std::sin(aPhase) - theRadialDrift * aT;
+          const double aZLocal  = aZ * std::cos(aPhase) - aY * std::sin(aPhase) + 0.05 * aT;
+          const double anXLocal = anX - aT;
+          aDistance             = std::min(
             aDistance,
-            std::max({-xLocal, xLocal - 1.0, 2.0 - yLocal, yLocal - 3.0, -zLocal, zLocal - 1.0}));
+            std::max(
+              {-anXLocal, anXLocal - 1.0, 2.0 - aYLocal, aYLocal - 3.0, -aZLocal, aZLocal - 1.0}));
         }
         // Discard samples within the maximum change between adjacent poses.
         if (std::abs(aDistance) < 0.003)
@@ -978,7 +980,7 @@ void checkRevolvingBox(double theRadialDrift)
         if (aDistance < 0.0)
         {
           ++anInside;
-          EXPECT_EQ(aClassifier.State(), TopAbs_IN) << x << ", " << y << ", " << z;
+          EXPECT_EQ(aClassifier.State(), TopAbs_IN) << anX << ", " << aY << ", " << aZ;
         }
         else
         {
@@ -1011,19 +1013,21 @@ void checkCurvedRigidSweep(bool theRotates)
   constexpr double                                aLength = 1.4;
   const BRepOffsetAPI_MakeSolidSweep::RigidMotion aMotion{
     [=](double theStation) {
-      const double t      = theStation - 2.0;
-      const double aPitch = theRotates ? 0.04 * t * t : 0.0;
-      const double aYaw   = theRotates ? 0.1 * t : 0.0;
+      const double aT     = theStation - 2.0;
+      const double aPitch = theRotates ? 0.04 * aT * aT : 0.0;
+      const double aYaw   = theRotates ? 0.1 * aT : 0.0;
       gp_Trsf      aPitchRotation, aYawRotation, aTranslation;
       aPitchRotation.SetRotation(gp::OY(), aPitch);
       aYawRotation.SetRotation(gp::OZ(), aYaw);
-      aTranslation.SetTranslation(
-        gp_Vec(1.3 * t - 0.3, 0.45 * t + 0.05 * t * t + 0.16, 0.38 * t + 0.10 * t * t + 0.1));
+      aTranslation.SetTranslation(gp_Vec(1.3 * aT - 0.3,
+                                         0.45 * aT + 0.05 * aT * aT + 0.16,
+                                         0.38 * aT + 0.10 * aT * aT + 0.1));
       const gp_Vec anAngular =
-        theRotates ? gp_Vec(-0.08 * t * std::sin(aYaw), 0.08 * t * std::cos(aYaw), 0.1) : gp_Vec();
+        theRotates ? gp_Vec(-0.08 * aT * std::sin(aYaw), 0.08 * aT * std::cos(aYaw), 0.1)
+                   : gp_Vec();
       return BRepOffsetAPI_MakeSolidSweep::RigidPose{aTranslation * aYawRotation * aPitchRotation,
                                                      anAngular,
-                                                     gp_Vec(1.3, 0.45 + 0.1 * t, 0.38 + 0.2 * t)};
+                                                     gp_Vec(1.3, 0.45 + 0.1 * aT, 0.38 + 0.2 * aT)};
     },
     2.0,
     2.0 + aLength,
@@ -1037,25 +1041,25 @@ void checkCurvedRigidSweep(bool theRotates)
 
   BRepClass3d_SolidClassifier aClassifier(aSweep);
   int                         anInside = 0, anOutside = 0;
-  for (double x : {-0.4, 0.12, 0.51, 0.87, 1.27, 1.76, 2.11, 2.3})
+  for (double anX : {-0.4, 0.12, 0.51, 0.87, 1.27, 1.76, 2.11, 2.3})
   {
-    for (double y : {0.17, 0.41, 0.72, 1.13, 1.56, 1.82})
+    for (double aY : {0.17, 0.41, 0.72, 1.13, 1.56, 1.82})
     {
-      for (double z : {0.12, 0.37, 0.81, 1.06, 1.42, 1.84})
+      for (double aZ : {0.12, 0.37, 0.81, 1.06, 1.42, 1.84})
       {
         double aDistance = 10.0;
-        for (int i = 0; i <= 1024; ++i)
+        for (int aStationIndex = 0; aStationIndex <= 1024; ++aStationIndex)
         {
-          const double t        = aLength * i / 1024.0;
-          const double aYaw     = theRotates ? 0.1 * t : 0.0;
-          const double aPitch   = theRotates ? 0.04 * t * t : 0.0;
-          const double dx       = x - (1.3 * t - 0.3);
-          const double dy       = y - (0.45 * t + 0.05 * t * t + 0.16);
-          const double dz       = z - (0.38 * t + 0.10 * t * t + 0.1);
-          const double aTurnedX = std::cos(aYaw) * dx + std::sin(aYaw) * dy;
-          const double aLocalX  = std::cos(aPitch) * aTurnedX - std::sin(aPitch) * dz;
-          const double aLocalY  = std::cos(aYaw) * dy - std::sin(aYaw) * dx;
-          const double aLocalZ  = std::sin(aPitch) * aTurnedX + std::cos(aPitch) * dz;
+          const double aT       = aLength * aStationIndex / 1024.0;
+          const double aYaw     = theRotates ? 0.1 * aT : 0.0;
+          const double aPitch   = theRotates ? 0.04 * aT * aT : 0.0;
+          const double aDx      = anX - (1.3 * aT - 0.3);
+          const double aDy      = aY - (0.45 * aT + 0.05 * aT * aT + 0.16);
+          const double aDz      = aZ - (0.38 * aT + 0.10 * aT * aT + 0.1);
+          const double aTurnedX = std::cos(aYaw) * aDx + std::sin(aYaw) * aDy;
+          const double aLocalX  = std::cos(aPitch) * aTurnedX - std::sin(aPitch) * aDz;
+          const double aLocalY  = std::cos(aYaw) * aDy - std::sin(aYaw) * aDx;
+          const double aLocalZ  = std::sin(aPitch) * aTurnedX + std::cos(aPitch) * aDz;
           aDistance             = std::min(
             aDistance,
             std::max({-aLocalX, aLocalX - 1.0, -aLocalY, aLocalY - 1.0, -aLocalZ, aLocalZ - 1.0}));
@@ -1065,11 +1069,11 @@ void checkCurvedRigidSweep(bool theRotates)
         {
           continue;
         }
-        aClassifier.Perform(gp_Pnt(x, y, z), 1e-6);
+        aClassifier.Perform(gp_Pnt(anX, aY, aZ), 1e-6);
         anInside += aDistance < 0.0;
         anOutside += aDistance > 0.0;
         EXPECT_EQ(aClassifier.State(), aDistance < 0.0 ? TopAbs_IN : TopAbs_OUT)
-          << x << ", " << y << ", " << z;
+          << anX << ", " << aY << ", " << aZ;
       }
     }
   }

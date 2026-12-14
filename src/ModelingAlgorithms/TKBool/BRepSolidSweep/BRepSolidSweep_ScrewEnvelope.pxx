@@ -76,33 +76,6 @@
 
 namespace
 {
-BRepSolidSweep::ScrewStationSchedule gScrewSchedule =
-  BRepSolidSweep::ScrewStationSchedule::Curvature;
-std::vector<BRepSolidSweep::ScrewPatchFit> gScrewFits;
-} // namespace
-
-void BRepSolidSweep::SetScrewStationSchedule(ScrewStationSchedule theSchedule)
-{
-  gScrewSchedule = theSchedule;
-}
-
-BRepSolidSweep::ScrewStationSchedule BRepSolidSweep::ActiveScrewStationSchedule()
-{
-  return gScrewSchedule;
-}
-
-void BRepSolidSweep::ClearScrewPatchFits()
-{
-  gScrewFits.clear();
-}
-
-const std::vector<BRepSolidSweep::ScrewPatchFit>& BRepSolidSweep::ScrewPatchFits()
-{
-  return gScrewFits;
-}
-
-namespace
-{
 const double pi = std::acos(-1.0);
 
 struct Band
@@ -241,6 +214,34 @@ AxisymmetricBody readBody(const TopoDS_Solid&                      theSolid,
           std::move(bands)};
 }
 
+enum class ScrewStationSchedule
+{
+  Uniform,
+  Curvature
+};
+
+struct ScrewPatchFit
+{
+  GeomAbs_SurfaceType SurfaceType;
+  int                 SurfaceMeridian;
+  int                 ContactMeridian;
+  int                 ProposedMeridian;
+  int                 ProposedScrew;
+  int                 UniformMeridian;
+  int                 UniformScrew;
+  int                 Attempts;
+  int                 AcceptedMeridian;
+  int                 AcceptedScrew;
+  double              CoarseDeviation;
+  double              DenseDeviation;
+};
+
+struct ScrewFitContext
+{
+  ScrewStationSchedule       Schedule = ScrewStationSchedule::Curvature;
+  std::vector<ScrewPatchFit> Fits;
+};
+
 // In the co-rotating frame the velocity field is stationary. At each
 // meridian station the tangency equation is a*cos(phi) + b*sin(phi) + c = 0.
 struct ScrewEnvelope
@@ -261,8 +262,11 @@ struct ScrewEnvelope
   double                    rise, angle;
   int                       timeIntervals;
   std::vector<MeridianBand> bands;
+  ScrewFitContext*          myFitContext;
 
-  ScrewEnvelope(const AxisymmetricBody& body, const BRepSolidSweep_Sweep::ScrewMotion& motion)
+  ScrewEnvelope(const AxisymmetricBody&                  body,
+                const BRepSolidSweep_Sweep::ScrewMotion& motion,
+                ScrewFitContext*                         theFitContext = nullptr)
       : base(body.Base),
         axis(body.Axis),
         width(body.Width),
@@ -273,7 +277,8 @@ struct ScrewEnvelope
         vertical(motion.Axis.Direction()),
         rise(motion.AdvancePerTurn / (2.0 * pi)),
         angle(motion.Angle),
-        timeIntervals(static_cast<int>(std::ceil(angle / (pi / 64.0))))
+        timeIntervals(static_cast<int>(std::ceil(angle / (pi / 64.0)))),
+        myFitContext(theFitContext)
   {
     const gp_Vec offset(rotation.Location(), base);
     const gp_Vec baseRadial = offset - offset.Dot(vertical) * vertical;
@@ -745,8 +750,9 @@ struct ScrewEnvelope
                    int&                   count,
                    double                 tolerance)
   {
-    const bool useCurvature    = gScrewSchedule == BRepSolidSweep::ScrewStationSchedule::Curvature;
-    const int  uniformMeridian = 32;
+    const bool useCurvature =
+      myFitContext == nullptr || myFitContext->Schedule == ScrewStationSchedule::Curvature;
+    const int uniformMeridian = 32;
     const int  uniformScrew    = std::max(timeIntervals, 1);
     for (int branch : {-1, 1})
     {
@@ -823,8 +829,9 @@ struct ScrewEnvelope
           throw Standard_Failure("Could not build a valid screw envelope patch");
         sewing.Add(face.Face());
         ++count;
-        gScrewFits.push_back(
-          BRepSolidSweep::ScrewPatchFit{static_cast<int>(bands[part].Surface->GetType()),
+        if (myFitContext != nullptr)
+        {
+          myFitContext->Fits.push_back({bands[part].Surface->GetType(),
                                         surfaceMeridian,
                                         contactMeridian,
                                         proposedMeridian,
@@ -836,6 +843,7 @@ struct ScrewEnvelope
                                         steps,
                                         coarse,
                                         dense});
+        }
         accepted = true;
       }
       if (!accepted)

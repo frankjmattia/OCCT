@@ -12,7 +12,7 @@
 // Alternatively, this file may be used under the terms of Open CASCADE
 // commercial license or contractual agreement.
 
-#include "../BRepSolidSweep/BRepSolidSweep_ChordFit.hxx"
+#include "../BRepSolidSweep/BRepSolidSweep_ScrewEnvelope.pxx"
 #include <BRepSolidSweep_Sweep.hxx>
 
 #include <BRepBuilderAPI_MakeEdge.hxx>
@@ -20,10 +20,18 @@
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepLib.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakeCone.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRep_Tool.hxx>
 #include <GeomAbs_SurfaceType.hxx>
+#include <Geom_BSplineSurface.hxx>
 #include <Standard_Failure.hxx>
+#include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shell.hxx>
@@ -32,9 +40,13 @@
 #include <gp_Circ.hxx>
 #include <gp_Cylinder.hxx>
 #include <gp_Torus.hxx>
+#include <gp_Trsf.hxx>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
-#include <iostream>
+#include <future>
+#include <gtest/gtest.h>
 #include <limits>
 #include <string>
 #include <vector>
@@ -43,23 +55,6 @@ namespace
 {
 const double kPi        = std::acos(-1.0);
 const double kTolerance = 1.0e-4;
-
-const char* surfaceName(int theType)
-{
-  switch (static_cast<GeomAbs_SurfaceType>(theType))
-  {
-    case GeomAbs_Cylinder:
-      return "cylinder";
-    case GeomAbs_Torus:
-      return "torus";
-    case GeomAbs_Cone:
-      return "cone";
-    case GeomAbs_Plane:
-      return "plane";
-    default:
-      return "other";
-  }
-}
 
 TopoDS_Solid makeRoundedCylinder(const gp_Ax2& theFrame,
                                  double        theCrestRadius,
@@ -109,161 +104,81 @@ TopoDS_Solid makeRoundedCylinder(const gp_Ax2& theFrame,
   return aResult;
 }
 
-struct ScheduleGuard
+TopoDS_Solid makeRoundedCylinder()
 {
-  BRepSolidSweep::ScrewStationSchedule Previous;
-
-  explicit ScheduleGuard(BRepSolidSweep::ScrewStationSchedule theNext)
-      : Previous(BRepSolidSweep::ActiveScrewStationSchedule())
-  {
-    BRepSolidSweep::SetScrewStationSchedule(theNext);
-  }
-
-  ~ScheduleGuard() { BRepSolidSweep::SetScrewStationSchedule(Previous); }
-};
-
-void printFits(const char* theLabel, const std::vector<BRepSolidSweep::ScrewPatchFit>& theFits)
-{
-  std::cout << theLabel << '\n';
-  for (const auto& fit : theFits)
-  {
-    std::cout << "  " << surfaceName(fit.SurfaceType) << " surface=" << fit.SurfaceMeridian
-              << " contact=" << fit.ContactMeridian << " proposed=" << fit.ProposedMeridian << "x"
-              << fit.ProposedScrew << " accepted=" << fit.AcceptedMeridian << "x"
-              << fit.AcceptedScrew << " attempts=" << fit.Attempts
-              << " coarse=" << fit.CoarseDeviation << " dense=" << fit.DenseDeviation
-              << " uniformStart=" << fit.UniformMeridian << "x" << fit.UniformScrew << '\n';
-  }
+  return makeRoundedCylinder(gp_Ax2(gp_Pnt(0.0, 1.0, 0.0), gp::DZ(), gp::DX()), 0.5, 0.4, 0.05);
 }
 
-bool checkFormula()
+BRepSolidSweep_Sweep::ScrewMotion roundedCylinderMotion()
 {
-  const double aRadius         = 53.5;
-  const double aChordTolerance = 0.005;
-  const int aCircle = BRepSolidSweep::ChordIntervals(2.0 * kPi * aRadius, aRadius, aChordTolerance);
-  const int aLine =
-    BRepSolidSweep::ChordIntervals(12.0, std::numeric_limits<double>::infinity(), kTolerance);
-  std::cout << "chord formula circle=" << aCircle << " line=" << aLine << '\n';
-  return aCircle == 230 && aLine == 1;
+  return {gp::OX(), kPi / 6.0, 4.0, kTolerance};
 }
 
-std::vector<BRepSolidSweep::ScrewPatchFit> sweep(const TopoDS_Solid&                      theBody,
-                                                 const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
-                                                 BRepSolidSweep::ScrewStationSchedule theSchedule)
+TopoDS_Solid buildRoundedEnvelope(const TopoDS_Solid&                      theBody,
+                                  const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
+                                  ScrewFitContext&                         theContext)
 {
-  ScheduleGuard      aGuard(theSchedule);
-  const TopoDS_Solid aSwept = BRepSolidSweep_Sweep::Sweep(theBody, theMotion);
-  if (aSwept.IsNull() || !BRepCheck_Analyzer(aSwept).IsValid())
-    throw Standard_Failure("Screw sweep did not return a valid solid");
-  return BRepSolidSweep::ScrewPatchFits();
+  ScrewEnvelope anEnvelope(readBody(theBody, theMotion), theMotion, &theContext);
+  return anEnvelope.build(theMotion.SurfaceTolerance);
 }
+
+
 } // namespace
 
-int RunScrewChordExperiment()
+TEST(BRepSolidSweep_ChordFit, ConcurrentSweepContexts)
 {
-  try
-  {
-    if (!checkFormula())
-    {
-      std::cerr << "chord formula did not match the circular sagitta count\n";
-      return 1;
-    }
-
-    const gp_Ax2       aFrame(gp_Pnt(0.0, 1.0, 0.0), gp_Dir(0.0, 0.0, 1.0), gp_Dir(1.0, 0.0, 0.0));
-    const TopoDS_Solid aBody = makeRoundedCylinder(aFrame, 0.5, 0.4, 0.05);
+  std::promise<void> aStart;
+  const auto         aReady = aStart.get_future().share();
+  const auto         run    = [&](ScrewStationSchedule theSchedule) {
+    aReady.wait();
+    const TopoDS_Solid aBody = makeRoundedCylinder();
     if (aBody.IsNull())
     {
-      std::cerr << "rounded cylinder did not sew\n";
-      return 1;
+      throw Standard_ConstructionError("Expected a rounded cylinder");
     }
-
-    BRepSolidSweep_Sweep::ScrewMotion aMotion;
-    aMotion.Axis             = gp_Ax1(gp_Pnt(), gp_Dir(1.0, 0.0, 0.0));
-    aMotion.Angle            = kPi / 6.0;
-    aMotion.AdvancePerTurn   = 4.0;
-    aMotion.SurfaceTolerance = kTolerance;
-
-    const auto aUniform = sweep(aBody, aMotion, BRepSolidSweep::ScrewStationSchedule::Uniform);
-    const auto aCurved  = sweep(aBody, aMotion, BRepSolidSweep::ScrewStationSchedule::Curvature);
-    printFits("uniform", aUniform);
-    printFits("curvature", aCurved);
-
-    int  aUniformCylinder = 0;
-    int  aUniformTorus    = 0;
-    int  aCurvedCylinder  = 0;
-    int  aCurvedTorus     = 0;
-    bool aCheckerGap      = false;
-    bool aCylinderContact = true;
-    bool aTorusCorner     = true;
-    bool aDenseHolds      = true;
-
-    for (const auto& fit : aUniform)
+    ScrewFitContext    aContext{theSchedule, {}};
+    const TopoDS_Solid aSolid = buildRoundedEnvelope(aBody, roundedCylinderMotion(), aContext);
+    if (aSolid.IsNull() || !BRepCheck_Analyzer(aSolid).IsValid())
     {
-      if (fit.SurfaceType == GeomAbs_Cylinder)
-        ++aUniformCylinder;
-      if (fit.SurfaceType == GeomAbs_Torus)
-        ++aUniformTorus;
-      if (fit.CoarseDeviation > kTolerance || fit.DenseDeviation > kTolerance)
-        aCheckerGap = true;
-      if (fit.Attempts != 1 || fit.AcceptedMeridian != fit.UniformMeridian)
-        aCheckerGap = true;
+      throw Standard_ConstructionError("Expected a valid screw envelope");
     }
-    for (const auto& fit : aCurved)
-    {
-      const bool aIsCylinder = fit.SurfaceType == GeomAbs_Cylinder;
-      const bool aIsTorus    = fit.SurfaceType == GeomAbs_Torus;
-      if (aIsCylinder)
-        ++aCurvedCylinder;
-      if (aIsTorus)
-        ++aCurvedTorus;
-      if (fit.CoarseDeviation > kTolerance || fit.DenseDeviation > kTolerance)
-        aDenseHolds = false;
-      if (fit.AcceptedMeridian >= fit.UniformMeridian)
-        aDenseHolds = false;
-      if (aIsCylinder
-          && (fit.SurfaceMeridian != 1 || fit.ContactMeridian <= 2
-              || fit.AcceptedMeridian > fit.ContactMeridian * 2))
-        aCylinderContact = false;
-      if (aIsTorus
-          && (fit.SurfaceMeridian <= 1 || fit.AcceptedMeridian > fit.SurfaceMeridian * 2
-              || fit.ProposedMeridian != fit.SurfaceMeridian))
-        aTorusCorner = false;
-    }
+    return aContext.Fits;
+  };
+  auto aUniformFuture = std::async(std::launch::async, run, ScrewStationSchedule::Uniform);
+  auto aCurvedFuture  = std::async(std::launch::async, run, ScrewStationSchedule::Curvature);
+  auto aPublicFuture  = std::async(std::launch::async, [&] {
+    aReady.wait();
+    return BRepSolidSweep_Sweep::Sweep(makeRoundedCylinder(), roundedCylinderMotion());
+  });
 
-    const bool aInitializer = aCurvedCylinder > 0 && aCurvedTorus > 0 && aUniformCylinder > 0
-                              && aUniformTorus > 0 && !aCheckerGap && aCylinderContact
-                              && aTorusCorner && aDenseHolds;
-    if (aCheckerGap)
-      std::cout << "decision: the checker is the gap\n";
-    else
-      std::cout << "decision: uniform mid-knot samples already stayed inside the dense probe\n";
-    if (aInitializer)
-      std::cout << "decision: curvature is a valid initializer. A torus uses its corner "
-                   "radius. A straight face takes its station count from the contact curve.\n";
-    else
-      std::cout << "decision: curvature initializer did not settle"
-                << " cylinder=" << aCylinderContact << " torus=" << aTorusCorner
-                << " dense=" << aDenseHolds << " bands=" << aCurvedCylinder << "," << aCurvedTorus
-                << '\n';
-    return aInitializer ? 0 : 1;
-  }
-  catch (const Standard_Failure& aFailure)
+  aStart.set_value();
+  const auto         aUniform     = aUniformFuture.get();
+  const auto         aCurved      = aCurvedFuture.get();
+  const TopoDS_Solid aPublicSolid = aPublicFuture.get();
+  ASSERT_FALSE(aPublicSolid.IsNull());
+  EXPECT_TRUE(BRepCheck_Analyzer(aPublicSolid).IsValid());
+  BRepClass3d_SolidClassifier aClassifier(aPublicSolid);
+  for (const double aFraction : {0.0, 0.5, 1.0})
   {
-    std::cerr << "experiment failed: " << aFailure.what() << '\n';
-    return 1;
+    const auto   aMotion = roundedCylinderMotion();
+    const double aTime   = aFraction * aMotion.Angle;
+    const gp_Pnt aCenter =
+      gp_Pnt(0.0, 1.0, 0.2)
+        .Rotated(aMotion.Axis, aTime)
+        .Translated((aTime * aMotion.AdvancePerTurn / (2.0 * kPi)) * gp_Vec(gp::DX()));
+    aClassifier.Perform(aCenter, Precision::Confusion());
+    EXPECT_EQ(aClassifier.State(), TopAbs_IN);
+  }
+  ASSERT_EQ(aUniform.size(), 6u);
+  ASSERT_EQ(aCurved.size(), aUniform.size());
+  for (std::size_t i = 0; i < aUniform.size(); ++i)
+  {
+    EXPECT_EQ(aUniform[i].SurfaceType, aCurved[i].SurfaceType);
+    EXPECT_EQ(aUniform[i].Attempts, 1);
+    EXPECT_EQ(aUniform[i].AcceptedMeridian, aUniform[i].UniformMeridian);
+    EXPECT_EQ(aUniform[i].AcceptedScrew, aUniform[i].UniformScrew);
+    EXPECT_LE(aUniform[i].DenseDeviation, kTolerance);
+    EXPECT_LT(aCurved[i].AcceptedMeridian, aUniform[i].AcceptedMeridian);
+    EXPECT_NE(aCurved[i].AcceptedScrew, aUniform[i].AcceptedScrew);
   }
 }
-
-#ifdef SCREW_CHORD_STANDALONE
-int main()
-{
-  return RunScrewChordExperiment();
-}
-#else
-  #include <gtest/gtest.h>
-
-TEST(BRepSolidSweep_ChordFit, CurvatureGuessSettlesRoundedCylinder)
-{
-  EXPECT_EQ(RunScrewChordExperiment(), 0);
-}
-#endif

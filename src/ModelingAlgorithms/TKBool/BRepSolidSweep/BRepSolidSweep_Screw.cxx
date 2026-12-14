@@ -25,7 +25,6 @@ TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(
 
 TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid& theSolid, const ScrewMotion& theMotion)
 {
-  BRepSolidSweep::ClearScrewPatchFits();
   if (!std::isfinite(theMotion.Angle) || theMotion.Angle < 0.0 || theMotion.Angle > 4.0 * pi
       || !std::isfinite(theMotion.AdvancePerTurn) || !std::isfinite(theMotion.SurfaceTolerance)
       || theMotion.SurfaceTolerance <= Precision::Confusion())

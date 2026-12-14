@@ -29,8 +29,12 @@
 #include <BRepLib.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRepPrimAPI_MakeSphere.hxx>
+#include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <GProp_GProps.hxx>
+#include <Message_ProgressIndicator.hxx>
+#include <Standard_ConstructionError.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
@@ -46,10 +50,39 @@
 #include <gp_Pln.hxx>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <future>
+#include <limits>
+#include <vector>
 
 namespace
 {
+double volume(const TopoDS_Shape& theShape, double theTolerance = 1.0e-9)
+{
+  GProp_GProps aProperties;
+  BRepGProp::VolumeProperties(theShape, aProperties, theTolerance);
+  return aProperties.Mass();
+}
+
+std::vector<double> subshapeTolerances(const TopoDS_Solid& theBody)
+{
+  std::vector<double> aTolerances;
+  for (TopExp_Explorer aFace(theBody, TopAbs_FACE); aFace.More(); aFace.Next())
+  {
+    aTolerances.push_back(BRep_Tool::Tolerance(TopoDS::Face(aFace.Current())));
+  }
+  for (TopExp_Explorer anEdge(theBody, TopAbs_EDGE); anEdge.More(); anEdge.Next())
+  {
+    aTolerances.push_back(BRep_Tool::Tolerance(TopoDS::Edge(anEdge.Current())));
+  }
+  for (TopExp_Explorer aVertex(theBody, TopAbs_VERTEX); aVertex.More(); aVertex.Next())
+  {
+    aTolerances.push_back(BRep_Tool::Tolerance(TopoDS::Vertex(aVertex.Current())));
+  }
+  return aTolerances;
+}
+
 TopoDS_Solid makeRoundedFrustum(const gp_Ax2& theFrame,
                                 double        theCrestRadius,
                                 double        theWidth,
@@ -112,10 +145,14 @@ TopoDS_Solid makeRoundedFrustum(const gp_Ax2& theFrame,
   aSewing.Perform();
   const TopoDS_Shape& aShell = aSewing.SewedShape();
   if (aShell.IsNull() || aShell.ShapeType() != TopAbs_SHELL || aSewing.NbFreeEdges() != 0)
+  {
     return {};
+  }
   TopoDS_Solid aResult = BRepBuilderAPI_MakeSolid(TopoDS::Shell(aShell)).Solid();
   if (!BRepLib::OrientClosedSolid(aResult))
+  {
     return {};
+  }
   return aResult;
 }
 } // namespace
@@ -152,6 +189,72 @@ TEST(BRepOffsetAPI_MakeSolidSweepTest, AxisymmetricBodiesAlongScrewMotion)
     aClassifier.Perform(gp_Pnt(0.0, 0.0, aCenter.Z()), 1.0e-7);
     EXPECT_EQ(aClassifier.State(), TopAbs_OUT);
   }
+}
+
+TEST(BRepOffsetAPI_MakeSolidSweepTest, RejectsInvalidTranslationInputs)
+{
+  const TopoDS_Solid aBox = BRepPrimAPI_MakeBox(2.0, 3.0, 4.0).Solid();
+  const double       aNaN = std::numeric_limits<double>::quiet_NaN();
+  const double       aMax = std::numeric_limits<double>::max();
+  const gp_Vec       aTranslation(1.0, 0.0, 0.0);
+  TopoDS_Solid       anEmpty;
+  BRep_Builder().MakeSolid(anEmpty);
+  EXPECT_THROW(BRepOffsetAPI_MakeSolidSweep::Sweep(TopoDS_Solid(), aTranslation),
+               Standard_ConstructionError);
+  EXPECT_THROW(BRepOffsetAPI_MakeSolidSweep::Sweep(anEmpty, gp_Vec()), Standard_ConstructionError);
+  EXPECT_THROW(BRepOffsetAPI_MakeSolidSweep::Sweep(aBox, gp_Vec(aNaN, 0.0, 0.0)),
+               Standard_ConstructionError);
+  EXPECT_THROW(BRepOffsetAPI_MakeSolidSweep::Sweep(aBox, gp_Vec(aMax, aMax, 0.0)),
+               Standard_ConstructionError);
+  EXPECT_THROW(
+    BRepOffsetAPI_MakeSolidSweep::Sweep(BRepPrimAPI_MakeSphere(1.0).Solid(), aTranslation),
+    Standard_ConstructionError);
+
+  NCollection_Sequence<gp_Vec> anOffsets;
+  EXPECT_THROW(BRepOffsetAPI_MakeSolidSweep::Sweep(aBox, anOffsets), Standard_ConstructionError);
+  anOffsets.Append(gp_Vec(-aMax, 0.0, 0.0));
+  anOffsets.Append(gp_Vec(aMax, 0.0, 0.0));
+  EXPECT_THROW(BRepOffsetAPI_MakeSolidSweep::Sweep(aBox, anOffsets), Standard_ConstructionError);
+  anOffsets.Append(gp_Vec(0.0, aNaN, 0.0));
+  EXPECT_THROW(BRepOffsetAPI_MakeSolidSweep::Sweep(aBox, anOffsets), Standard_ConstructionError);
+}
+
+TEST(BRepOffsetAPI_MakeSolidSweepTest, StationaryAndSingleOffsetMotions)
+{
+  const TopoDS_Solid aBox = BRepPrimAPI_MakeBox(2.0, 3.0, 4.0).Solid();
+  EXPECT_TRUE(BRepOffsetAPI_MakeSolidSweep::Sweep(aBox, gp_Vec()).IsEqual(aBox));
+
+  NCollection_Sequence<gp_Vec> anOffsets;
+  anOffsets.Append(gp_Vec());
+  anOffsets.Append(gp_Vec());
+  EXPECT_TRUE(BRepOffsetAPI_MakeSolidSweep::Sweep(aBox, anOffsets).IsEqual(aBox));
+
+  anOffsets.Clear();
+  anOffsets.Append(gp_Vec(4.0, -2.0, 1.0));
+  const TopoDS_Solid aPlaced = BRepOffsetAPI_MakeSolidSweep::Sweep(aBox, anOffsets);
+  EXPECT_TRUE(aPlaced.IsPartner(aBox));
+  EXPECT_TRUE(BRepCheck_Analyzer(aPlaced).IsValid());
+  GProp_GProps aProperties;
+  BRepGProp::VolumeProperties(aPlaced, aProperties);
+  EXPECT_NEAR(aProperties.Mass(), 24.0, 1.0e-9);
+  EXPECT_LT(aProperties.CentreOfMass().Distance(gp_Pnt(5.0, -0.5, 3.0)), 1.0e-9);
+}
+
+TEST(BRepOffsetAPI_MakeSolidSweepTest, ConcurrentObliqueSweepsPreserveCylinder)
+{
+  const TopoDS_Solid        aBody       = BRepPrimAPI_MakeCylinder(2.0, 3.0).Solid();
+  const std::vector<double> aTolerances = subshapeTolerances(aBody);
+  const gp_Vec              aMotion(4.0, 0.0, 2.0);
+  std::future<TopoDS_Solid> aSecondSweep  = std::async(std::launch::async, [&] {
+    return BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, aMotion);
+  });
+  const TopoDS_Solid        aResult       = BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, aMotion);
+  const TopoDS_Solid        aSecondResult = aSecondSweep.get();
+  EXPECT_EQ(subshapeTolerances(aBody), aTolerances);
+  EXPECT_TRUE(BRepCheck_Analyzer(aBody).IsValid());
+  ASSERT_TRUE(BRepCheck_Analyzer(aResult).IsValid());
+  ASSERT_TRUE(BRepCheck_Analyzer(aSecondResult).IsValid());
+  EXPECT_NEAR(volume(aResult), volume(aSecondResult), 1.0e-8);
 }
 
 TEST(BRepOffsetAPI_MakeSolidSweepTest, BoxAlongX)
@@ -480,6 +583,91 @@ TEST(BRepOffsetAPI_MakeSolidSweepTest, CylinderAlongCrossingPolyline)
   EXPECT_EQ(aHorizontalFaces, 2);
 }
 
+TEST(BRepOffsetAPI_MakeSolidSweepTest, RejectsUnboundedOrInvalidHelicalPaths)
+{
+  using HelicalTranslation = BRepOffsetAPI_MakeSolidSweep::HelicalTranslation;
+  const gp_Ax1       aPathAxis(gp_Pnt(), gp_Dir(0.0, 0.0, 1.0));
+  const TopoDS_Solid aBody =
+    BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(6.0, 0.0, 0.0), aPathAxis.Direction()), 1.0, 2.0)
+      .Solid();
+  const double aMax       = std::numeric_limits<double>::max();
+  const double aNaN       = std::numeric_limits<double>::quiet_NaN();
+  const double anInfinity = std::numeric_limits<double>::infinity();
+  const gp_Ax1 aDistantAxis(gp_Pnt(aMax, 0.0, 0.0), aPathAxis.Direction());
+  for (const HelicalTranslation& aMotion : {HelicalTranslation{aPathAxis, aMax, 5.0},
+                                            HelicalTranslation{aPathAxis, -aMax, 5.0},
+                                            HelicalTranslation{aPathAxis, 1.0e9, 5.0},
+                                            HelicalTranslation{aPathAxis, aNaN, 5.0},
+                                            HelicalTranslation{aPathAxis, 1.0, aMax},
+                                            HelicalTranslation{aPathAxis, 1.0, anInfinity},
+                                            HelicalTranslation{aPathAxis, 1.0, 5.0, 0.0},
+                                            HelicalTranslation{aPathAxis, 1.0, 5.0, aNaN},
+                                            HelicalTranslation{aDistantAxis, 1.0, 5.0}})
+  {
+    EXPECT_THROW(BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, aMotion), Standard_ConstructionError);
+  }
+  // This tilted path stays within the turn limit but exceeds the number of
+  // allowed spans after adding the axial-velocity sign changes.
+  const TopoDS_Solid aTilted =
+    BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(6.0, 0.0, 0.0), gp_Dir(0.6, 0.0, 0.8)), 1.0, 2.0)
+      .Solid();
+  EXPECT_THROW(BRepOffsetAPI_MakeSolidSweep::Sweep(
+                 aTilted,
+                 HelicalTranslation{aPathAxis, 130.0 * std::acos(-1.0), 1.0}),
+               Standard_ConstructionError);
+  EXPECT_THROW(
+    BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, HelicalTranslation{aPathAxis, 0.6, 5.0, 1.0e-25}),
+    Standard_ConstructionError);
+  EXPECT_TRUE(BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, HelicalTranslation{aPathAxis, 0.0, 5.0})
+                .IsEqual(aBody));
+}
+
+TEST(BRepOffsetAPI_MakeSolidSweepTest, CoaxialHelixMatchesStraightTranslation)
+{
+  const gp_Ax1       aPathAxis(gp_Pnt(), gp_Dir(0.0, 0.0, 1.0));
+  const TopoDS_Solid aBody = BRepPrimAPI_MakeCylinder(1.0, 2.0).Solid();
+  const double       aTurn = 2.0 * std::acos(-1.0);
+  const BRepOffsetAPI_MakeSolidSweep::HelicalTranslation aMotion{aPathAxis, -aTurn, -3.0};
+  const TopoDS_Solid aHelix = BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, aMotion);
+  const TopoDS_Solid aLine  = BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, gp_Vec(0.0, 0.0, -3.0));
+  ASSERT_TRUE(BRepCheck_Analyzer(aHelix).IsValid());
+  EXPECT_NEAR(volume(aHelix), volume(aLine), 1.0e-9);
+  BRepClass3d_SolidClassifier aClassifier(aHelix, gp_Pnt(0.0, 0.0, -2.5), 1.0e-7);
+  EXPECT_EQ(aClassifier.State(), TopAbs_IN);
+  aClassifier.Perform(gp_Pnt(0.0, 0.0, 3.0), 1.0e-7);
+  EXPECT_EQ(aClassifier.State(), TopAbs_OUT);
+}
+
+TEST(BRepOffsetAPI_MakeSolidSweepTest, HelixSupportsDownstreamCut)
+{
+  const gp_Ax1       aPathAxis(gp_Pnt(), gp_Dir(0.0, 0.0, 1.0));
+  const TopoDS_Solid aBody =
+    BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(6.0, 0.0, 0.0), aPathAxis.Direction()), 1.0, 3.0)
+      .Solid();
+  const TopoDS_Solid aResult = BRepOffsetAPI_MakeSolidSweep::Sweep(
+    aBody,
+    BRepOffsetAPI_MakeSolidSweep::HelicalTranslation{aPathAxis, 1.3, 12.0});
+  const TopoDS_Solid aTool = BRepPrimAPI_MakeBox(gp_Pnt(5.8, -0.4, -0.5), 0.4, 0.3, 1.0).Solid();
+  NCollection_List<TopoDS_Shape> anArguments;
+  anArguments.Append(aResult);
+  NCollection_List<TopoDS_Shape> aTools;
+  aTools.Append(aTool);
+  BRepAlgoAPI_Cut aCut;
+  aCut.SetNonDestructive(true);
+  aCut.SetArguments(anArguments);
+  aCut.SetTools(aTools);
+  aCut.Build();
+  ASSERT_TRUE(aCut.IsDone());
+  ASSERT_FALSE(aCut.HasErrors());
+  ASSERT_TRUE(BRepCheck_Analyzer(aCut.Shape()).IsValid());
+  TopExp_Explorer aSolid(aCut.Shape(), TopAbs_SOLID);
+  ASSERT_TRUE(aSolid.More());
+  aSolid.Next();
+  EXPECT_FALSE(aSolid.More());
+  // The tool crosses the starting cap, removing half the box.
+  EXPECT_NEAR(volume(aResult) - volume(aCut.Shape()), 0.4 * 0.3 * 0.5, 1.0e-6);
+}
+
 TEST(BRepOffsetAPI_MakeSolidSweepTest, TiltedCylinderAlongHelix)
 {
   const double       aPi   = std::acos(-1.0);
@@ -585,6 +773,47 @@ TEST(BRepOffsetAPI_MakeSolidSweepTest, OverlappingHelixHasNoHalfTurnSection)
       EXPECT_FALSE(isSection);
     }
   }
+}
+
+TEST(BRepOffsetAPI_MakeSolidSweepTest, CircularPathCanBeReversed)
+{
+  using CircularTranslation = BRepOffsetAPI_MakeSolidSweep::CircularTranslation;
+  const gp_Ax1       aPathAxis(gp_Pnt(), gp_Dir(0.0, 0.0, 1.0));
+  const double       aQuarterTurn = 0.5 * std::acos(-1.0);
+  const TopoDS_Solid aStart =
+    BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(6.0, 0.0, 0.0), aPathAxis.Direction()), 1.0, 2.0)
+      .Solid();
+  const TopoDS_Solid anEnd =
+    BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 6.0, 0.0), aPathAxis.Direction()), 1.0, 2.0)
+      .Solid();
+  const TopoDS_Solid aForward =
+    BRepOffsetAPI_MakeSolidSweep::Sweep(aStart, CircularTranslation{aPathAxis, aQuarterTurn});
+  const TopoDS_Solid aBackward =
+    BRepOffsetAPI_MakeSolidSweep::Sweep(anEnd, CircularTranslation{aPathAxis, -aQuarterTurn});
+  ASSERT_TRUE(BRepCheck_Analyzer(aForward).IsValid());
+  ASSERT_TRUE(BRepCheck_Analyzer(aBackward).IsValid());
+  EXPECT_NEAR(volume(aForward), volume(aBackward), 1.0e-8);
+  BRepClass3d_SolidClassifier aForwardClassifier(aForward);
+  BRepClass3d_SolidClassifier aBackwardClassifier(aBackward);
+  for (const gp_Pnt& aPoint : {gp_Pnt(6.0, 0.0, 1.0),
+                               gp_Pnt(0.0, 6.0, 1.0),
+                               gp_Pnt(4.0, 4.0, 1.0),
+                               gp_Pnt(2.0, 2.0, 1.0),
+                               gp_Pnt(-4.0, 4.0, 1.0)})
+  {
+    aForwardClassifier.Perform(aPoint, 1.0e-7);
+    aBackwardClassifier.Perform(aPoint, 1.0e-7);
+    EXPECT_EQ(aForwardClassifier.State(), aBackwardClassifier.State());
+  }
+  EXPECT_TRUE(BRepOffsetAPI_MakeSolidSweep::Sweep(aStart, CircularTranslation{aPathAxis, 0.0})
+                .IsEqual(aStart));
+  EXPECT_THROW(
+    BRepOffsetAPI_MakeSolidSweep::Sweep(aStart, CircularTranslation{aPathAxis, 3.0 * aQuarterTurn}),
+    Standard_ConstructionError);
+  const gp_Ax1 aSkewAxis(gp_Pnt(), gp_Dir(1.0, 0.0, 0.0));
+  EXPECT_THROW(
+    BRepOffsetAPI_MakeSolidSweep::Sweep(aStart, CircularTranslation{aSkewAxis, aQuarterTurn}),
+    Standard_ConstructionError);
 }
 
 TEST(BRepOffsetAPI_MakeSolidSweepTest, CylinderAlongQuarterCircle)

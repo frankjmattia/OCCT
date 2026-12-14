@@ -15,6 +15,7 @@
 #ifndef _BRepSolidSweep_Sweep_HeaderFile
 #define _BRepSolidSweep_Sweep_HeaderFile
 
+#include <Message_ProgressRange.hxx>
 #include <NCollection_Sequence.hxx>
 #include <Standard.hxx>
 #include <TopoDS_Solid.hxx>
@@ -24,6 +25,9 @@
 
 #include <functional>
 
+//! Builds the volume occupied by a valid solid during the specified motion.
+//! The input topology and geometry are preserved. A stationary sweep may share
+//! the input shape, and other results may share unchanged subshapes.
 class BRepSolidSweep_Sweep
 {
 public:
@@ -84,22 +88,32 @@ public:
 
   //! Sweeps a valid solid along a straight translation.
   //! Supports planar-faced solids and full right circular cylinders.
-  //! Other cases raise Standard_ConstructionError.
+  //! The translation must be finite. A negligible translation leaves the solid in place.
+  //! Unsupported geometry or failure to obtain a valid solid raises Standard_ConstructionError.
   Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid& theSolid,
                                             const gp_Vec&       theTranslation);
 
   //! Sweeps a solid along consecutive translation offsets from its original pose.
   //! Each leg supports the same solids as straight translation.
-  //! One offset places the solid at that pose. An empty path is invalid.
+  //! The solid starts at the first offset. All offsets must be finite.
+  //! One offset places the solid at that pose. An empty path raises Standard_ConstructionError.
   Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid&                 theSolid,
                                             const NCollection_Sequence<gp_Vec>& theOffsets);
 
   //! Sweeps a solid along a circular arc with fixed orientation.
   //! Supports full right circular cylinders with axis parallel to the path axis
-  //! and signed angles in [-pi, pi]. Other cases raise Standard_ConstructionError.
+  //! and finite signed angles in [-pi, pi]. A negligible arc leaves the solid in place.
+  //! Unsupported geometry or failure to obtain a valid solid raises Standard_ConstructionError.
   Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid&        theSolid,
                                             const CircularTranslation& theMotion);
   //! Builds smooth envelope patches for a full right circular cylinder on a helix.
+  //! Positive angles follow the right-hand rule about Axis. Negative angles reverse
+  //! the azimuth, while the signed AdvancePerTurn controls the axial direction.
+  //! Requires finite parameters and a positive fitting tolerance. The path
+  //! reduces to straight translation when the base center lies on Axis.
+  //! A negligible angle leaves the solid in place.
+  //! Other paths require axial velocity on each fitted span. Angular travel is
+  //! limited to 128 turns, with at most 256 spans and 1024 fit intervals per span.
   //! Raises Standard_ConstructionError if a valid swept solid cannot be built.
   Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid&       theSolid,
                                             const HelicalTranslation& theMotion);
@@ -120,6 +134,24 @@ public:
   //! contact topology or if the result cannot be closed.
   Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid& theSolid,
                                             const RigidMotion&  theMotion);
+
+  //! Progress-aware versions of the above sweep methods.
+  //! Return a null solid if cancellation is requested.
+  Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid&          theSolid,
+                                            const gp_Vec&                theTranslation,
+                                            const Message_ProgressRange& theRange);
+  Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid&                 theSolid,
+                                            const NCollection_Sequence<gp_Vec>& theOffsets,
+                                            const Message_ProgressRange&        theRange);
+  Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid&          theSolid,
+                                            const CircularTranslation&   theMotion,
+                                            const Message_ProgressRange& theRange);
+  Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid&          theSolid,
+                                            const HelicalTranslation&    theMotion,
+                                            const Message_ProgressRange& theRange);
+  Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid&          theSolid,
+                                            const ScrewMotion&           theMotion,
+                                            const Message_ProgressRange& theRange);
 };
 
 #endif

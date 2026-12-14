@@ -114,16 +114,250 @@ BRepSolidSweep_Sweep::ScrewMotion roundedCylinderMotion()
   return {gp::OX(), kPi / 6.0, 4.0, kTolerance};
 }
 
+void checkHermiteMotion()
+{
+  using BRepSolidSweep::HermiteScrewIntervals;
+  const int aLimit = std::numeric_limits<int>::max();
+  EXPECT_EQ(HermiteScrewIntervals(0.0, 3.0, 1.0e-6), 1);
+  EXPECT_EQ(HermiteScrewIntervals(2.0, 0.0, 1.0e-6), 1);
+  EXPECT_EQ(HermiteScrewIntervals(1.0, -1.0, 1.0e-6), aLimit);
+  EXPECT_EQ(HermiteScrewIntervals(1.0, 1.0, 0.0), aLimit);
+  EXPECT_EQ(HermiteScrewIntervals(std::numeric_limits<double>::infinity(), 1.0, 1.0e-6), aLimit);
+  EXPECT_EQ(HermiteScrewIntervals(1.0, std::numeric_limits<double>::quiet_NaN(), 1.0e-6), aLimit);
+  EXPECT_EQ(HermiteScrewIntervals(std::numeric_limits<double>::max(),
+                                  std::numeric_limits<double>::max(),
+                                  std::numeric_limits<double>::min()),
+            aLimit);
+  EXPECT_EQ(HermiteScrewIntervals(1.0,
+                                  std::numeric_limits<double>::max(),
+                                  std::numeric_limits<double>::max()),
+            1);
+
+  // Allow one conservative interval at an integer boundary of the log/exp estimate.
+  for (const auto& aCase : {std::array<double, 4>{1.0, 384.0, 1.0, 1.0},
+                            std::array<double, 4>{2.0, 384.0, 1.0, 2.0},
+                            std::array<double, 4>{3.0, 384.0, 1.0, 3.0},
+                            std::array<double, 4>{1.0, 6144.0, 1.0, 2.0},
+                            std::array<double, 4>{1.0, 384.0, 0.0625, 2.0}})
+  {
+    const int aCount = HermiteScrewIntervals(aCase[0], aCase[1], aCase[2]);
+    EXPECT_GE(aCount, aCase[3]);
+    EXPECT_LE(aCount, aCase[3] + 1.0);
+    EXPECT_LE(aCase[1] * std::pow(aCase[0] / aCount, 4) / 384.0, aCase[2] * (1.0 + 1.0e-12));
+  }
+
+  // Exercise actual trajectories about a displaced, inclined axis at positions
+  // independent of the fitting and surface-validation sampling grids.
+  const gp_Ax1     aMotionAxis(gp_Pnt(2.0, -3.0, 4.0), gp_Dir(1.0, 2.0, -1.0));
+  const gp_Ax2     aFrame(aMotionAxis.Location(), aMotionAxis.Direction());
+  const gp_Vec     anOmega(aMotionAxis.Direction());
+  constexpr double aTolerance = 1.0e-6;
+  for (const double aRadius : {0.0, 0.003, 3.7, 120.0})
+    for (const double anAngle : {-2.1, 2.1})
+      for (const double aRise : {-7.0, 0.0, 7.0})
+      {
+        const gp_Pnt aStart =
+          aFrame.Location().Translated(aRadius * gp_Vec(aFrame.XDirection()) + 0.7 * anOmega);
+        const auto aPosition = [&](double t) {
+          return aStart.Rotated(aMotionAxis, t).Translated((aRise * t) * anOmega);
+        };
+        const auto aVelocity = [&](const gp_Pnt& p) {
+          return anOmega.Crossed(gp_Vec(aMotionAxis.Location(), p)) + aRise * anOmega;
+        };
+        const int    aCount = HermiteScrewIntervals(anAngle, aRadius, aTolerance);
+        const double aStep  = anAngle / aCount;
+        EXPECT_LE(aRadius * std::pow(aStep, 4) / 384.0, aTolerance * (1.0 + 1.0e-12));
+        for (int i = 0; i < aCount; ++i)
+        {
+          const gp_Pnt p0 = aPosition(i * aStep), p1 = aPosition((i + 1) * aStep);
+          const gp_Vec v0 = aVelocity(p0), v1 = aVelocity(p1);
+          for (const double s : {0.071, 0.213, 0.397, 0.5, 0.683, 0.919})
+          {
+            const double s2 = s * s, s3 = s2 * s;
+            const gp_Pnt aFit =
+              p0.Translated((3.0 * s2 - 2.0 * s3) * gp_Vec(p0, p1)
+                            + (aStep * (s3 - 2.0 * s2 + s)) * v0 + (aStep * (s3 - s2)) * v1);
+            const double anError = aFit.Distance(aPosition((i + s) * aStep));
+            EXPECT_LE(anError, aTolerance * (1.0 + 1.0e-6));
+          }
+        }
+      }
+}
+
 TopoDS_Solid buildRoundedEnvelope(const TopoDS_Solid&                      theBody,
                                   const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
                                   ScrewFitContext&                         theContext)
 {
-  ScrewEnvelope anEnvelope(readBody(theBody, theMotion), theMotion, &theContext);
+  const auto aBody = readBody(theBody, theMotion);
+  if (!aBody)
+  {
+    throw Standard_ConstructionError("Expected an axisymmetric test solid");
+  }
+  ScrewEnvelope anEnvelope(*aBody, theMotion, &theContext);
+  if (!anEnvelope.HasTangentMeridian())
+  {
+    throw Standard_ConstructionError("Expected tangent joins in the test meridian");
+  }
   return anEnvelope.build(theMotion.SurfaceTolerance);
 }
 
+bool checkCylinderContact(const TopoDS_Solid&                      theSwept,
+                          const BRepSolidSweep_Sweep::ScrewMotion& theMotion)
+{
+  const double aRise     = theMotion.AdvancePerTurn / (2.0 * kPi);
+  double       aWorst    = 0.0;
+  int          aBranches = 0;
+  for (TopExp_Explorer ex(theSwept, TopAbs_FACE); ex.More(); ex.Next())
+  {
+    const auto aSurface =
+      occ::handle<Geom_BSplineSurface>::DownCast(BRep_Tool::Surface(TopoDS::Face(ex.Current())));
+    if (aSurface.IsNull() || aSurface->UDegree() != 3 || aSurface->VDegree() != 3)
+      continue;
+    const gp_Pnt aMiddle = aSurface->Value(0.5, 0.0);
+    if (std::abs(aMiddle.Z() - 0.2) > kTolerance
+        || std::abs(std::hypot(aMiddle.X(), aMiddle.Y() - 1.0) - 0.5) > kTolerance)
+      continue;
+    const double aSign = aMiddle.Y() > 1.0 ? 1.0 : -1.0;
+    aBranches |= aSign > 0.0 ? 1 : 2;
+    // The cylinder's normal is radial. Its contact equation gives this
+    // independent closed form for each branch before applying the motion.
+    for (const double u : {0.037, 0.173, 0.319, 0.587, 0.761, 0.947})
+      for (const double aFraction : {0.113, 0.337, 0.619, 0.887})
+      {
+        const double z            = 0.05 + 0.3 * (0.5 * (1.0 - std::cos(kPi * u)));
+        const double aDenominator = std::hypot(z, aRise);
+        const gp_Pnt aSource(aSign * 0.5 * z / aDenominator,
+                             1.0 + aSign * 0.5 * aRise / aDenominator,
+                             z);
+        const double t          = theMotion.Angle * aFraction;
+        const gp_Pnt anExpected = aSource.Rotated(theMotion.Axis, t)
+                                    .Translated((aRise * t) * gp_Vec(theMotion.Axis.Direction()));
+        const double anError    = aSurface->Value(u, t).Distance(anExpected);
+        if (!std::isfinite(anError))
+          return false;
+        aWorst = std::max(aWorst, anError);
+      }
+  }
+  return aBranches == 3 && aWorst <= theMotion.SurfaceTolerance;
+}
 
+bool checkTorusContact(const TopoDS_Solid&                      theSwept,
+                       const BRepSolidSweep_Sweep::ScrewMotion& theMotion)
+{
+  const double          aRise = theMotion.AdvancePerTurn / (2.0 * kPi);
+  std::array<double, 2> anEvents{}, aWorst{};
+  std::array<int, 2>    aBranches{};
+  const auto            coefficients = [&](int kind, double v) {
+    const double nr = std::cos(v), nz = std::sin(v);
+    const double r = 0.45 + 0.05 * nr, z = (kind == 0 ? 0.05 : 0.35) + 0.05 * nz;
+    return std::array<double, 5>{nr * aRise, nz * r - nr * z, nz, r, z};
+  };
+  for (int kind = 0; kind < 2; ++kind)
+  {
+    double lo = kind == 0 ? -0.5 * kPi : 0.0, hi = kind == 0 ? 0.0 : 0.5 * kPi;
+    // Independently locate the contact birth/exit from the world-XY equation
+    // A*cos(phi) + B*sin(phi) + C = 0 on each known quarter torus.
+    for (int i = 0; i < 60; ++i)
+    {
+      const double mid     = 0.5 * (lo + hi);
+      const auto   c       = coefficients(kind, mid);
+      const bool   present = c[0] * c[0] + c[1] * c[1] >= c[2] * c[2];
+      if (present == (kind == 1))
+        lo = mid;
+      else
+        hi = mid;
+    }
+    anEvents[kind] = kind == 0 ? hi : lo;
+  }
+  const auto source = [&](int kind, double u, double branch) {
+    const double eased = 0.5 * (1.0 - std::cos(kPi * u));
+    const double v     = kind == 0 ? anEvents[kind] * (1.0 - eased) : anEvents[kind] * eased;
+    const auto   c     = coefficients(kind, v);
+    const double phi = std::atan2(c[1], c[0])
+                       + branch * std::acos(std::clamp(-c[2] / std::hypot(c[0], c[1]), -1.0, 1.0));
+    return gp_Pnt(c[3] * std::cos(phi), 1.0 + c[3] * std::sin(phi), c[4]);
+  };
+  for (TopExp_Explorer ex(theSwept, TopAbs_FACE); ex.More(); ex.Next())
+  {
+    const auto surface =
+      occ::handle<Geom_BSplineSurface>::DownCast(BRep_Tool::Surface(TopoDS::Face(ex.Current())));
+    if (surface.IsNull() || surface->UDegree() != 3 || surface->VDegree() != 3)
+      continue;
+    const gp_Pnt middle = surface->Value(0.5, 0.0);
+    if (!(middle.Z() < 0.1 || middle.Z() > 0.3))
+      continue;
+    const int    kind = middle.Z() < 0.1 ? 0 : 1;
+    const double branch =
+      middle.Distance(source(kind, 0.5, 1.0)) < middle.Distance(source(kind, 0.5, -1.0)) ? 1.0
+                                                                                         : -1.0;
+    aBranches[kind] |= branch > 0.0 ? 1 : 2;
+    for (const double u : {0.0, 0.037, 0.173, 0.319, 0.587, 0.761, 0.947, 1.0})
+      for (const double fraction : {0.113, 0.337, 0.619, 0.887})
+      {
+        const double t        = theMotion.Angle * fraction;
+        const gp_Pnt expected = source(kind, u, branch)
+                                  .Rotated(theMotion.Axis, t)
+                                  .Translated((aRise * t) * gp_Vec(theMotion.Axis.Direction()));
+        const double error    = surface->Value(u, t).Distance(expected);
+        if (!std::isfinite(error))
+          return false;
+        aWorst[kind] = std::max(aWorst[kind], error);
+      }
+  }
+  return aBranches[0] == 3 && aBranches[1] == 3
+         && std::max(aWorst[0], aWorst[1]) <= theMotion.SurfaceTolerance;
+}
 } // namespace
+
+TEST(BRepSolidSweep_ChordFit, ChordAndCubicMotionBounds)
+{
+  constexpr double aRadius = 53.5;
+  EXPECT_EQ(BRepSolidSweep::ChordIntervals(2.0 * kPi * aRadius, aRadius, 0.005), 230);
+  EXPECT_EQ(
+    BRepSolidSweep::ChordIntervals(12.0, std::numeric_limits<double>::infinity(), kTolerance),
+    1);
+  EXPECT_EQ(BRepSolidSweep::ChordIntervals(1.0e176, 1.0e250, 1.0e100), 4);
+  EXPECT_EQ(BRepSolidSweep::ChordIntervals(9.4e-175, 1.0e-175, 1.0e-175), 5);
+  checkHermiteMotion();
+}
+
+TEST(BRepSolidSweep_ChordFit, CurvatureGuessSettlesRoundedCylinder)
+{
+  const TopoDS_Solid aBody = makeRoundedCylinder();
+  ASSERT_FALSE(aBody.IsNull());
+  const auto         aMotion = roundedCylinderMotion();
+  ScrewFitContext    aContext;
+  const TopoDS_Solid aSolid = buildRoundedEnvelope(aBody, aMotion, aContext);
+  ASSERT_FALSE(aSolid.IsNull());
+  EXPECT_TRUE(BRepCheck_Analyzer(aSolid).IsValid());
+  EXPECT_TRUE(checkCylinderContact(aSolid, aMotion));
+  EXPECT_TRUE(checkTorusContact(aSolid, aMotion));
+  int aCylinders = 0;
+  int aTori      = 0;
+  for (const ScrewPatchFit& aFit : aContext.Fits)
+  {
+    EXPECT_LE(aFit.CoarseDeviation, kTolerance);
+    EXPECT_LE(aFit.DenseDeviation, kTolerance);
+    EXPECT_LT(aFit.AcceptedMeridian, aFit.UniformMeridian);
+    EXPECT_LE(aFit.AcceptedScrew, aFit.UniformScrew);
+    if (aFit.SurfaceType == GeomAbs_Cylinder)
+    {
+      ++aCylinders;
+      EXPECT_EQ(aFit.SurfaceMeridian, 1);
+      EXPECT_GT(aFit.ContactMeridian, 2);
+      EXPECT_LE(aFit.AcceptedMeridian, 2 * aFit.ContactMeridian);
+    }
+    if (aFit.SurfaceType == GeomAbs_Torus)
+    {
+      ++aTori;
+      EXPECT_GT(aFit.SurfaceMeridian, 1);
+      EXPECT_EQ(aFit.ProposedMeridian, aFit.SurfaceMeridian);
+      EXPECT_LE(aFit.AcceptedMeridian, 2 * aFit.SurfaceMeridian);
+    }
+  }
+  EXPECT_EQ(aCylinders, 2);
+  EXPECT_EQ(aTori, 4);
+}
 
 TEST(BRepSolidSweep_ChordFit, ConcurrentSweepContexts)
 {
@@ -179,6 +413,64 @@ TEST(BRepSolidSweep_ChordFit, ConcurrentSweepContexts)
     EXPECT_EQ(aUniform[i].AcceptedScrew, aUniform[i].UniformScrew);
     EXPECT_LE(aUniform[i].DenseDeviation, kTolerance);
     EXPECT_LT(aCurved[i].AcceptedMeridian, aUniform[i].AcceptedMeridian);
-    EXPECT_NE(aCurved[i].AcceptedScrew, aUniform[i].AcceptedScrew);
+    EXPECT_LT(aCurved[i].AcceptedScrew, aUniform[i].AcceptedScrew);
   }
+}
+
+TEST(BRepSolidSweep_ChordFit, ZeroScrewReturnsValidInput)
+{
+  const TopoDS_Solid aBox    = BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Solid();
+  auto               aMotion = roundedCylinderMotion();
+  aMotion.Angle              = 0.0;
+  EXPECT_TRUE(BRepSolidSweep_Sweep::Sweep(aBox, aMotion).IsSame(aBox));
+  EXPECT_THROW(BRepSolidSweep_Sweep::Sweep(TopoDS_Solid(), aMotion), Standard_ConstructionError);
+
+  aMotion.SurfaceTolerance = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW(BRepSolidSweep_Sweep::Sweep(aBox, aMotion), Standard_ConstructionError);
+}
+
+TEST(BRepSolidSweep_ChordFit, SharpAxisymmetricScrewUsesGeneralContact)
+{
+  const gp_Ax2                      aFrame(gp_Pnt(0.0, 1.0, 0.0), gp::DZ(), gp::DX());
+  const auto                        aMotion = roundedCylinderMotion();
+  const std::array<TopoDS_Solid, 2> aBodies = {
+    BRepPrimAPI_MakeCylinder(aFrame, 0.5, 0.4).Solid(),
+    BRepPrimAPI_MakeCone(aFrame, 0.5, 0.35, 0.4).Solid()};
+  for (const TopoDS_Solid& aBody : aBodies)
+  {
+    const auto aSpecializedBody = readBody(aBody, aMotion);
+    ASSERT_TRUE(aSpecializedBody.has_value());
+    ScrewEnvelope anEnvelope(*aSpecializedBody, aMotion);
+    EXPECT_FALSE(anEnvelope.HasTangentMeridian());
+    const TopoDS_Solid aSolid = BRepSolidSweep_Sweep::Sweep(aBody, aMotion);
+    ASSERT_FALSE(aSolid.IsNull());
+    EXPECT_TRUE(BRepCheck_Analyzer(aSolid).IsValid());
+  }
+}
+
+TEST(BRepSolidSweep_ChordFit, ContactCapacityUsesRemainingMotionBudget)
+{
+  constexpr double   aScale = 750.0;
+  const gp_Ax2       aFrame(gp_Pnt(0.0, aScale, 0.0), gp::DZ(), gp::DX());
+  const TopoDS_Solid aBody = makeRoundedCylinder(aFrame, 0.5 * aScale, 0.4 * aScale, 0.05 * aScale);
+  ASSERT_FALSE(aBody.IsNull());
+
+  const BRepSolidSweep_Sweep::ScrewMotion aMotion{gp::OX(), kPi / 6.0, 4.0 * aScale, kTolerance};
+  ScrewFitContext                         aContext;
+  const TopoDS_Solid                      aSwept = buildRoundedEnvelope(aBody, aMotion, aContext);
+  ASSERT_FALSE(aSwept.IsNull());
+  ASSERT_TRUE(BRepCheck_Analyzer(aSwept).IsValid());
+
+  // Compare the scaled result with the same independent contact equations,
+  // keeping the requested model-space tolerance after normalization.
+  gp_Trsf aNormalization;
+  aNormalization.SetScale(gp_Pnt(), 1.0 / aScale);
+  BRepBuilderAPI_Transform                aNormalized(aSwept, aNormalization, true);
+  const auto                              aResult = TopoDS::Solid(aNormalized.Shape());
+  const BRepSolidSweep_Sweep::ScrewMotion aReference{gp::OX(),
+                                                     aMotion.Angle,
+                                                     4.0,
+                                                     kTolerance / aScale};
+  EXPECT_TRUE(checkCylinderContact(aResult, aReference));
+  EXPECT_TRUE(checkTorusContact(aResult, aReference));
 }

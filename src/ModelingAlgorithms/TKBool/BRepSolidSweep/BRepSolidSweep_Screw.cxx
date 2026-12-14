@@ -14,50 +14,87 @@
 
 #include "BRepSolidSweep_ScrewEnvelope.pxx"
 
+#include <BRepAlgoAPI_Cut.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <BRepCheck_Result.hxx>
+#include <BRepGProp.hxx>
+#include <BRepTools.hxx>
+#include <BRepTools_WireExplorer.hxx>
+#include <BRep_Builder.hxx>
+#include <GeomAPI.hxx>
+#include <GeomAPI_ProjectPointOnSurf.hxx>
+#include <GeomProjLib.hxx>
+#include <Geom_Plane.hxx>
+#include <GProp_GProps.hxx>
+#include <NCollection_HSequence.hxx>
+#include <ShapeAnalysis_FreeBounds.hxx>
+#include <gp.hxx>
+
 namespace
 {
 #include "BRepSolidSweep_ScrewTrim.pxx"
 } // namespace
 
-TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(
-  const TopoDS_Solid&                      theSolid,
-  const BRepSolidSweep_Sweep::ScrewMotion& theMotion);
+TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(const TopoDS_Solid&                      theSolid,
+                                                 const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
+                                                 const Message_ProgressRange&             theRange);
 
 TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid& theSolid, const ScrewMotion& theMotion)
 {
+  return Sweep(theSolid, theMotion, Message_ProgressRange());
+}
+
+//=================================================================================================
+
+TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
+                                         const ScrewMotion&           theMotion,
+                                         const Message_ProgressRange& theRange)
+{
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  const gp_Pnt& anOrigin   = theMotion.Axis.Location();
+  const gp_Dir& aDirection = theMotion.Axis.Direction();
   if (!std::isfinite(theMotion.Angle) || theMotion.Angle < 0.0 || theMotion.Angle > 4.0 * pi
       || !std::isfinite(theMotion.AdvancePerTurn) || !std::isfinite(theMotion.SurfaceTolerance)
-      || theMotion.SurfaceTolerance <= Precision::Confusion())
+      || theMotion.SurfaceTolerance <= Precision::Confusion() || !std::isfinite(anOrigin.X())
+      || !std::isfinite(anOrigin.Y()) || !std::isfinite(anOrigin.Z())
+      || !std::isfinite(aDirection.X()) || !std::isfinite(aDirection.Y())
+      || !std::isfinite(aDirection.Z())
+      || !std::isfinite(theMotion.Angle * (theMotion.AdvancePerTurn / (2.0 * pi))))
   {
     throw Standard_ConstructionError("Invalid screw motion or surface tolerance");
   }
-  std::optional<AxisymmetricBody> aBody;
-  try
+  if (theSolid.IsNull() || !BRepCheck_Analyzer(theSolid).IsValid())
   {
-    aBody.emplace(readBody(theSolid, theMotion));
+    throw Standard_ConstructionError("Expected a valid solid for screw sweep");
   }
-  catch (const Standard_ConstructionError&)
-  {
-    return BRepSolidSweep_BuildContactEnvelope(theSolid, theMotion);
-  }
-  const auto& body = *aBody;
   if (theMotion.Angle <= Precision::Angular())
   {
-    return theSolid;
+    return theRange.More() ? theSolid : TopoDS_Solid();
   }
-  ScrewEnvelope envelope(body, theMotion);
-  const gp_Vec  aVelocity =
-    envelope.vertical.Crossed(gp_Vec(envelope.rotation.Location(), envelope.base))
-    + envelope.rise * envelope.vertical;
-  const bool needsCapTrim =
-    envelope.axis.Dot(aVelocity)
-    <= envelope.maxRadius * envelope.axis.Crossed(envelope.vertical).Magnitude()
-         + Precision::Confusion();
-  if (needsCapTrim && std::abs(envelope.rise) > Precision::Confusion())
+  const auto aBody = readBody(theSolid, theMotion);
+  if (!aBody)
   {
-    IntersectingScrewEnvelope trimmed(body, theMotion);
-    return trimmed.buildTrimmed(theSolid, theMotion.SurfaceTolerance);
+    return BRepSolidSweep_BuildContactEnvelope(theSolid, theMotion, theRange);
   }
-
-  return envelope.build(theMotion.SurfaceTolerance);
+  ScrewEnvelope anEnvelope(*aBody, theMotion);
+  if (!anEnvelope.HasTangentMeridian())
+  {
+    return BRepSolidSweep_BuildContactEnvelope(theSolid, theMotion, theRange);
+  }
+  const gp_Vec aVelocity =
+    anEnvelope.vertical.Crossed(gp_Vec(anEnvelope.rotation.Location(), anEnvelope.base))
+    + anEnvelope.rise * anEnvelope.vertical;
+  const bool needsCapTrim =
+    anEnvelope.axis.Dot(aVelocity)
+    <= anEnvelope.maxRadius * anEnvelope.axis.Crossed(anEnvelope.vertical).Magnitude()
+         + Precision::Confusion();
+  if (needsCapTrim && std::abs(anEnvelope.rise) > Precision::Confusion())
+  {
+    IntersectingScrewEnvelope aTrimmed(*aBody, theMotion);
+    return aTrimmed.buildTrimmed(theSolid, theMotion.SurfaceTolerance, theRange);
+  }
+  return anEnvelope.build(theMotion.SurfaceTolerance, theRange);
 }

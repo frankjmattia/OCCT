@@ -17,6 +17,7 @@
 #include <BRepSolidSweep_Sweep.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <Message_ProgressScope.hxx>
 #include <Precision.hxx>
 #include <Standard_ConstructionError.hxx>
 #include <TopExp_Explorer.hxx>
@@ -48,29 +49,15 @@
 #include <Geom_BSplineSurface.hxx>
 #include <NCollection_Array1.hxx>
 #include <NCollection_Array2.hxx>
-#include <Standard_Failure.hxx>
 #include <TopoDS_Face.hxx>
 #include <gp_Ax1.hxx>
-#include <BRepAlgoAPI_Cut.hxx>
-#include <BRepClass_FaceClassifier.hxx>
-#include <BRepCheck_Result.hxx>
-#include <BRepGProp.hxx>
-#include <BRepTools.hxx>
-#include <BRepTools_WireExplorer.hxx>
-#include <BRep_Builder.hxx>
-#include <GeomAPI.hxx>
-#include <GeomAPI_ProjectPointOnSurf.hxx>
-#include <GeomProjLib.hxx>
-#include <Geom_Plane.hxx>
-#include <GProp_GProps.hxx>
-#include <NCollection_HSequence.hxx>
-#include <ShapeAnalysis_FreeBounds.hxx>
 #include <TopExp.hxx>
 #include <string_view>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -96,12 +83,12 @@ struct AxisymmetricBody
   std::vector<Band> Bands;
 };
 
-gp_Circ readDisk(const TopoDS_Face& theFace)
+std::optional<gp_Circ> readDisk(const TopoDS_Face& theFace)
 {
   TopExp_Explorer edges(theFace, TopAbs_EDGE);
   if (!edges.More())
   {
-    throw Standard_ConstructionError("Expected a circular end cap");
+    return std::nullopt;
   }
 
   const BRepAdaptor_Curve curve(TopoDS::Edge(edges.Current()));
@@ -110,20 +97,15 @@ gp_Circ readDisk(const TopoDS_Face& theFace)
   if (edges.More() || curve.GetType() != GeomAbs_Circle
       || std::abs(curve.LastParameter() - curve.FirstParameter() - 2.0 * pi) > Precision::Angular())
   {
-    throw Standard_ConstructionError("Expected a disk cap without a bore");
+    return std::nullopt;
   }
 
   return curve.Circle();
 }
 
-AxisymmetricBody readBody(const TopoDS_Solid&                      theSolid,
-                          const BRepSolidSweep_Sweep::ScrewMotion& theMotion)
+std::optional<AxisymmetricBody> readBody(const TopoDS_Solid&                      theSolid,
+                                         const BRepSolidSweep_Sweep::ScrewMotion& theMotion)
 {
-  if (theSolid.IsNull() || !BRepCheck_Analyzer(theSolid).IsValid())
-  {
-    throw Standard_ConstructionError("Expected a valid axisymmetric solid");
-  }
-
   std::vector<Band>    bands;
   std::vector<gp_Circ> caps;
   for (TopExp_Explorer faces(theSolid, TopAbs_FACE); faces.More(); faces.Next())
@@ -132,7 +114,14 @@ AxisymmetricBody readBody(const TopoDS_Solid&                      theSolid,
     const BRepAdaptor_Surface surface(aFace);
     if (surface.GetType() == GeomAbs_Plane)
     {
-      caps.push_back(readDisk(aFace));
+      const auto aDisk = readDisk(aFace);
+      if (!aDisk
+          || !surface.Plane().Axis().Direction().IsParallel(aDisk->Axis().Direction(),
+                                                            Precision::Angular()))
+      {
+        return std::nullopt;
+      }
+      caps.push_back(*aDisk);
       continue;
     }
 
@@ -153,26 +142,26 @@ AxisymmetricBody readBody(const TopoDS_Solid&                      theSolid,
         radius = surface.Torus().MajorRadius() + surface.Torus().MinorRadius();
         break;
       default:
-        throw Standard_ConstructionError("Unsupported side face on axisymmetric solid");
+        return std::nullopt;
     }
 
     if (std::abs(surface.LastUParameter() - surface.FirstUParameter() - 2.0 * pi)
         > Precision::Angular())
     {
-      throw Standard_ConstructionError("Expected complete revolved side faces");
+      return std::nullopt;
     }
 
     bands.push_back({aFace, axis, radius});
   }
   if (bands.empty() || caps.size() != 2)
   {
-    throw Standard_ConstructionError("Expected revolved side faces and two disk caps");
+    return std::nullopt;
   }
 
   gp_Vec along(caps.front().Location(), caps.back().Location());
   if (along.Magnitude() <= Precision::Confusion())
   {
-    throw Standard_ConstructionError("End caps must have distinct centers");
+    return std::nullopt;
   }
   const gp_Vec vertical(theMotion.Axis.Direction());
   const gp_Vec velocity =
@@ -191,7 +180,7 @@ AxisymmetricBody readBody(const TopoDS_Solid&                      theSolid,
   {
     if (!cap.Axis().Direction().IsParallel(axis, Precision::Angular()))
     {
-      throw Standard_ConstructionError("End caps must be perpendicular to the body axis");
+      return std::nullopt;
     }
   }
   double maxRadius = std::max(caps.front().Radius(), caps.back().Radius());
@@ -201,17 +190,17 @@ AxisymmetricBody readBody(const TopoDS_Solid&                      theSolid,
     if (!band.Axis.Direction().IsParallel(axis, Precision::Angular())
         || offset.Crossed(direction).Magnitude() > 10.0 * Precision::Confusion())
     {
-      throw Standard_ConstructionError("Revolved side faces must be coaxial");
+      return std::nullopt;
     }
     maxRadius = std::max(maxRadius, band.Radius);
   }
-  return {base,
-          axis,
-          along.Magnitude(),
-          caps.front().Radius(),
-          caps.back().Radius(),
-          maxRadius,
-          std::move(bands)};
+  return AxisymmetricBody{base,
+                          axis,
+                          along.Magnitude(),
+                          caps.front().Radius(),
+                          caps.back().Radius(),
+                          maxRadius,
+                          std::move(bands)};
 }
 
 enum class ScrewStationSchedule
@@ -321,10 +310,15 @@ struct ScrewEnvelope
 
   Meridian profile(int part, double u) const
   {
+    return ProfileAtParameter(part, meridianParameter(part, u));
+  }
+
+  Meridian ProfileAtParameter(int part, double v) const
+  {
     const MeridianBand& band = bands[part];
     gp_Pnt              point;
     gp_Vec              du, dv;
-    band.Surface->D1(band.U, meridianParameter(part, u), point, du, dv);
+    band.Surface->D1(band.U, v, point, du, dv);
     const gp_Vec normal = (band.Reversed ? -1.0 : 1.0) * du.Crossed(dv).Normalized();
     const gp_Vec fromBase(base, point);
     const double z      = fromBase.Dot(axis);
@@ -332,7 +326,7 @@ struct ScrewEnvelope
     return {z, radial.Magnitude(), normal.Dot(axis), normal.Dot(radial.Normalized())};
   }
 
-  void validateMeridian()
+  bool HasTangentMeridian()
   {
     struct Bounds
     {
@@ -368,19 +362,20 @@ struct ScrewEnvelope
       return left.First.z < right.First.z;
     });
     Meridian   previous{0.0, backFaceRadius, -1.0, 0.0};
-    const auto requireTangent = [](const Meridian& first, const Meridian& second) {
-      if (std::hypot(first.z - second.z, first.r - second.r) > 10.0 * Precision::Confusion()
-          || std::hypot(first.nz - second.nz, first.nr - second.nr) > 1.0e-6)
+    const auto isTangent = [](const Meridian& first, const Meridian& second) {
+      if (std::hypot(first.z - second.z, first.r - second.r) > 10.0 * Precision::Confusion())
       {
-        throw Standard_ConstructionError("Screw sweep requires tangent joins in the meridian");
+        throw Standard_ConstructionError("Screw meridian has a disconnected join");
       }
+      return std::hypot(first.nz - second.nz, first.nr - second.nr) <= 1.0e-6;
     };
+    bool hasOnlyTangentJoins = true;
     for (const Bounds& band : bounds)
     {
-      requireTangent(previous, band.First);
-      previous = band.Last;
+      hasOnlyTangentJoins = isTangent(previous, band.First) && hasOnlyTangentJoins;
+      previous            = band.Last;
     }
-    requireTangent(previous, {width, frontFaceRadius, 1.0, 0.0});
+    return isTangent(previous, {width, frontFaceRadius, 1.0, 0.0}) && hasOnlyTangentJoins;
   }
 
   struct ContactEquation
@@ -417,15 +412,82 @@ struct ScrewEnvelope
     return (a + b) * 0.5;
   }
 
+  std::vector<double> ContactBoundaries(int thePart)
+  {
+    std::vector<double> boundaries{0.0};
+    for (int aStationIndex = 1; aStationIndex <= 128; ++aStationIndex)
+    {
+      const double a = (aStationIndex - 1) / 128.0, b = aStationIndex / 128.0;
+      if ((discriminant(thePart, a) >= 0.0) != (discriminant(thePart, b) >= 0.0))
+      {
+        boundaries.push_back(root(thePart, a, b));
+      }
+    }
+    boundaries.push_back(1.0);
+    return boundaries;
+  }
+
+  static int ContactSign(const ContactEquation& theEquation)
+  {
+    const double aMagnitude = std::hypot(theEquation.a, theEquation.b);
+    const double anAxial    = std::abs(theEquation.c);
+    const double anError =
+      32.0 * std::numeric_limits<double>::epsilon() * std::max(aMagnitude, anAxial);
+    const double aValue = aMagnitude - anAxial;
+    if (!std::isfinite(aValue))
+    {
+      throw Standard_ConstructionError("Non-finite screw contact discriminant");
+    }
+    return aValue > anError ? 1 : (aValue < -anError ? -1 : 0);
+  }
+
+  static double EasedStation(double theFirst, double theLast, double theParameter)
+  {
+    if (theParameter == 0.0)
+    {
+      return theFirst;
+    }
+    if (theParameter == 1.0)
+    {
+      return theLast;
+    }
+    // Ease into event stations so the double root has a regular parameter.
+    const double aSin = std::sin(0.5 * pi * theParameter);
+    return theFirst + (theLast - theFirst) * aSin * aSin;
+  }
+
+  struct ContactAngles
+  {
+    double Phase;
+    double Half;
+  };
+
+  ContactAngles EvaluateContactAngles(const Meridian& theMeridian, bool theEndpoint)
+  {
+    const auto   anEquation = equation(theMeridian);
+    const double aMagnitude = std::hypot(anEquation.a, anEquation.b);
+    if (!(aMagnitude > 0.0) || !std::isfinite(aMagnitude) || !std::isfinite(anEquation.c))
+    {
+      throw Standard_ConstructionError("Indeterminate screw contact angle");
+    }
+    const double aPhase = std::atan2(anEquation.b, anEquation.a);
+    if (theEndpoint && ContactSign(anEquation) == 0)
+    {
+      return {aPhase, anEquation.c > 0.0 ? pi : 0.0};
+    }
+    // atan2 avoids the loss of relative precision of acos close to either event.
+    const double aRatio = std::clamp(std::abs(anEquation.c) / aMagnitude, 0.0, 1.0);
+    const double aSine =
+      std::sqrt(std::max(0.0, (aMagnitude - std::abs(anEquation.c)) / aMagnitude * (1.0 + aRatio)));
+    return {aPhase, std::atan2(aSine, std::copysign(aRatio, -anEquation.c))};
+  }
+
   gp_Pnt contact(int part, double a, double b, int branch, double u)
   {
-    // Ease into event stations so the double root has a regular parameter.
-    const double   eased = 0.5 * (1.0 - std::cos(pi * u));
-    const Meridian p     = profile(part, a + (b - a) * eased);
-    const auto     e     = equation(p);
-    const double   phase = std::atan2(e.b, e.a);
-    const double   range = std::acos(std::clamp(-e.c / std::hypot(e.a, e.b), -1.0, 1.0));
-    const double   phi   = phase + branch * range;
+    const Meridian      p        = profile(part, EasedStation(a, b, u));
+    const ContactAngles anAngles = EvaluateContactAngles(p, u == 0.0 || u == 1.0);
+    // Use the same representative at a contact event for both 3D branches.
+    const double phi = anAngles.Phase + (anAngles.Half == pi ? pi : branch * anAngles.Half);
     return base.Translated(p.z * axis + p.r * (std::cos(phi) * radialX + std::sin(phi) * radialY));
   }
 
@@ -448,30 +510,38 @@ struct ScrewEnvelope
       const double start = profile(part, 0.0).z, end = profile(part, 1.0).z;
       if (section < std::min(start, end) - Precision::Confusion()
           || section > std::max(start, end) + Precision::Confusion())
+      {
         continue;
+      }
       const bool reversed = start > end;
       double     lo = 0.0, hi = 1.0;
       for (int i = 0; i < 48; ++i)
       {
         const double mid = (lo + hi) / 2.0;
         if (profile(part, reversed ? 1.0 - mid : mid).z < section)
+        {
           lo = mid;
+        }
         else
+        {
           hi = mid;
+        }
       }
       const double u      = (lo + hi) / 2.0;
       const double radial = r - profile(part, reversed ? 1.0 - u : u).r;
       if (radial > result.distance)
+      {
         result = {radial, part};
+      }
       return result;
     }
-    throw Standard_Failure("Stationary section missing from endpoint meridian");
+    throw Standard_ConstructionError("Stationary section missing from endpoint meridian");
   }
 
   double localContactClearance(int part, double first, double last, int branch, double u)
   {
     const auto&  band    = bands[part];
-    const double station = first + (last - first) * (0.5 * (1.0 - std::cos(pi * u)));
+    const double station = EasedStation(first, last, u);
     const auto   point   = contact(part, first, last, branch, u);
     gp_Pnt       reference;
     gp_Vec       du, dv, duu, dvv, duv;
@@ -481,7 +551,9 @@ struct ScrewEnvelope
     const double azimuth = gp_Vec(onAxis, reference).AngleWithRef(gp_Vec(onAxis, point), axis);
     const gp_Ax1 bodyAxis(base, gp_Dir(axis));
     for (auto* derivative : {&du, &dv, &duu, &duv, &dvv})
+    {
       derivative->Rotate(bodyAxis, azimuth);
+    }
 
     const gp_Dir outward((band.Reversed ? -1.0 : 1.0) * du.Crossed(dv));
     const gp_Vec offset(rotation.Location(), point);
@@ -578,16 +650,12 @@ struct ScrewEnvelope
                                         gp_Ax1(pose(base, t), gp_Dir(axis.Rotated(rotation, t))));
   }
 
-  gp_Pnt2d uv(int part, double u, bool last, bool upper)
+  gp_Pnt2d uv(int part, double u, bool last, bool upper, bool theEndpoint)
   {
-    const auto   e      = equation(profile(part, u));
-    const double phase  = std::atan2(e.b, e.a);
-    double       cosine = std::clamp(-e.c / std::hypot(e.a, e.b), -1.0, 1.0);
-    if (std::abs(std::abs(cosine) - 1.0) < 1.0e-12)
-      cosine = std::copysign(1.0, cosine);
-    const double half = std::acos(cosine);
-    const double azimuth =
-      last ? phase + (upper ? half : -half) : phase + (upper ? 2.0 * pi - half : half);
+    const ContactAngles anAngles = EvaluateContactAngles(profile(part, u), theEndpoint);
+    const double        aHalf    = anAngles.Half;
+    const double        azimuth =
+      anAngles.Phase + (last ? (upper ? aHalf : -aHalf) : (upper ? 2.0 * pi - aHalf : aHalf));
     return gp_Pnt2d(azimuth, meridianParameter(part, u));
   }
 
@@ -609,7 +677,9 @@ struct ScrewEnvelope
                                    std::max(va, vb),
                                    1e-7);
       if (!face.IsDone())
-        throw Standard_Failure("Could not build a full endpoint band");
+      {
+        throw Standard_ConstructionError("Could not build a full endpoint band");
+      }
       sewing.Add(face.Face());
       return;
     }
@@ -619,9 +689,9 @@ struct ScrewEnvelope
     for (int i = 0; i < stations; ++i)
     {
       const double s     = double(i) / (stations - 1);
-      const double u     = a + (b - a) * (0.5 * (1.0 - std::cos(pi * s)));
-      auto         lower = uv(part, u, last, false);
-      auto         upper = uv(part, u, last, true);
+      const double u     = EasedStation(a, b, s);
+      auto         lower = uv(part, u, last, false, i == 0 || i == stations - 1);
+      auto         upper = uv(part, u, last, true, i == 0 || i == stations - 1);
       if (i > 0)
       {
         // Lift both boundaries into the same continuous angular interval.
@@ -638,7 +708,9 @@ struct ScrewEnvelope
       occ::handle<NCollection_HArray1<gp_Pnt2d>> points =
         new NCollection_HArray1<gp_Pnt2d>(1, stations);
       for (int i = 0; i < stations; ++i)
+      {
         points->SetValue(i + 1, samples[backwards ? stations - 1 - i : i]);
+      }
       Geom2dAPI_Interpolate fit(points, false, 1e-10);
       fit.Perform();
       return fit.Curve();
@@ -660,13 +732,19 @@ struct ScrewEnvelope
     BRepBuilderAPI_MakeEdge lower(makeBoundary(lowerPoints, true), support);
     outline.Add(lower.Edge());
     if (!outline.IsDone())
-      throw Standard_Failure("Could not join endpoint trim curves");
+    {
+      throw Standard_ConstructionError("Could not join endpoint trim curves");
+    }
     TopoDS_Wire wire = outline.Wire();
     if (meridianParameter(part, b) < meridianParameter(part, a))
+    {
       wire.Reverse();
+    }
     BRepBuilderAPI_MakeFace face(support, wire, true);
     if (!face.IsDone() || !BRepLib::BuildCurves3d(face.Face(), 1e-5))
-      throw Standard_Failure("Could not build a trimmed endpoint band");
+    {
+      throw Standard_ConstructionError("Could not build a trimmed endpoint band");
+    }
     sewing.Add(face.Face());
   }
 
@@ -686,7 +764,9 @@ struct ScrewEnvelope
   double meridianRadius(int part) const
   {
     if (bands[part].Surface->GetType() == GeomAbs_Torus)
+    {
       return bands[part].Surface->Torus().MinorRadius();
+    }
     return std::numeric_limits<double>::infinity();
   }
 
@@ -694,7 +774,9 @@ struct ScrewEnvelope
   {
     const double span = std::abs(meridianParameter(part, b) - meridianParameter(part, a));
     if (bands[part].Surface->GetType() == GeomAbs_Torus)
+    {
       return span * bands[part].Surface->Torus().MinorRadius();
+    }
     return span;
   }
 
@@ -703,7 +785,9 @@ struct ScrewEnvelope
     constexpr int aSamples = 16;
     gp_Pnt        aPoints[aSamples + 1];
     for (int i = 0; i <= aSamples; ++i)
+    {
       aPoints[i] = contact(part, a, b, branch, static_cast<double>(i) / aSamples);
+    }
 
     double aLength   = 0.0;
     double aTightest = std::numeric_limits<double>::infinity();
@@ -718,29 +802,32 @@ struct ScrewEnvelope
       const double aArea = aAcross.Crossed(bAcross).Magnitude();
       if (aArea <= 1.0e-18 || aSide <= Precision::Confusion() || bSide <= Precision::Confusion()
           || cSide <= Precision::Confusion())
+      {
         continue;
+      }
       aTightest = std::min(aTightest, aSide * bSide * cSide / (2.0 * aArea));
     }
     aLength += aPoints[aSamples - 1].Distance(aPoints[aSamples]);
     return BRepSolidSweep::ChordIntervals(aLength, aTightest, tolerance);
   }
 
-  int screwIntervals(int part, double a, double b, int branch, double tolerance)
+  int screwIntervals(const std::vector<gp_Pnt>& poles, double tolerance)
   {
-    int count = 1;
-    for (int i = 0; i <= 4; ++i)
+    double maxPoleRadius = 0.0;
+    for (const gp_Pnt& point : poles)
     {
-      const gp_Pnt point = contact(part, a, b, branch, i / 4.0);
       const gp_Vec from(rotation.Location(), point);
-      const double axial  = from.Dot(vertical);
-      const double rho    = (from - axial * vertical).Magnitude();
-      const double speed  = std::hypot(rho, rise);
-      const double arc    = std::abs(angle) * speed;
-      const double radius = rho > Precision::Confusion() ? (rho * rho + rise * rise) / rho
-                                                         : std::numeric_limits<double>::infinity();
-      count               = std::max(count, BRepSolidSweep::ChordIntervals(arc, radius, tolerance));
+      const double radius = vertical.Crossed(from).Magnitude();
+      if (!std::isfinite(radius))
+      {
+        return std::numeric_limits<int>::max();
+      }
+      maxPoleRadius = std::max(maxPoleRadius, radius);
     }
-    return count;
+    // Bernstein blending preserves the bound from all contact control poles.
+    // Retain the angular ceiling used by the general contact-ribbon fitter.
+    return std::max(BRepSolidSweep::HermiteScrewIntervals(angle, maxPoleRadius, tolerance),
+                    static_cast<int>(std::ceil(angle / (pi / 4.0))));
   }
 
   void addInterval(BRepBuilderAPI_Sewing& sewing,
@@ -753,7 +840,7 @@ struct ScrewEnvelope
     const bool useCurvature =
       myFitContext == nullptr || myFitContext->Schedule == ScrewStationSchedule::Curvature;
     const int uniformMeridian = 32;
-    const int  uniformScrew    = std::max(timeIntervals, 1);
+    const int uniformScrew    = std::max(timeIntervals, 1);
     for (int branch : {-1, 1})
     {
       const auto pointAt         = [&](double u) { return contact(part, a, b, branch, u); };
@@ -766,20 +853,71 @@ struct ScrewEnvelope
       const int proposedMeridian = !useCurvature                         ? uniformMeridian
                                    : std::isfinite(meridianRadius(part)) ? surfaceMeridian
                                                                          : contactMeridian;
-      const int proposedScrew =
-        useCurvature ? screwIntervals(part, a, b, branch, tolerance) : uniformScrew;
-      const int meridianCap = uniformMeridian * 8;
-      const int screwCap    = uniformScrew * 8;
-      int       stations    = std::clamp(proposedMeridian, 1, meridianCap);
-      int       steps       = std::clamp(proposedScrew, 1, screwCap);
-      bool      accepted    = false;
+      int       proposedScrew    = useCurvature ? 0 : uniformScrew;
+      const int meridianCap      = uniformMeridian * 8;
+      const int screwCap         = uniformScrew * 8;
+      int       stations         = std::clamp(proposedMeridian, 1, meridianCap);
+      int       steps            = useCurvature ? 1 : uniformScrew;
+      bool      accepted         = false;
       for (int attempt = 0; attempt < 12 && !accepted; ++attempt)
       {
-        const auto uPoles    = hermite(1.0, stations, [&](double u) {
+        const auto uPoles = hermite(1.0, stations, [&](double u) {
           const double delta = 1e-4;
           const double lo = std::max(0.0, u - delta), hi = std::min(1.0, u + delta);
           return Sample{pointAt(u), gp_Vec(pointAt(lo), pointAt(hi)) / (hi - lo)};
         });
+        if (useCurvature)
+        {
+          const auto contactDeviation = [&](int sampleCount) {
+            double worst = 0.0;
+            for (int i = 0; i < sampleCount; ++i)
+            {
+              const double u        = (i + 0.5) / static_cast<double>(sampleCount);
+              const double position = u * stations;
+              const int    interval = std::min(static_cast<int>(position), stations - 1);
+              const double s = position - interval, oneMinusS = 1.0 - s;
+              const gp_XYZ fitted =
+                (oneMinusS * oneMinusS * oneMinusS) * uPoles[3 * interval].XYZ()
+                + (3.0 * s * oneMinusS * oneMinusS) * uPoles[3 * interval + 1].XYZ()
+                + (3.0 * s * s * oneMinusS) * uPoles[3 * interval + 2].XYZ()
+                + (s * s * s) * uPoles[3 * interval + 3].XYZ();
+              const double error = pointAt(u).Distance(gp_Pnt(fitted));
+              if (!std::isfinite(error))
+              {
+                return std::numeric_limits<double>::infinity();
+              }
+              worst = std::max(worst, error);
+            }
+            return worst;
+          };
+          // Rigid motion preserves contact-curve error. Resolve that error
+          // independently before constructing the tensor-product surface.
+          const double contactError =
+            std::max(contactDeviation(3 * stations), contactDeviation(8 * stations));
+          double motionTolerance = 0.5 * tolerance;
+          if (contactError > motionTolerance)
+          {
+            if (stations < meridianCap)
+            {
+              stations = std::min(stations * 2, meridianCap);
+              continue;
+            }
+            if (contactError >= tolerance)
+            {
+              break;
+            }
+            // At the meridian limit, use what remains of the sampled fit budget.
+            motionTolerance = tolerance - contactError;
+          }
+          // The poles include tangent offsets that sparse contact samples can miss.
+          const int required = screwIntervals(uPoles, motionTolerance);
+          if (proposedScrew == 0)
+          {
+            proposedScrew = required;
+          }
+          // The residual checks determine whether a capped motion fit is usable.
+          steps = std::min(required, screwCap);
+        }
         const auto patch     = surface(1.0, stations, 3, angle, steps, 3, [&](int i) {
           return hermite(angle, steps, [&](double t) { return moving(uPoles[i], t); });
         });
@@ -791,10 +929,17 @@ struct ScrewEnvelope
             const gp_Pnt point = pointAt(u);
             for (int j = 0; j < tCount; ++j)
             {
-              const double t = angle * (j + 0.5) / static_cast<double>(tCount);
-              worst          = std::max(worst, pose(point, t).Distance(patch->Value(u, t)));
+              const double t     = angle * (j + 0.5) / static_cast<double>(tCount);
+              const double error = pose(point, t).Distance(patch->Value(u, t));
+              if (useCurvature && !std::isfinite(error))
+              {
+                return std::numeric_limits<double>::infinity();
+              }
+              worst = std::max(worst, error);
               if (stopAtTolerance && worst > tolerance)
+              {
                 return worst;
+              }
             }
           }
           return worst;
@@ -805,9 +950,11 @@ struct ScrewEnvelope
         if (coarse > tolerance)
         {
           const int nextStations = std::min(stations * 2, meridianCap);
-          const int nextSteps    = std::min(steps * 2, screwCap);
+          const int nextSteps    = useCurvature ? steps : std::min(steps * 2, screwCap);
           if (nextStations == stations && nextSteps == steps)
+          {
             break;
+          }
           stations = nextStations;
           steps    = nextSteps;
           continue;
@@ -816,17 +963,19 @@ struct ScrewEnvelope
         if (useCurvature && dense > tolerance)
         {
           const int nextStations = std::min(stations * 2, meridianCap);
-          const int nextSteps    = std::min(steps * 2, screwCap);
-          if (nextStations == stations && nextSteps == steps)
+          if (nextStations == stations)
+          {
             break;
+          }
           stations = nextStations;
-          steps    = nextSteps;
           continue;
         }
 
         BRepBuilderAPI_MakeFace face(patch, 1.0e-7);
         if (!face.IsDone() || !BRepCheck_Analyzer(face.Face()).IsValid())
-          throw Standard_Failure("Could not build a valid screw envelope patch");
+        {
+          throw Standard_ConstructionError("Could not build a valid screw envelope patch");
+        }
         sewing.Add(face.Face());
         ++count;
         if (myFitContext != nullptr)
@@ -847,13 +996,14 @@ struct ScrewEnvelope
         accepted = true;
       }
       if (!accepted)
+      {
         throw Standard_ConstructionError("Screw envelope missed the sampled fit tolerance");
+      }
     }
   }
 
-  TopoDS_Solid build(double tolerance)
+  void CheckUntrimmedMotion() const
   {
-    validateMeridian();
     if (std::abs(2.0 * pi * rise) <= width + 2.0 * maxRadius)
     {
       throw Standard_ConstructionError("Overlapping screw turns require envelope trimming");
@@ -867,37 +1017,61 @@ struct ScrewEnvelope
       throw Standard_ConstructionError(
         "Screw sweep requires positive axial velocity over both caps");
     }
+  }
 
-    BRepBuilderAPI_Sewing sewing(0.8 * tolerance);
+  bool AddBands(BRepBuilderAPI_Sewing&             theSewing,
+                double                             theTolerance,
+                const Message_ProgressRange&       theRange)
+  {
+    Message_ProgressScope aProgress(theRange, "Build screw contact bands", int(bands.size()));
     int                   count = 0;
     for (int part = 0; part < static_cast<int>(bands.size()); ++part)
     {
-      std::vector<double> boundaries{0.0};
-      for (int i = 1; i <= 128; ++i)
+      if (!aProgress.More())
       {
-        const double a = (i - 1) / 128.0, b = i / 128.0;
-        if ((discriminant(part, a) >= 0.0) != (discriminant(part, b) >= 0.0))
-          boundaries.push_back(root(part, a, b));
+        return false;
       }
-      boundaries.push_back(1.0);
+      const std::vector<double> boundaries = ContactBoundaries(part);
       for (std::size_t i = 1; i < boundaries.size(); ++i)
       {
         const double a = boundaries[i - 1], b = boundaries[i], mid = 0.5 * (a + b);
         if (discriminant(part, mid) > 0.0)
         {
-          addInterval(sewing, part, a, b, count, tolerance);
-          addEndpointBand(sewing, part, a, b, false, true);
-          addEndpointBand(sewing, part, a, b, true, true);
+          addInterval(theSewing, part, a, b, count, theTolerance);
+          addEndpointBand(theSewing, part, a, b, false, true);
+          addEndpointBand(theSewing, part, a, b, true, true);
         }
         else
         {
-          addEndpointBand(sewing, part, a, b, equation(profile(part, mid)).c > 0.0, false);
+          addEndpointBand(theSewing, part, a, b, equation(profile(part, mid)).c > 0.0, false);
         }
       }
+      aProgress.Next();
+    }
+    if (!aProgress.More())
+    {
+      return false;
     }
     if (count == 0)
     {
       throw Standard_ConstructionError("Screw envelope has no contact patches");
+    }
+
+    return true;
+  }
+
+  TopoDS_Solid build(double tolerance, const Message_ProgressRange& theRange = {})
+  {
+    Message_ProgressScope aProgress(theRange, "Build screw envelope", 2);
+    if (!aProgress.More())
+    {
+      return {};
+    }
+    CheckUntrimmedMotion();
+    BRepBuilderAPI_Sewing sewing(0.8 * tolerance);
+    if (!AddBands(sewing, tolerance, aProgress.Next()))
+    {
+      return {};
     }
 
     addDisk(sewing, false);
@@ -914,7 +1088,7 @@ struct ScrewEnvelope
     {
       throw Standard_ConstructionError("Screw envelope did not produce a valid solid");
     }
-    return result;
+    return aProgress.More() ? result : TopoDS_Solid();
   }
 };
 

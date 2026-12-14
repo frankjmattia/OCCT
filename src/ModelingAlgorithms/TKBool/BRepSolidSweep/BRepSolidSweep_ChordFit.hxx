@@ -15,11 +15,8 @@
 #ifndef _BRepSolidSweep_ChordFit_HeaderFile
 #define _BRepSolidSweep_ChordFit_HeaderFile
 
-#include <Standard_Macro.hxx>
-
 #include <cmath>
 #include <limits>
-#include <vector>
 
 namespace BRepSolidSweep
 {
@@ -27,29 +24,64 @@ namespace BRepSolidSweep
 //! A non-positive or infinite radius is a straight span: the two endpoints.
 inline int ChordIntervals(double theArcLength, double theRadius, double theTolerance)
 {
-  if (!(theArcLength > 0.0) || !std::isfinite(theArcLength))
+  if (!(theArcLength > 0.0) || !std::isfinite(theArcLength) || !(theRadius > 0.0)
+      || !std::isfinite(theRadius) || !(theTolerance > 0.0) || !std::isfinite(theTolerance))
+  {
     return 1;
+  }
 
-  if (!(theRadius > 0.0) || !std::isfinite(theRadius) || !(theTolerance > 0.0))
+  const double aRatio = theTolerance / theRadius;
+  if (aRatio >= 2.0)
+  {
     return 1;
+  }
 
-  const double aDisc = 2.0 * theRadius * theTolerance - theTolerance * theTolerance;
-  if (!(aDisc > 0.0))
+  // Factor the dimensional product to keep its square root representable.
+  const double aChord =
+    (std::sqrt(theRadius) * std::sqrt(theTolerance)) * (2.0 * std::sqrt(2.0 - aRatio));
+  constexpr int aLimit = 1024;
+  const double  aCount = std::ceil(theArcLength / aChord);
+  if (aCount <= 1.0)
+  {
     return 1;
-
-  const double aChord = 2.0 * std::sqrt(aDisc);
-  if (!(aChord > 0.0) || !std::isfinite(aChord))
-    return 1;
-  const double aCount = std::ceil(theArcLength / aChord);
-  if (aCount < 1.0)
-    return 1;
-  if (aCount > 1024.0)
-    return 1024;
-  return static_cast<int>(aCount);
+  }
+  return aCount >= aLimit ? aLimit : static_cast<int>(aCount);
 }
 
-//! Uniform repeats the historical fixed station schedule.
-//! Curvature sets the first guess from ChordIntervals and still doubles on failure.
+//! Estimate intervals for cubic Hermite interpolation of a screw trajectory in angular parameter.
+//! Its fourth derivative is bounded by theMaxRadius; axial translation is reproduced exactly.
+//! The exact-arithmetic positional error bound is theMaxRadius * step^4 / 384.
+//! Floating-point estimates still require an independent residual check.
+//! Invalid inputs or an unrepresentable count return the largest int.
+inline int HermiteScrewIntervals(double theAngle, double theMaxRadius, double theTolerance)
+{
+  const int aLimit = std::numeric_limits<int>::max();
+  if (!std::isfinite(theAngle) || !std::isfinite(theMaxRadius) || theMaxRadius < 0.0
+      || !std::isfinite(theTolerance) || !(theTolerance > 0.0))
+  {
+    return aLimit;
+  }
+  if (theAngle == 0.0 || theMaxRadius == 0.0)
+  {
+    return 1;
+  }
+
+  // Evaluate the fourth-root step estimate without overflowing intermediate ratios.
+  const double aLogCount =
+    std::log(std::abs(theAngle))
+    + 0.25 * (std::log(theMaxRadius) - std::log(theTolerance) - std::log(384.0));
+  if (aLogCount <= 0.0)
+  {
+    return 1;
+  }
+  if (aLogCount >= std::log(static_cast<double>(aLimit)))
+  {
+    return aLimit;
+  }
+  const double aCount = std::ceil(std::exp(aLogCount));
+  return aCount >= static_cast<double>(aLimit) ? aLimit : static_cast<int>(aCount);
+}
+
 } // namespace BRepSolidSweep
 
 #endif

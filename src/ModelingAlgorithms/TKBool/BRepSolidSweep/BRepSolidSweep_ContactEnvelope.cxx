@@ -589,31 +589,67 @@ TopoDS_Solid BRepSolidSweep_TrimScrewEnvelope(BRepBuilderAPI_Sewing&            
 }
 
 TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(const TopoDS_Solid&                      theSolid,
-                                                 const BRepSolidSweep_Sweep::ScrewMotion& theMotion)
+                                                 const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
+                                                 const Message_ProgressRange&             theRange)
 {
-  if (theSolid.IsNull() || !BRepCheck_Analyzer(theSolid).IsValid())
-    throw Standard_ConstructionError("Expected a valid solid for screw sweep");
+  Message_ProgressScope aProgress(theRange, "Build screw contact envelope", 4);
+  if (!aProgress.More())
+  {
+    return {};
+  }
 
-  const double          aRise      = theMotion.AdvancePerTurn / (2.0 * THE_PI);
-  const double          aTolerance = theMotion.SurfaceTolerance;
-  const gp_Vec          anOmega(theMotion.Axis.Direction());
-  const auto            aVelocity   = BRepSolidSweep::ContactVelocity::Screw(theMotion.Axis, aRise);
-  const auto            aGenerators = collectGenerators(theSolid, aVelocity, 0.2 * aTolerance);
+  const double aRise      = theMotion.AdvancePerTurn / (2.0 * THE_PI);
+  const double aTolerance = theMotion.SurfaceTolerance;
+  const gp_Vec anOmega(theMotion.Axis.Direction());
+  const auto   aVelocity = BRepSolidSweep::ContactVelocity::Screw(theMotion.Axis, aRise);
+  const auto   aGenerators =
+    collectGenerators(theSolid, aVelocity, 0.2 * aTolerance, 257, aProgress.Next());
+  if (!aProgress.More())
+  {
+    return {};
+  }
   BRepBuilderAPI_Sewing aSewing(aTolerance);
-  for (const auto& aGenerator : aGenerators)
-    addRibbon(aSewing,
-              BRepSolidSweep::FitScrewContactRibbon(aGenerator.Curve,
-                                                    theMotion.Axis,
-                                                    aRise,
-                                                    theMotion.Angle,
-                                                    0.8 * aTolerance));
+  {
+    Message_ProgressScope aRibbons(aProgress.Next(),
+                                   "Fit screw contact ribbons",
+                                   double(aGenerators.size()));
+    for (const auto& aGenerator : aGenerators)
+    {
+      if (!aRibbons.More())
+      {
+        return {};
+      }
+      addRibbon(aSewing,
+                BRepSolidSweep::FitScrewContactRibbon(aGenerator.Curve,
+                                                      theMotion.Axis,
+                                                      aRise,
+                                                      theMotion.Angle,
+                                                      0.8 * aTolerance));
+      aRibbons.Next();
+    }
+  }
+  if (!aProgress.More())
+  {
+    return {};
+  }
   gp_Trsf anEnd, anAdvance;
   anEnd.SetRotation(theMotion.Axis, theMotion.Angle);
   anAdvance.SetTranslation((aRise * theMotion.Angle) * anOmega);
   anEnd.PreMultiply(anAdvance);
   const TopLoc_Location aStartLocation, anEndLocation(anEnd);
-  addCaps(aSewing, theSolid, aGenerators, aVelocity, aTolerance, &aStartLocation, &anEndLocation);
-  return closeEnvelope(aSewing);
+  addCaps(aSewing,
+          theSolid,
+          aGenerators,
+          aVelocity,
+          aTolerance,
+          &aStartLocation,
+          &anEndLocation,
+          aProgress.Next());
+  if (!aProgress.More())
+  {
+    return {};
+  }
+  return closeEnvelope(aSewing, aProgress.Next());
 }
 
 TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&    theSolid,

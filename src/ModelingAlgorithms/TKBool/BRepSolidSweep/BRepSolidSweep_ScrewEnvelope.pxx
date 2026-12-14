@@ -398,33 +398,116 @@ struct ScrewEnvelope
     return std::hypot(e.a, e.b) - std::abs(e.c);
   }
 
-  double root(int part, double a, double b)
-  {
-    const bool startPositive = discriminant(part, a) >= 0.0;
-    for (int i = 0; i < 50; ++i)
-    {
-      const double mid = (a + b) * 0.5;
-      if ((discriminant(part, mid) >= 0.0) == startPositive)
-        a = mid;
-      else
-        b = mid;
-    }
-    return (a + b) * 0.5;
-  }
-
   std::vector<double> ContactBoundaries(int thePart)
   {
-    std::vector<double> boundaries{0.0};
-    for (int aStationIndex = 1; aStationIndex <= 128; ++aStationIndex)
+    const auto& aSurface = bands[thePart].Surface;
+    const bool  isTorus  = aSurface->GetType() == GeomAbs_Torus;
+    // For a cylinder or cone the three contact coefficients are affine in
+    // the meridian parameter. For a torus they are linear in cos(v), sin(v):
+    // the minor-radius terms cancel in nr * z - nz * r.
+    auto aFirst = equation(isTorus ? ProfileAtParameter(thePart, 0.0) : profile(thePart, 0.0));
+    auto aLast  = equation(isTorus ? ProfileAtParameter(thePart, pi / 2.0) : profile(thePart, 1.0));
+    const double aScale = std::max({std::abs(aFirst.a),
+                                    std::abs(aFirst.b),
+                                    std::abs(aFirst.c),
+                                    std::abs(aLast.a),
+                                    std::abs(aLast.b),
+                                    std::abs(aLast.c)});
+    if (!std::isfinite(aScale))
     {
-      const double a = (aStationIndex - 1) / 128.0, b = aStationIndex / 128.0;
-      if ((discriminant(thePart, a) >= 0.0) != (discriminant(thePart, b) >= 0.0))
+      throw Standard_ConstructionError("Non-finite screw contact equation");
+    }
+    if (aScale == 0.0)
+    {
+      return {0.0, 1.0};
+    }
+    aFirst              = {aFirst.a / aScale, aFirst.b / aScale, aFirst.c / aScale};
+    aLast               = {aLast.a / aScale, aLast.b / aScale, aLast.c / aScale};
+    const auto aProduct = [](const ContactEquation& theLeft, const ContactEquation& theRight) {
+      return std::fma(theLeft.a,
+                      theRight.a,
+                      std::fma(theLeft.b, theRight.b, -theLeft.c * theRight.c));
+    };
+
+    // Bracket each root using the extrema of a^2 + b^2 - c^2. Both zeros of
+    // a narrow contact island can lie between adjacent uniform stations.
+    std::vector<double> aStations{0.0};
+    if (isTorus)
+    {
+      const double aCos2 = 0.5 * (aProduct(aFirst, aFirst) - aProduct(aLast, aLast));
+      const double aSin2 = aProduct(aFirst, aLast);
+      if (aCos2 != 0.0 || aSin2 != 0.0)
       {
-        boundaries.push_back(root(thePart, a, b));
+        const double aPhase  = 0.5 * std::atan2(aSin2, aCos2);
+        const double aStart  = aSurface->FirstVParameter();
+        const double anEnd   = aSurface->LastVParameter();
+        const double aStep   = pi / 2.0;
+        const double anIndex = std::ceil((aStart - aPhase) / aStep);
+        for (int i = 0; i < 5; ++i)
+        {
+          const double v = aPhase + (anIndex + i) * aStep;
+          if (aStart < v && v < anEnd)
+          {
+            aStations.push_back((v - aStart) / (anEnd - aStart));
+          }
+        }
       }
     }
-    boundaries.push_back(1.0);
-    return boundaries;
+    else
+    {
+      const ContactEquation aDelta{aLast.a - aFirst.a, aLast.b - aFirst.b, aLast.c - aFirst.c};
+      const double          aQuadratic = aProduct(aDelta, aDelta);
+      const double          aLinear    = aProduct(aFirst, aDelta);
+      if (aQuadratic != 0.0 && std::abs(aLinear) < std::abs(aQuadratic))
+      {
+        const double anExtremum = -aLinear / aQuadratic;
+        if (anExtremum > 0.0)
+        {
+          aStations.push_back(anExtremum);
+        }
+      }
+    }
+    aStations.push_back(1.0);
+
+    std::vector<double> aBoundaries{0.0};
+    double              aPrevious     = 0.0;
+    int                 aPreviousSign = ContactSign(equation(profile(thePart, 0.0)));
+    for (std::size_t i = 1; i < aStations.size(); ++i)
+    {
+      const double aStation = aStations[i];
+      const int    aSign    = ContactSign(equation(profile(thePart, aStation)));
+      if (aSign * aPreviousSign < 0)
+      {
+        double aLo = aPrevious;
+        double aHi = aStation;
+        for (int j = 0; j < 52; ++j)
+        {
+          const double aMiddle = 0.5 * (aLo + aHi);
+          const double aValue  = discriminant(thePart, aMiddle);
+          if ((aValue > 0.0) == (aPreviousSign > 0))
+          {
+            aLo = aMiddle;
+          }
+          else
+          {
+            aHi = aMiddle;
+          }
+        }
+        aBoundaries.push_back(
+          std::abs(discriminant(thePart, aLo)) < std::abs(discriminant(thePart, aHi)) ? aLo : aHi);
+      }
+      // A tangent zero divides two contacting spans, where the branches meet.
+      // On the non-contact side it can remain part of a single full band.
+      if (aSign == 0 && i + 1 < aStations.size()
+          && (aPreviousSign > 0 || ContactSign(equation(profile(thePart, aStations[i + 1]))) > 0))
+      {
+        aBoundaries.push_back(aStation);
+      }
+      aPrevious     = aStation;
+      aPreviousSign = aSign;
+    }
+    aBoundaries.push_back(1.0);
+    return aBoundaries;
   }
 
   static int ContactSign(const ContactEquation& theEquation)

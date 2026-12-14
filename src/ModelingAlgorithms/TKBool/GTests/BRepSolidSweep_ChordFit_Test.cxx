@@ -417,6 +417,96 @@ TEST(BRepSolidSweep_ChordFit, ConcurrentSweepContexts)
   }
 }
 
+TEST(BRepSolidSweep_ChordFit, ContactEventsBetweenUniformStations)
+{
+  // An almost coaxial screw has a short contact span centered at v = 0.
+  // This face locates the entire span between two cells of a 128-cell scan.
+  constexpr double  anOffset = 0.01;
+  const gp_Pnt      aBase(anOffset, 0.0, 0.0);
+  const gp_Ax1      aBodyAxis(aBase, gp::DZ());
+  const gp_Torus    aSupport(gp_Ax3(aBase, gp::DZ(), gp::DX()), 0.45, 0.05);
+  const TopoDS_Face aFace = BRepBuilderAPI_MakeFace(aSupport, 0.0, 2.0 * kPi, -0.3, 0.6).Face();
+  const AxisymmetricBody aBody{aBase, gp::DZ(), 0.4, 0.45, 0.45, 0.5, {{aFace, aBodyAxis, 0.5}}};
+  const BRepSolidSweep_Sweep::ScrewMotion aMotion{gp::OZ(), kPi / 6.0, 20.0 * kPi, kTolerance};
+  ScrewEnvelope                           anEnvelope(aBody, aMotion);
+  const auto                              aBoundaries = anEnvelope.ContactBoundaries(0);
+  ASSERT_EQ(aBoundaries.size(), 4u);
+  const double anExpected = std::atan(anOffset / 10.0);
+  EXPECT_NEAR(anEnvelope.meridianParameter(0, aBoundaries[1]), 2.0 * kPi - anExpected, 1.0e-12);
+  EXPECT_NEAR(anEnvelope.meridianParameter(0, aBoundaries[2]), 2.0 * kPi + anExpected, 1.0e-12);
+  EXPECT_GT(anEnvelope.discriminant(0, 0.5 * (aBoundaries[1] + aBoundaries[2])), 0.0);
+  for (int i = 0; i <= 128; ++i)
+  {
+    EXPECT_LT(anEnvelope.discriminant(0, i / 128.0), 0.0);
+  }
+}
+
+TEST(BRepSolidSweep_ChordFit, TangentContactEvent)
+{
+  // This torus and inclined screw have a zero discriminant at a local minimum.
+  // The negative gap that opens with a small offset separates two contacts.
+  const double anOffset = 0.45 / std::sqrt(2.0);
+  for (const double aFactor : {1.0, 1.0000001})
+  {
+    const gp_Pnt      aBase(0.0, aFactor * anOffset, 0.0);
+    const gp_Pnt      aCenter(0.0, aBase.Y(), 1.0);
+    const gp_Ax1      aBodyAxis(aBase, gp::DZ());
+    const gp_Torus    aSupport(gp_Ax3(aCenter, gp::DZ(), gp::DX()), 0.45, 0.05);
+    const TopoDS_Face aFace =
+      BRepBuilderAPI_MakeFace(aSupport, 0.0, 2.0 * kPi, 0.0, 0.5 * kPi).Face();
+    const AxisymmetricBody aBody{aBase, gp::DZ(), 1.1, 0.45, 0.45, 0.5, {{aFace, aBodyAxis, 0.5}}};
+    const BRepSolidSweep_Sweep::ScrewMotion aMotion{gp::OX(), kPi / 6.0, 2.0 * kPi, kTolerance};
+    ScrewEnvelope                           anEnvelope(aBody, aMotion);
+    const auto                              aBoundaries = anEnvelope.ContactBoundaries(0);
+    const double                            anExpected  = std::atan(2.0 / 0.45);
+    if (aFactor == 1.0)
+    {
+      ASSERT_EQ(aBoundaries.size(), 3u);
+      EXPECT_NEAR(anEnvelope.meridianParameter(0, aBoundaries[1]), anExpected, 1.0e-12);
+    }
+    else
+    {
+      ASSERT_EQ(aBoundaries.size(), 4u);
+      EXPECT_LT(anEnvelope.meridianParameter(0, aBoundaries[1]), anExpected);
+      EXPECT_GT(anEnvelope.meridianParameter(0, aBoundaries[2]), anExpected);
+      EXPECT_LT(aBoundaries[2] - aBoundaries[1], 1.0 / 128.0);
+    }
+  }
+}
+
+TEST(BRepSolidSweep_ChordFit, ContactBranchesAgreeWithEndpointAtEvents)
+{
+  const auto aMotion = roundedCylinderMotion();
+  const auto aBody   = readBody(makeRoundedCylinder(), aMotion);
+  ASSERT_TRUE(aBody.has_value());
+  ScrewEnvelope anEnvelope(*aBody, aMotion);
+  int           anEventCount = 0;
+  for (int aPart = 0; aPart < int(anEnvelope.bands.size()); ++aPart)
+  {
+    const auto aBoundaries = anEnvelope.ContactBoundaries(aPart);
+    for (std::size_t i = 1; i + 1 < aBoundaries.size(); ++i)
+    {
+      ++anEventCount;
+      const double aStation = aBoundaries[i];
+      const gp_Pnt aContact = anEnvelope.contact(aPart, aStation, aBoundaries[i + 1], -1, 0.0);
+      EXPECT_LT(aContact.Distance(anEnvelope.contact(aPart, aBoundaries[i - 1], aStation, 1, 1.0)),
+                1.0e-12);
+      for (const bool isEnd : {false, true})
+      {
+        const double aTime      = isEnd ? aMotion.Angle : 0.0;
+        const auto   aSupport   = anEnvelope.endpointSurface(aPart, aTime);
+        const gp_Pnt anExpected = anEnvelope.pose(aContact, aTime);
+        for (const bool isUpper : {false, true})
+        {
+          const gp_Pnt2d aUV = anEnvelope.uv(aPart, aStation, isEnd, isUpper, true);
+          EXPECT_LT(aSupport->Value(aUV.X(), aUV.Y()).Distance(anExpected), 1.0e-12);
+        }
+      }
+    }
+  }
+  EXPECT_EQ(anEventCount, 2);
+}
+
 TEST(BRepSolidSweep_ChordFit, ZeroScrewReturnsValidInput)
 {
   const TopoDS_Solid aBox    = BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Solid();

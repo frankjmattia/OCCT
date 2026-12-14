@@ -58,6 +58,29 @@
 
 namespace
 {
+class CancelSweep : public Message_ProgressIndicator
+{
+public:
+  explicit CancelSweep(bool theBeforeBuild)
+      : myCancel(theBeforeBuild)
+  {
+  }
+
+protected:
+  bool UserBreak() override { return myCancel.load(); }
+
+  void Show(const Message_ProgressScope&, bool) override
+  {
+    if (GetPosition() < 1.0)
+    {
+      myCancel.store(true);
+    }
+  }
+
+private:
+  std::atomic_bool myCancel;
+};
+
 double volume(const TopoDS_Shape& theShape, double theTolerance = 1.0e-9)
 {
   GProp_GProps aProperties;
@@ -238,6 +261,41 @@ TEST(BRepOffsetAPI_MakeSolidSweepTest, StationaryAndSingleOffsetMotions)
   BRepGProp::VolumeProperties(aPlaced, aProperties);
   EXPECT_NEAR(aProperties.Mass(), 24.0, 1.0e-9);
   EXPECT_LT(aProperties.CentreOfMass().Distance(gp_Pnt(5.0, -0.5, 3.0)), 1.0e-9);
+}
+
+TEST(BRepOffsetAPI_MakeSolidSweepTest, BuilderCanRetryCancelledBuild)
+{
+  const TopoDS_Solid           aBox = BRepPrimAPI_MakeBox(2.0, 3.0, 4.0).Solid();
+  NCollection_Sequence<gp_Vec> anOffsets;
+  anOffsets.Append(gp_Vec());
+  anOffsets.Append(gp_Vec(4.0, 0.0, 0.0));
+  anOffsets.Append(gp_Vec(4.0, 4.0, 0.0));
+  BRepOffsetAPI_MakeSolidSweep aBuilder(aBox, anOffsets);
+  EXPECT_FALSE(aBuilder.IsDone());
+
+  const occ::handle<CancelSweep> aPreCancelled = new CancelSweep(true);
+  aBuilder.Build(aPreCancelled->Start());
+  EXPECT_FALSE(aBuilder.IsDone());
+
+  const TopoDS_Solid aFirstResult = aBuilder.Solid();
+  ASSERT_TRUE(aBuilder.IsDone());
+  const TopoDS_Shape& aStoredResult = aBuilder.Shape();
+
+  const occ::handle<CancelSweep> aCancelledDuringBuild = new CancelSweep(false);
+  aBuilder.Build(aCancelledDuringBuild->Start());
+  EXPECT_FALSE(aBuilder.IsDone());
+  EXPECT_TRUE(aStoredResult.IsNull());
+
+  aBuilder.Build();
+  ASSERT_TRUE(aBuilder.IsDone());
+  EXPECT_TRUE(BRepCheck_Analyzer(aBuilder.Solid()).IsValid());
+  EXPECT_NEAR(volume(aBuilder.Solid()), volume(aFirstResult), 1.0e-8);
+
+  BRepOffsetAPI_MakeSolidSweep anInvalid(aBox, NCollection_Sequence<gp_Vec>());
+  EXPECT_THROW(anInvalid.Build(), Standard_ConstructionError);
+  EXPECT_FALSE(anInvalid.IsDone());
+  EXPECT_THROW(anInvalid.Shape(), Standard_ConstructionError);
+  EXPECT_FALSE(anInvalid.IsDone());
 }
 
 TEST(BRepOffsetAPI_MakeSolidSweepTest, ConcurrentObliqueSweepsPreserveCylinder)

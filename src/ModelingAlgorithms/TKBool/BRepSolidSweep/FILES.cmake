@@ -8,6 +8,7 @@ set(OCCT_BRepSolidSweep_FILES
   BRepSolidSweep_ContactEnvelope.cxx
   BRepSolidSweep_MovingRibbons.hxx
   BRepSolidSweep_Screw.cxx
+  BRepSolidSweep_ScrewEnvelope.pxx
   BRepSolidSweep_ScrewTrim.pxx
   BRepSolidSweep_OrbitIntervals.hxx
   BRepSolidSweep_RevolvingMotion.hxx

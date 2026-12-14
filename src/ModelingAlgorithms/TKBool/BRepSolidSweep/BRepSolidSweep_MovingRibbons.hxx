@@ -31,11 +31,11 @@ namespace BRepSolidSweep
 {
 //! Include off-grid probes so periodic motion sampled on a dyadic grid can
 //! still be distinguished from a stationary or slowly moving trajectory.
-constexpr std::array<double, 5> MovingProbeFractions{0.21132486540518713,
-                                                     0.25,
-                                                     0.5,
-                                                     0.75,
-                                                     0.78867513459481287};
+constexpr std::array<double, 5> THE_MOVING_PROBE_FRACTIONS{0.21132486540518713,
+                                                           0.25,
+                                                           0.5,
+                                                           0.75,
+                                                           0.78867513459481287};
 
 //! A contact curve at one station, with consistently ordered ends.
 //! Equal junction indices mark ends that must follow the same trajectory.
@@ -50,8 +50,10 @@ inline occ::handle<NCollection_HArray1<double>> RibbonParameters(int theInterval
 {
   occ::handle<NCollection_HArray1<double>> aParams =
     new NCollection_HArray1<double>(1, theIntervals + 1);
-  for (int i = 0; i <= theIntervals; ++i)
-    aParams->SetValue(i + 1, double(i) / theIntervals);
+  for (int anIndex = 0; anIndex <= theIntervals; ++anIndex)
+  {
+    aParams->SetValue(anIndex + 1, double(anIndex) / theIntervals);
+  }
   return aParams;
 }
 
@@ -62,7 +64,9 @@ inline occ::handle<Geom_BSplineCurve> InterpolateRibbonCurve(
   GeomAPI_Interpolate anInterpolation(thePoints, theParameters, false, gp::Resolution());
   anInterpolation.Perform();
   if (!anInterpolation.IsDone())
+  {
     throw Standard_ConstructionError("Could not interpolate moving contact");
+  }
   return anInterpolation.Curve();
 }
 
@@ -76,9 +80,9 @@ occ::handle<Geom_BSplineCurve> FitInverseTrajectory(PointEvaluator thePointAt, d
     const auto                               aParameters = RibbonParameters(aCount);
     occ::handle<NCollection_HArray1<gp_Pnt>> aPoints =
       new NCollection_HArray1<gp_Pnt>(1, aCount + 1);
-    for (int i = 1; i <= aCount + 1; ++i)
+    for (int anIndex = 1; anIndex <= aCount + 1; ++anIndex)
     {
-      aPoints->SetValue(i, thePointAt(aParameters->Value(i)));
+      aPoints->SetValue(anIndex, thePointAt(aParameters->Value(anIndex)));
     }
     const gp_Pnt& aFirst = aPoints->First();
     const bool    isStationary =
@@ -103,11 +107,11 @@ occ::handle<Geom_BSplineCurve> FitInverseTrajectory(PointEvaluator thePointAt, d
     }
 
     bool isAccurate = true;
-    for (int i = 0; i < aCount && isAccurate; ++i)
+    for (int anIndex = 0; anIndex < aCount && isAccurate; ++anIndex)
     {
-      for (const double aFraction : MovingProbeFractions)
+      for (const double aFraction : THE_MOVING_PROBE_FRACTIONS)
       {
-        const double aTime = (i + aFraction) / aCount;
+        const double aTime = (anIndex + aFraction) / aCount;
         const gp_Pnt aFit  = isStationary ? aFirst : aCurve->Value(aTime);
         if (!(aFit.Distance(thePointAt(aTime)) <= theTolerance))
         {
@@ -132,7 +136,9 @@ std::vector<occ::handle<Geom_BSplineSurface>> FitMovingRibbons(StationEvaluator 
                                                                double           theTolerance)
 {
   if (!(theTolerance > 0.0) || !std::isfinite(theTolerance))
+  {
     throw Standard_ConstructionError("Invalid moving contact tolerance");
+  }
 
   struct Station
   {
@@ -141,7 +147,7 @@ std::vector<occ::handle<Geom_BSplineSurface>> FitMovingRibbons(StationEvaluator 
   };
 
   std::map<double, Station> aStations;
-  const auto                stationAt = [&](double theTime) -> const Station& {
+  const auto                aStationAt = [&](double theTime) -> const Station& {
     auto [anEntry, isNew] = aStations.try_emplace(theTime);
     auto& aStation        = anEntry->second;
     if (isNew)
@@ -149,9 +155,11 @@ std::vector<occ::handle<Geom_BSplineSurface>> FitMovingRibbons(StationEvaluator 
       aStation.Generators    = theEvaluate(theTime);
       const auto& aReference = aStations.at(0.0).Generators;
       if (aStation.Generators.empty() || aStation.Generators.size() != aReference.size())
+      {
         throw Standard_ConstructionError("Moving contact topology changed");
+      }
 
-      const auto addJunction = [&](int theIndex, const gp_Pnt& thePoint) {
+      const auto anAddJunction = [&](int theIndex, const gp_Pnt& thePoint) {
         auto [aJunction, isFirst] = aStation.Junctions.try_emplace(theIndex, thePoint);
         if (!isFirst && !(aJunction->second.Distance(thePoint) <= 0.25 * theTolerance))
         {
@@ -159,78 +167,98 @@ std::vector<occ::handle<Geom_BSplineSurface>> FitMovingRibbons(StationEvaluator 
         }
         if (isFirst)
         {
-          for (const auto& [anotherIndex, anotherPoint] : aStation.Junctions)
+          for (const auto& [anAnotherIndex, anAnotherPoint] : aStation.Junctions)
           {
-            if (anotherIndex != theIndex && anotherPoint.Distance(thePoint) <= 0.25 * theTolerance)
+            if (anAnotherIndex != theIndex
+                && anAnotherPoint.Distance(thePoint) <= 0.25 * theTolerance)
             {
               throw Standard_ConstructionError("Moving contact junctions merged");
             }
           }
         }
       };
-      for (size_t i = 0; i < aStation.Generators.size(); ++i)
+      for (size_t anIndex = 0; anIndex < aStation.Generators.size(); ++anIndex)
       {
-        const auto& aGenerator = aStation.Generators[i];
-        if (aGenerator.Curve.IsNull() || aGenerator.FirstJunction != aReference[i].FirstJunction
-            || aGenerator.LastJunction != aReference[i].LastJunction)
+        const auto& aGenerator = aStation.Generators[anIndex];
+        if (aGenerator.Curve.IsNull()
+            || aGenerator.FirstJunction != aReference[anIndex].FirstJunction
+            || aGenerator.LastJunction != aReference[anIndex].LastJunction)
+        {
           throw Standard_ConstructionError("Moving contact correspondence changed");
-        addJunction(aGenerator.FirstJunction, aGenerator.Curve->StartPoint());
-        addJunction(aGenerator.LastJunction, aGenerator.Curve->EndPoint());
+        }
+        anAddJunction(aGenerator.FirstJunction, aGenerator.Curve->StartPoint());
+        anAddJunction(aGenerator.LastJunction, aGenerator.Curve->EndPoint());
       }
     }
     return aStation;
   };
 
-  const auto pointAt = [](const Station& theStation, size_t theIndex, double theU) {
+  const auto aPointAt = [](const Station& theStation, size_t theIndex, double theU) {
     const auto& aGenerator = theStation.Generators[theIndex];
     if (theU == 0.0)
+    {
       return theStation.Junctions.at(aGenerator.FirstJunction);
+    }
     if (theU == 1.0)
+    {
       return theStation.Junctions.at(aGenerator.LastJunction);
+    }
     const auto& aCurve = aGenerator.Curve;
     return aCurve->Value(aCurve->FirstParameter()
                          + theU * (aCurve->LastParameter() - aCurve->FirstParameter()));
   };
 
-  const auto fit = [&](size_t aGen, int aNu, int aNv) {
-    const auto                                  aUParams = RibbonParameters(aNu);
-    const auto                                  aVParams = RibbonParameters(aNv);
+  const auto aFit = [&](size_t theAGen, int theANu, int theANv) {
+    const auto                                  aUParams = RibbonParameters(theANu);
+    const auto                                  aVParams = RibbonParameters(theANv);
     std::vector<occ::handle<Geom_BSplineCurve>> aRows;
-    occ::handle<NCollection_HArray1<gp_Pnt>>    aRow = new NCollection_HArray1<gp_Pnt>(1, aNu + 1);
-    for (int j = 1; j <= aNv + 1; ++j)
+    occ::handle<NCollection_HArray1<gp_Pnt>> aRow = new NCollection_HArray1<gp_Pnt>(1, theANu + 1);
+    for (int aSecondIndex = 1; aSecondIndex <= theANv + 1; ++aSecondIndex)
     {
-      const auto& aStation = stationAt(aVParams->Value(j));
-      for (int i = 1; i <= aNu + 1; ++i)
-        aRow->SetValue(i, pointAt(aStation, aGen, aUParams->Value(i)));
+      const auto& aStation = aStationAt(aVParams->Value(aSecondIndex));
+      for (int anIndex = 1; anIndex <= theANu + 1; ++anIndex)
+      {
+        aRow->SetValue(anIndex, aPointAt(aStation, theAGen, aUParams->Value(anIndex)));
+      }
       aRows.push_back(InterpolateRibbonCurve(aRow, aUParams));
     }
 
-    for (int j = 0; j <= aNv; ++j)
+    for (int aSecondIndex = 0; aSecondIndex <= theANv; ++aSecondIndex)
     {
-      const auto& aStation = stationAt(aVParams->Value(j + 1));
-      for (int i = 1; i < 4 * aNu; ++i)
+      const auto& aStation = aStationAt(aVParams->Value(aSecondIndex + 1));
+      for (int anIndex = 1; anIndex < 4 * theANu; ++anIndex)
       {
-        const double u = double(i) / (4 * aNu);
-        if (!(aRows[j]->Value(u).Distance(pointAt(aStation, aGen, u)) <= 0.25 * theTolerance))
+        const double aU = double(anIndex) / (4 * theANu);
+        if (!(aRows[aSecondIndex]->Value(aU).Distance(aPointAt(aStation, theAGen, aU))
+              <= 0.25 * theTolerance))
+        {
           return occ::handle<Geom_BSplineSurface>();
+        }
       }
     }
 
     std::vector<occ::handle<Geom_BSplineCurve>> aColumns;
-    occ::handle<NCollection_HArray1<gp_Pnt>> aColumn = new NCollection_HArray1<gp_Pnt>(1, aNv + 1);
-    for (int i = 1; i <= aRows.front()->NbPoles(); ++i)
+    occ::handle<NCollection_HArray1<gp_Pnt>>    aColumn =
+      new NCollection_HArray1<gp_Pnt>(1, theANv + 1);
+    for (int anIndex = 1; anIndex <= aRows.front()->NbPoles(); ++anIndex)
     {
-      for (int j = 1; j <= aNv + 1; ++j)
-        aColumn->SetValue(j, aRows[j - 1]->Pole(i));
+      for (int aSecondIndex = 1; aSecondIndex <= theANv + 1; ++aSecondIndex)
+      {
+        aColumn->SetValue(aSecondIndex, aRows[aSecondIndex - 1]->Pole(anIndex));
+      }
       aColumns.push_back(InterpolateRibbonCurve(aColumn, aVParams));
     }
 
     const auto&                aU = aRows.front();
     const auto&                aV = aColumns.front();
     NCollection_Array2<gp_Pnt> aPoles(1, aU->NbPoles(), 1, aV->NbPoles());
-    for (int i = 1; i <= aU->NbPoles(); ++i)
-      for (int j = 1; j <= aV->NbPoles(); ++j)
-        aPoles.SetValue(i, j, aColumns[i - 1]->Pole(j));
+    for (int anIndex = 1; anIndex <= aU->NbPoles(); ++anIndex)
+    {
+      for (int aSecondIndex = 1; aSecondIndex <= aV->NbPoles(); ++aSecondIndex)
+      {
+        aPoles.SetValue(anIndex, aSecondIndex, aColumns[anIndex - 1]->Pole(aSecondIndex));
+      }
+    }
 
     return occ::handle<Geom_BSplineSurface>(new Geom_BSplineSurface(aPoles,
                                                                     aU->Knots(),
@@ -241,7 +269,7 @@ std::vector<occ::handle<Geom_BSplineSurface>> FitMovingRibbons(StationEvaluator 
                                                                     aV->Degree()));
   };
 
-  const size_t  aCount        = stationAt(0.0).Generators.size();
+  const size_t  aCount        = aStationAt(0.0).Generators.size();
   constexpr int aMaxIntervals = 128;
   // Sharing the station knots preserves identical junction trajectories.
   // Each patch can use its own generator knots.
@@ -255,23 +283,28 @@ std::vector<occ::handle<Geom_BSplineSurface>> FitMovingRibbons(StationEvaluator 
       int                              aNu = 4;
       for (; aNu <= aMaxIntervals; aNu *= 2)
       {
-        aSurface = fit(aGen, aNu, aNv);
+        aSurface = aFit(aGen, aNu, aNv);
         if (!aSurface.IsNull())
+        {
           break;
+        }
       }
       if (aSurface.IsNull())
-        throw Standard_ConstructionError("Moving generator interpolation exceeds tolerance");
-
-      for (int j = 0; j < aNv && !needsMoreStations; ++j)
       {
-        for (const double aFraction : MovingProbeFractions)
+        throw Standard_ConstructionError("Moving generator interpolation exceeds tolerance");
+      }
+
+      for (int aSecondIndex = 0; aSecondIndex < aNv && !needsMoreStations; ++aSecondIndex)
+      {
+        for (const double aFraction : THE_MOVING_PROBE_FRACTIONS)
         {
-          const double v        = (j + aFraction) / aNv;
-          const auto&  aStation = stationAt(v);
-          for (int i = 0; i <= 4 * aNu; ++i)
+          const double aV       = (aSecondIndex + aFraction) / aNv;
+          const auto&  aStation = aStationAt(aV);
+          for (int anIndex = 0; anIndex <= 4 * aNu; ++anIndex)
           {
-            const double u = double(i) / (4 * aNu);
-            if (!(aSurface->Value(u, v).Distance(pointAt(aStation, aGen, u)) <= 0.5 * theTolerance))
+            const double aU = double(anIndex) / (4 * aNu);
+            if (!(aSurface->Value(aU, aV).Distance(aPointAt(aStation, aGen, aU))
+                  <= 0.5 * theTolerance))
             {
               needsMoreStations = true;
               break;
@@ -286,7 +319,9 @@ std::vector<occ::handle<Geom_BSplineSurface>> FitMovingRibbons(StationEvaluator 
       aSurfaces.push_back(aSurface);
     }
     if (!needsMoreStations)
+    {
       return aSurfaces;
+    }
   }
   throw Standard_ConstructionError("Moving contact interpolation exceeds tolerance");
 }

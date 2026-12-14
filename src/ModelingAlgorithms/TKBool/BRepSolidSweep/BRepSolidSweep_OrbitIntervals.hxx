@@ -57,15 +57,15 @@ inline bool IsRigidPlacement(const gp_Trsf& thePlacement)
   }
 
   const gp_Mat aRotation = thePlacement.HVectorialPart();
-  for (int i = 1; i <= 3; ++i)
+  for (int anIndex = 1; anIndex <= 3; ++anIndex)
   {
-    if (!std::isfinite(thePlacement.TranslationPart().Coord(i)))
+    if (!std::isfinite(thePlacement.TranslationPart().Coord(anIndex)))
     {
       return false;
     }
-    for (int j = 1; j <= 3; ++j)
+    for (int aSecondIndex = 1; aSecondIndex <= 3; ++aSecondIndex)
     {
-      if (!std::isfinite(aRotation.Value(i, j)))
+      if (!std::isfinite(aRotation.Value(anIndex, aSecondIndex)))
       {
         return false;
       }
@@ -77,11 +77,12 @@ inline bool IsRigidPlacement(const gp_Trsf& thePlacement)
     return false;
   }
   const gp_Mat aGram = aRotation.Transposed() * aRotation;
-  for (int i = 1; i <= 3; ++i)
+  for (int anIndex = 1; anIndex <= 3; ++anIndex)
   {
-    for (int j = 1; j <= 3; ++j)
+    for (int aSecondIndex = 1; aSecondIndex <= 3; ++aSecondIndex)
     {
-      if (!(std::abs(aGram.Value(i, j) - (i == j ? 1.0 : 0.0)) <= aTolerance))
+      if (!(std::abs(aGram.Value(anIndex, aSecondIndex) - (anIndex == aSecondIndex ? 1.0 : 0.0))
+            <= aTolerance))
       {
         return false;
       }
@@ -132,7 +133,9 @@ inline ScrewPlacementSpan ScrewBetweenPlacements(const gp_Trsf& theStart, const 
   gp_XYZ       anAxis;
   double       anAngle;
   if (!aRelative.GetRotation(anAxis, anAngle) || std::abs(anAngle) <= Precision::Angular())
+  {
     return {gp_Ax1(), 0.0, 0.0, aTranslation};
+  }
 
   if (anAngle < 0.0)
   {
@@ -177,7 +180,9 @@ inline double ContactClearanceAcceleration(const gp_Dir& theOutward,
   const gp_Vec aCross             = theDu.Crossed(theDv);
   const double aMetricDeterminant = aCross.SquareMagnitude();
   if (!(aMetricDeterminant > gp::Resolution()))
+  {
     throw Standard_ConstructionError("Singular surface at screw contact");
+  }
 
   // Recover the parameter velocity of the tangent trajectory using the
   // reciprocal basis. Subtract the surface's normal acceleration.
@@ -197,18 +202,24 @@ inline std::vector<std::pair<double, double>> AnnularContactSpans(double theInne
 {
   if (!std::isfinite(theInnerRadius) || !std::isfinite(theOuterRadius) || !std::isfinite(theOffset)
       || theInnerRadius < 0.0 || theOuterRadius <= theInnerRadius)
+  {
     throw Standard_ConstructionError("Invalid annular contact geometry");
+  }
 
   const double aDistance = std::abs(theOffset);
   if (aDistance >= theOuterRadius)
+  {
     return {};
+  }
 
   const auto aHalfChord = [&](double theRadius) {
     return std::sqrt((theRadius - aDistance) * (theRadius + aDistance));
   };
   const double anOuter = aHalfChord(theOuterRadius);
   if (aDistance >= theInnerRadius)
+  {
     return {{-anOuter, anOuter}};
+  }
 
   const double anInner = aHalfChord(theInnerRadius);
   return {{-anOuter, -anInner}, {anInner, anOuter}};
@@ -240,13 +251,17 @@ inline std::vector<TopoDS_Edge> PlanarContact(const TopoDS_Face&     theFace,
 {
   const BRepAdaptor_Surface aSurface(theFace);
   if (aSurface.GetType() != GeomAbs_Plane)
+  {
     throw Standard_ConstructionError("Expected a planar screw contact face");
+  }
 
   const gp_Pln aPlane = aSurface.Plane();
   const gp_Vec aNormal(aPlane.Axis().Direction());
   const gp_Vec aGradient = aNormal.Crossed(theVelocity.Angular);
   if (aGradient.SquareMagnitude() <= (Precision::Angular() * Precision::Angular()))
+  {
     return {};
+  }
 
   const gp_Vec aVelocity     = theVelocity.At(aPlane.Location());
   const gp_Pnt aContactPoint = aPlane.Location().Translated(
@@ -254,12 +269,16 @@ inline std::vector<TopoDS_Edge> PlanarContact(const TopoDS_Face&     theFace,
   BRepAlgoAPI_Section aSection(theFace, gp_Pln(aContactPoint, gp_Dir(aGradient)), false);
   aSection.Build();
   if (!aSection.IsDone() || aSection.HasErrors())
+  {
     throw Standard_ConstructionError("Could not intersect planar screw contact with face trims");
+  }
 
   std::vector<TopoDS_Edge> anEdges;
   for (TopExp_Explorer anExplorer(aSection.Shape(), TopAbs_EDGE); anExplorer.More();
        anExplorer.Next())
+  {
     anEdges.push_back(TopoDS::Edge(anExplorer.Current()));
+  }
   return anEdges;
 }
 
@@ -280,7 +299,9 @@ inline double RevolvedNormalSpeed(const BRepAdaptor_Surface& theSurface,
   theSurface.D1(theU, theV, aPoint, aDu, aDv);
   const gp_Vec aNormal = aDu.Crossed(aDv);
   if (aNormal.SquareMagnitude() <= gp::Resolution())
+  {
     throw Standard_ConstructionError("Singular revolved contact station");
+  }
   return aNormal.Normalized().Dot(theVelocity.At(aPoint));
 }
 
@@ -294,7 +315,9 @@ inline std::array<std::optional<double>, 2> RevolvedContactRoots(const TopoDS_Fa
   const BRepAdaptor_Surface aSurface(theFace);
   const auto                aType = aSurface.GetType();
   if (aType != GeomAbs_Cylinder && aType != GeomAbs_Cone && aType != GeomAbs_Torus)
+  {
     throw Standard_ConstructionError("Expected a cylinder, cone or torus at screw contact");
+  }
 
   const auto   aFirst       = aSurface.FirstUParameter();
   const auto   aLast        = aSurface.LastUParameter();
@@ -313,25 +336,31 @@ inline std::array<std::optional<double>, 2> RevolvedContactRoots(const TopoDS_Fa
   const double aSine       = aNormalSpeed(aFirst + 0.5 * aPi) - aConstant;
   const double anAmplitude = std::hypot(aCosine, aSine);
   if (anAmplitude <= Precision::Confusion() || std::abs(aConstant) > anAmplitude)
+  {
     return {};
+  }
 
   const double aPhase     = aFirst + std::atan2(aSine, aCosine);
   const double aHalfWidth = std::acos(std::clamp(-aConstant / anAmplitude, -1.0, 1.0));
   std::array<std::optional<double>, 2> aResult;
-  for (int i = 0; i < 2; ++i)
+  for (int anIndex = 0; anIndex < 2; ++anIndex)
   {
-    const double aBranch = aPhase + (i == 0 ? -aHalfWidth : aHalfWidth);
+    const double aBranch = aPhase + (anIndex == 0 ? -aHalfWidth : aHalfWidth);
     const double aRoot =
       aBranch + aPeriod * std::ceil((aFirst - aBranch - Precision::Angular()) / aPeriod);
     if (aRoot > aLast + Precision::Angular())
+    {
       continue;
+    }
 
     const double                   aU = std::clamp(aRoot, aFirst, aLast);
     const BRepClass_FaceClassifier aClassifier(theFace,
                                                gp_Pnt2d(aU, theV),
                                                Precision::PConfusion());
     if (aClassifier.State() == TopAbs_IN || aClassifier.State() == TopAbs_ON)
-      aResult[i] = aU;
+    {
+      aResult[anIndex] = aU;
+    }
   }
   return aResult;
 }
@@ -351,11 +380,17 @@ inline std::vector<double> RevolvedScrewContactAngles(const TopoDS_Face& theFace
 {
   std::vector<double> aResult;
   for (const auto& aRoot : RevolvedScrewContactRoots(theFace, theAxis, theRise, theV))
+  {
     if (aRoot)
+    {
       aResult.push_back(*aRoot);
+    }
+  }
   std::sort(aResult.begin(), aResult.end());
   if (aResult.size() == 2 && aResult[1] - aResult[0] <= Precision::Angular())
+  {
     aResult.pop_back();
+  }
   return aResult;
 }
 
@@ -372,8 +407,10 @@ inline std::vector<double> RevolvedTrimContactStations(const TopoDS_Face&       
     const auto aPCurve =
       BRep_Tool::CurveOnSurface(TopoDS::Edge(anIt.Current()), theFace, aFirst, aLast);
     if (aPCurve.IsNull())
+    {
       continue;
-    const auto speedAt = [&](double theParameter) {
+    }
+    const auto aSpeedAt = [&](double theParameter) {
       const auto aUV = aPCurve->Value(theParameter);
       gp_Pnt     aPoint;
       gp_Vec     aDu, aDv;
@@ -381,23 +418,28 @@ inline std::vector<double> RevolvedTrimContactStations(const TopoDS_Face&       
       return aDu.Crossed(aDv).Dot(theVelocity.At(aPoint));
     };
     constexpr int aSamples  = 32;
-    double        aPrevious = speedAt(aFirst);
-    for (int i = 1; i <= aSamples; ++i)
+    double        aPrevious = aSpeedAt(aFirst);
+    for (int anIndex = 1; anIndex <= aSamples; ++anIndex)
     {
-      const double t        = aFirst + (aLast - aFirst) * i / aSamples;
-      const double aCurrent = speedAt(t);
+      const double aT       = aFirst + (aLast - aFirst) * anIndex / aSamples;
+      const double aCurrent = aSpeedAt(aT);
       if ((aCurrent < 0.0) != (aPrevious < 0.0))
       {
-        double lo = aFirst + (aLast - aFirst) * (i - 1) / aSamples, hi = t;
-        for (int j = 0; j < 48 && hi - lo > Precision::PConfusion(); ++j)
+        double aLo = aFirst + (aLast - aFirst) * (anIndex - 1) / aSamples, aHi = aT;
+        for (int aSecondIndex = 0; aSecondIndex < 48 && aHi - aLo > Precision::PConfusion();
+             ++aSecondIndex)
         {
-          const double mid = 0.5 * (lo + hi);
-          if ((speedAt(mid) < 0.0) == (aPrevious < 0.0))
-            lo = mid;
+          const double aMid = 0.5 * (aLo + aHi);
+          if ((aSpeedAt(aMid) < 0.0) == (aPrevious < 0.0))
+          {
+            aLo = aMid;
+          }
           else
-            hi = mid;
+          {
+            aHi = aMid;
+          }
         }
-        aStations.push_back(std::clamp(aPCurve->Value(0.5 * (lo + hi)).Y(),
+        aStations.push_back(std::clamp(aPCurve->Value(0.5 * (aLo + aHi)).Y(),
                                        theSurface.FirstVParameter(),
                                        theSurface.LastVParameter()));
       }
@@ -418,119 +460,149 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
   int                    theMaxSamples = 257)
 {
   if (!std::isfinite(theTolerance) || theTolerance <= 0.0)
+  {
     throw Standard_ConstructionError("Invalid revolved contact fit tolerance");
+  }
 
   const BRepAdaptor_Surface aSurface(theFace);
   const double              aFirst = aSurface.FirstVParameter(), aLast = aSurface.LastVParameter();
   const double              aPi     = std::acos(-1.0);
   auto                      aProbes = RevolvedTrimContactStations(theFace, aSurface, theVelocity);
   const size_t              aTrimCount = aProbes.size();
-  for (size_t i = 1; i < aTrimCount; ++i)
-    aProbes.push_back(0.5 * (aProbes[i - 1] + aProbes[i]));
+  for (size_t anIndex = 1; anIndex < aTrimCount; ++anIndex)
+  {
+    aProbes.push_back(0.5 * (aProbes[anIndex - 1] + aProbes[anIndex]));
+  }
   constexpr int aScanCount = 128;
-  for (int i = 1; i < aScanCount; ++i)
-    aProbes.push_back(aFirst + (aLast - aFirst) * i / aScanCount);
+  for (int anIndex = 1; anIndex < aScanCount; ++anIndex)
+  {
+    aProbes.push_back(aFirst + (aLast - aFirst) * anIndex / aScanCount);
+  }
   std::sort(aProbes.begin(), aProbes.end());
   aProbes.erase(std::unique(aProbes.begin(), aProbes.end()), aProbes.end());
   std::vector<occ::handle<Geom_BSplineCurve>> aGenerators;
-  for (int branch = 0; branch < 2; ++branch)
+  for (int aBranch = 0; aBranch < 2; ++aBranch)
   {
-    const auto root = [&](double v) {
-      return RevolvedContactRoots(theFace, theVelocity, v)[branch];
+    const auto aRoot = [&](double theV) {
+      return RevolvedContactRoots(theFace, theVelocity, theV)[aBranch];
     };
     std::vector<double> aLimits{aFirst};
-    bool                aPrevious = root(aFirst).has_value();
-    for (size_t i = 1; i < aProbes.size(); ++i)
+    bool                aPrevious = aRoot(aFirst).has_value();
+    for (size_t anIndex = 1; anIndex < aProbes.size(); ++anIndex)
     {
-      const double v        = aProbes[i];
-      const bool   aPresent = root(v).has_value();
+      const double aV       = aProbes[anIndex];
+      const bool   aPresent = aRoot(aV).has_value();
       if (aPresent != aPrevious)
       {
-        double lo = aProbes[i - 1], hi = v;
+        double aLo = aProbes[anIndex - 1], aHi = aV;
         // A merging pair approaches its endpoint as a square root of the
         // meridian distance. Resolve the event down to machine precision.
-        for (int j = 0; j < 64; ++j)
+        for (int aSecondIndex = 0; aSecondIndex < 64; ++aSecondIndex)
         {
-          const double mid = (lo + hi) * 0.5;
-          if (mid == lo || mid == hi)
+          const double aMid = (aLo + aHi) * 0.5;
+          if (aMid == aLo || aMid == aHi)
+          {
             break;
-          if (root(mid).has_value() == aPrevious)
-            lo = mid;
+          }
+          if (aRoot(aMid).has_value() == aPrevious)
+          {
+            aLo = aMid;
+          }
           else
-            hi = mid;
+          {
+            aHi = aMid;
+          }
         }
         // Use the side where the branch is defined.
-        aLimits.push_back(aPresent ? hi : lo);
+        aLimits.push_back(aPresent ? aHi : aLo);
       }
       aPrevious = aPresent;
     }
     aLimits.push_back(aLast);
 
-    for (std::size_t i = 1; i < aLimits.size(); ++i)
+    for (std::size_t anIndex = 1; anIndex < aLimits.size(); ++anIndex)
     {
-      const double a = aLimits[i - 1], b = aLimits[i];
-      if (b - a <= Precision::PConfusion() || !root(0.5 * (a + b)))
+      const double anA = aLimits[anIndex - 1], aB = aLimits[anIndex];
+      if (aB - anA <= Precision::PConfusion() || !aRoot(0.5 * (anA + aB)))
+      {
         continue;
-      const auto aStartU = root(a), anEndU = root(b);
+      }
+      const auto aStartU = aRoot(anA), anEndU = aRoot(aB);
       if (!aStartU || !anEndU)
+      {
         throw Standard_ConstructionError("Could not evaluate revolved contact ends");
+      }
       const double aUSpan     = std::abs(*anEndU - *aStartU);
-      const bool   useAzimuth = b - a < 0.01 * aUSpan && aUSpan < aPi;
-      const auto   aPointAt   = [&](double u) {
+      const bool   useAzimuth = aB - anA < 0.01 * aUSpan && aUSpan < aPi;
+      const auto   aPointAt   = [&](double theU) {
         if (useAzimuth)
         {
-          if (u <= 0.0)
-            return aSurface.Value(*aStartU, a);
-          if (u >= 1.0)
-            return aSurface.Value(*anEndU, b);
-          const double aU = *aStartU + u * (*anEndU - *aStartU);
-          double       lo = a, hi = b;
-          const double aSpeedLo = RevolvedNormalSpeed(aSurface, theVelocity, aU, lo);
-          const double aSpeedHi = RevolvedNormalSpeed(aSurface, theVelocity, aU, hi);
-          if ((aSpeedLo < 0.0) == (aSpeedHi < 0.0))
-            throw Standard_ConstructionError("Could not bracket near-parallel revolved contact");
-          for (int i = 0; i < 48 && hi - lo > Precision::PConfusion(); ++i)
+          if (theU <= 0.0)
           {
-            const double mid = 0.5 * (lo + hi);
-            if ((RevolvedNormalSpeed(aSurface, theVelocity, aU, mid) < 0.0) == (aSpeedLo < 0.0))
-              lo = mid;
-            else
-              hi = mid;
+            return aSurface.Value(*aStartU, anA);
           }
-          return aSurface.Value(aU, 0.5 * (lo + hi));
+          if (theU >= 1.0)
+          {
+            return aSurface.Value(*anEndU, aB);
+          }
+          const double aU  = *aStartU + theU * (*anEndU - *aStartU);
+          double       aLo = anA, aHi = aB;
+          const double aSpeedLo = RevolvedNormalSpeed(aSurface, theVelocity, aU, aLo);
+          const double aSpeedHi = RevolvedNormalSpeed(aSurface, theVelocity, aU, aHi);
+          if ((aSpeedLo < 0.0) == (aSpeedHi < 0.0))
+          {
+            throw Standard_ConstructionError("Could not bracket near-parallel revolved contact");
+          }
+          for (int anIndex = 0; anIndex < 48 && aHi - aLo > Precision::PConfusion(); ++anIndex)
+          {
+            const double aMid = 0.5 * (aLo + aHi);
+            if ((RevolvedNormalSpeed(aSurface, theVelocity, aU, aMid) < 0.0) == (aSpeedLo < 0.0))
+            {
+              aLo = aMid;
+            }
+            else
+            {
+              aHi = aMid;
+            }
+          }
+          return aSurface.Value(aU, 0.5 * (aLo + aHi));
         }
-        const double v  = u <= 0.0   ? a
-                          : u >= 1.0 ? b
-                                     : a + (b - a) * (0.5 * (1.0 - std::cos(aPi * u)));
-        const auto   aU = root(v);
+        const double aV = theU <= 0.0   ? anA
+                          : theU >= 1.0 ? aB
+                                        : anA + (aB - anA) * (0.5 * (1.0 - std::cos(aPi * theU)));
+        const auto   aU = aRoot(aV);
         if (!aU)
+        {
           throw Standard_ConstructionError("Revolved contact branch left supporting face");
-        return aSurface.Value(*aU, v);
+        }
+        return aSurface.Value(*aU, aV);
       };
 
       occ::handle<Geom_BSplineCurve> aCurve;
-      for (int count = 17; count <= theMaxSamples; count = 2 * count - 1)
+      for (int aCount = 17; aCount <= theMaxSamples; aCount = 2 * aCount - 1)
       {
         const auto aPoints =
-          occ::handle<NCollection_HArray1<gp_Pnt>>(new NCollection_HArray1<gp_Pnt>(1, count));
+          occ::handle<NCollection_HArray1<gp_Pnt>>(new NCollection_HArray1<gp_Pnt>(1, aCount));
         const auto aParameters =
-          occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, count));
-        for (int j = 1; j <= count; ++j)
+          occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, aCount));
+        for (int aSecondIndex = 1; aSecondIndex <= aCount; ++aSecondIndex)
         {
-          const double u = double(j - 1) / (count - 1);
-          aParameters->SetValue(j, u);
-          aPoints->SetValue(j, aPointAt(u));
+          const double aU = double(aSecondIndex - 1) / (aCount - 1);
+          aParameters->SetValue(aSecondIndex, aU);
+          aPoints->SetValue(aSecondIndex, aPointAt(aU));
         }
         GeomAPI_Interpolate aFit(aPoints, aParameters, false, Precision::Confusion());
         aFit.Perform();
         if (!aFit.IsDone())
+        {
           continue;
+        }
 
         double anError = 0.0;
-        for (int j = 1; j < 4 * (count - 1); ++j)
+        for (int aSecondIndex = 1; aSecondIndex < 4 * (aCount - 1); ++aSecondIndex)
         {
-          const double u = double(j) / (4 * (count - 1));
-          anError        = std::max(anError, aFit.Curve()->Value(u).Distance(aPointAt(u)));
+          const double aU = double(aSecondIndex) / (4 * (aCount - 1));
+          anError         = std::max(anError, aFit.Curve()->Value(aU).Distance(aPointAt(aU)));
         }
         if (anError <= theTolerance)
         {
@@ -543,8 +615,10 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
         // A nearly transverse translation can concentrate the contact turn
         // near one end. Refine failing spans without crowding the whole branch.
         std::vector<double> aKnots;
-        for (int j = 0; j <= 16; ++j)
-          aKnots.push_back(double(j) / 16.0);
+        for (int aSecondIndex = 0; aSecondIndex <= 16; ++aSecondIndex)
+        {
+          aKnots.push_back(double(aSecondIndex) / 16.0);
+        }
         while (aKnots.size() <= static_cast<size_t>(theMaxSamples))
         {
           const int  aCount = static_cast<int>(aKnots.size());
@@ -552,39 +626,43 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
             occ::handle<NCollection_HArray1<gp_Pnt>>(new NCollection_HArray1<gp_Pnt>(1, aCount));
           const auto aParameters =
             occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, aCount));
-          for (int j = 1; j <= aCount; ++j)
+          for (int aSecondIndex = 1; aSecondIndex <= aCount; ++aSecondIndex)
           {
-            aParameters->SetValue(j, aKnots[j - 1]);
-            aPoints->SetValue(j, aPointAt(aKnots[j - 1]));
+            aParameters->SetValue(aSecondIndex, aKnots[aSecondIndex - 1]);
+            aPoints->SetValue(aSecondIndex, aPointAt(aKnots[aSecondIndex - 1]));
           }
           GeomAPI_Interpolate aFit(aPoints, aParameters, false, Precision::Confusion());
           aFit.Perform();
           if (!aFit.IsDone())
+          {
             break;
+          }
 
           bool                isAccurate = true;
           std::vector<double> aRefined{aKnots.front()};
-          for (int j = 1; j < aCount; ++j)
+          for (int aSecondIndex = 1; aSecondIndex < aCount; ++aSecondIndex)
           {
-            const double aLeft = aKnots[j - 1], aRight = aKnots[j];
+            const double aLeft = aKnots[aSecondIndex - 1], aRight = aKnots[aSecondIndex];
             double       anError = theTolerance;
             double       aWorst  = aLeft;
             for (double aFraction : {0.25, 0.5, 0.75})
             {
-              const double u          = aLeft + (aRight - aLeft) * aFraction;
-              const auto   aPoint     = aPointAt(u);
-              const double aDeviation = aFit.Curve()->Value(u).Distance(aPoint);
+              const double aU         = aLeft + (aRight - aLeft) * aFraction;
+              const auto   aPoint     = aPointAt(aU);
+              const double aDeviation = aFit.Curve()->Value(aU).Distance(aPoint);
               if (aDeviation > anError
-                  && aPoint.Distance(aPoints->Value(j)) > Precision::Confusion()
-                  && aPoint.Distance(aPoints->Value(j + 1)) > Precision::Confusion())
+                  && aPoint.Distance(aPoints->Value(aSecondIndex)) > Precision::Confusion()
+                  && aPoint.Distance(aPoints->Value(aSecondIndex + 1)) > Precision::Confusion())
               {
                 anError = aDeviation;
-                aWorst  = u;
+                aWorst  = aU;
               }
               isAccurate = isAccurate && aDeviation <= theTolerance;
             }
             if (aWorst > aLeft)
+            {
               aRefined.push_back(aWorst);
+            }
             aRefined.push_back(aRight);
           }
           if (isAccurate)
@@ -593,12 +671,16 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
             break;
           }
           if (aRefined.size() == aKnots.size())
+          {
             break;
+          }
           aKnots = std::move(aRefined);
         }
       }
       if (aCurve.IsNull())
+      {
         throw Standard_ConstructionError("Revolved contact generator missed the fit tolerance");
+      }
       aGenerators.push_back(aCurve);
     }
   }
@@ -623,9 +705,13 @@ inline std::vector<std::pair<double, double>> SharpContactSpans(const TopoDS_Edg
                                                                 const ContactVelocity& theVelocity)
 {
   if (theFirstFace.IsSame(theSecondFace) || BRep_Tool::Degenerated(theEdge))
+  {
     return {};
+  }
   if (!BRep_Tool::SameParameter(theEdge))
+  {
     throw Standard_ConstructionError("Screw contact edge requires same-parameter pcurves");
+  }
 
   const BRepAdaptor_Curve   anEdge(theEdge);
   const BRepAdaptor_Surface aFirstSurface(theFirstFace), aSecondSurface(theSecondFace);
@@ -633,7 +719,9 @@ inline std::vector<std::pair<double, double>> SharpContactSpans(const TopoDS_Edg
   const auto aFirstPCurve  = BRep_Tool::CurveOnSurface(theEdge, theFirstFace, aFirst, aLast);
   const auto aSecondPCurve = BRep_Tool::CurveOnSurface(theEdge, theSecondFace, aFirst, aLast);
   if (aFirstPCurve.IsNull() || aSecondPCurve.IsNull())
+  {
     throw Standard_ConstructionError("Missing screw contact pcurve");
+  }
 
   aFirst                  = anEdge.FirstParameter();
   aLast                   = anEdge.LastParameter();
@@ -647,10 +735,14 @@ inline std::vector<std::pair<double, double>> SharpContactSpans(const TopoDS_Edg
     aSurface.D1(aUV.X(), aUV.Y(), aPoint, aDu, aDv);
     gp_Vec aNormal = aDu.Crossed(aDv);
     if (aNormal.SquareMagnitude() <= gp::Resolution())
+    {
       return 0.0;
+    }
     aNormal.Normalize();
     if (aFace.Orientation() == TopAbs_REVERSED)
+    {
       aNormal.Reverse();
+    }
     return aNormal.Dot(theVelocity.At(anEdge.Value(theT)));
   };
 
@@ -659,22 +751,27 @@ inline std::vector<std::pair<double, double>> SharpContactSpans(const TopoDS_Edg
   for (const bool anOnFirst : {true, false})
   {
     double aPrevious = aNormalSpeed(anOnFirst, aFirst);
-    for (int i = 1; i <= aSamples; ++i)
+    for (int anIndex = 1; anIndex <= aSamples; ++anIndex)
     {
-      const double u        = aFirst + (aLast - aFirst) * i / aSamples;
-      const double aCurrent = aNormalSpeed(anOnFirst, u);
+      const double aU       = aFirst + (aLast - aFirst) * anIndex / aSamples;
+      const double aCurrent = aNormalSpeed(anOnFirst, aU);
       if ((aPrevious < 0.0) != (aCurrent < 0.0))
       {
-        double lo = aFirst + (aLast - aFirst) * (i - 1) / aSamples, hi = u;
-        for (int j = 0; j < 48 && hi - lo > Precision::PConfusion(); ++j)
+        double aLo = aFirst + (aLast - aFirst) * (anIndex - 1) / aSamples, aHi = aU;
+        for (int aSecondIndex = 0; aSecondIndex < 48 && aHi - aLo > Precision::PConfusion();
+             ++aSecondIndex)
         {
-          const double mid = (lo + hi) * 0.5;
-          if ((aNormalSpeed(anOnFirst, mid) < 0.0) == (aPrevious < 0.0))
-            lo = mid;
+          const double aMid = (aLo + aHi) * 0.5;
+          if ((aNormalSpeed(anOnFirst, aMid) < 0.0) == (aPrevious < 0.0))
+          {
+            aLo = aMid;
+          }
           else
-            hi = mid;
+          {
+            aHi = aMid;
+          }
         }
-        aBreaks.push_back((lo + hi) * 0.5);
+        aBreaks.push_back((aLo + aHi) * 0.5);
       }
       aPrevious = aCurrent;
     }
@@ -682,20 +779,28 @@ inline std::vector<std::pair<double, double>> SharpContactSpans(const TopoDS_Edg
 
   std::sort(aBreaks.begin(), aBreaks.end());
   std::vector<std::pair<double, double>> aResult;
-  for (std::size_t i = 1; i < aBreaks.size(); ++i)
+  for (std::size_t anIndex = 1; anIndex < aBreaks.size(); ++anIndex)
   {
-    const double lo = aBreaks[i - 1], hi = aBreaks[i];
-    if (hi - lo <= Precision::PConfusion())
+    const double aLo = aBreaks[anIndex - 1], aHi = aBreaks[anIndex];
+    if (aHi - aLo <= Precision::PConfusion())
+    {
       continue;
-    const double mid = (lo + hi) * 0.5;
-    const double a = aNormalSpeed(true, mid), b = aNormalSpeed(false, mid);
-    if (std::min(a, b) >= -Precision::Confusion() || std::max(a, b) <= Precision::Confusion())
+    }
+    const double aMid = (aLo + aHi) * 0.5;
+    const double anA = aNormalSpeed(true, aMid), aB = aNormalSpeed(false, aMid);
+    if (std::min(anA, aB) >= -Precision::Confusion() || std::max(anA, aB) <= Precision::Confusion())
+    {
       continue;
+    }
 
-    if (!aResult.empty() && lo - aResult.back().second <= Precision::PConfusion())
-      aResult.back().second = hi;
+    if (!aResult.empty() && aLo - aResult.back().second <= Precision::PConfusion())
+    {
+      aResult.back().second = aHi;
+    }
     else
-      aResult.emplace_back(lo, hi);
+    {
+      aResult.emplace_back(aLo, aHi);
+    }
   }
   return aResult;
 }
@@ -726,16 +831,20 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
 {
   if (theGenerator.IsNull() || !std::isfinite(theRise) || !std::isfinite(theAngle)
       || theAngle <= Precision::Angular() || !std::isfinite(theTolerance) || theTolerance <= 0.0)
+  {
     throw Standard_ConstructionError("Invalid screw contact ribbon input");
+  }
 
   const auto aGenerator = GeomConvert::CurveToBSplineCurve(theGenerator);
   if (aGenerator->IsPeriodic())
+  {
     aGenerator->SetNotPeriodic();
+  }
   const gp_Vec anOmega(theAxis.Direction());
   double       aRadius = 0.0;
-  for (int i = 1; i <= aGenerator->NbPoles(); ++i)
+  for (int anIndex = 1; anIndex <= aGenerator->NbPoles(); ++anIndex)
   {
-    const gp_Vec aDisplacement(theAxis.Location(), aGenerator->Pole(i));
+    const gp_Vec aDisplacement(theAxis.Location(), aGenerator->Pole(anIndex));
     aRadius = std::max(aRadius, anOmega.Crossed(aDisplacement).Magnitude());
   }
 
@@ -745,38 +854,44 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
                    : std::min(aPi / 4.0, std::sqrt(std::sqrt((384.0 * theTolerance) / aRadius)));
   const double aRequired = std::ceil(theAngle / aStepLimit);
   if (!(aRequired <= 4096.0))
+  {
     throw Standard_ConstructionError("Screw contact ribbon exceeded fitting capacity");
+  }
   const int    aCount = std::max(1, int(aRequired));
   const double aStep  = theAngle / aCount;
 
   NCollection_Array1<double> aKnots(1, aCount + 1);
   NCollection_Array1<int>    aMults(1, aCount + 1);
-  for (int j = 0; j <= aCount; ++j)
+  for (int aSecondIndex = 0; aSecondIndex <= aCount; ++aSecondIndex)
   {
-    aKnots(j + 1) = j == aCount ? theAngle : j * aStep;
-    aMults(j + 1) = j == 0 || j == aCount ? 4 : 3;
+    aKnots(aSecondIndex + 1) = aSecondIndex == aCount ? theAngle : aSecondIndex * aStep;
+    aMults(aSecondIndex + 1) = aSecondIndex == 0 || aSecondIndex == aCount ? 4 : 3;
   }
 
   NCollection_Array2<gp_Pnt> aPoles(1, aGenerator->NbPoles(), 1, 3 * aCount + 1);
   NCollection_Array2<double> aWeights(1, aGenerator->NbPoles(), 1, 3 * aCount + 1);
-  for (int i = 1; i <= aGenerator->NbPoles(); ++i)
+  for (int anIndex = 1; anIndex <= aGenerator->NbPoles(); ++anIndex)
   {
-    const gp_Pnt aPole     = aGenerator->Pole(i);
+    const gp_Pnt aPole     = aGenerator->Pole(anIndex);
     gp_Pnt       aPrevious = aPole;
     const auto   aVelocity = [&](const gp_Pnt& thePoint) {
       return anOmega.Crossed(gp_Vec(theAxis.Location(), thePoint)) + theRise * anOmega;
     };
-    aPoles(i, 1)   = aPole;
-    aWeights(i, 1) = aGenerator->Weight(i);
-    for (int j = 1; j <= aCount; ++j)
+    aPoles(anIndex, 1)   = aPole;
+    aWeights(anIndex, 1) = aGenerator->Weight(anIndex);
+    for (int aSecondIndex = 1; aSecondIndex <= aCount; ++aSecondIndex)
     {
-      const double t         = aKnots(j + 1);
-      const gp_Pnt aPosition = aPole.Rotated(theAxis, t).Translated((theRise * t) * anOmega);
-      aPoles(i, 3 * j - 1)   = aPrevious.Translated((aStep / 3.0) * aVelocity(aPrevious));
-      aPoles(i, 3 * j)       = aPosition.Translated((-aStep / 3.0) * aVelocity(aPosition));
-      aPoles(i, 3 * j + 1)   = aPosition;
-      for (int k = 3 * j - 1; k <= 3 * j + 1; ++k)
-        aWeights(i, k) = aGenerator->Weight(i);
+      const double aT        = aKnots(aSecondIndex + 1);
+      const gp_Pnt aPosition = aPole.Rotated(theAxis, aT).Translated((theRise * aT) * anOmega);
+      aPoles(anIndex, 3 * aSecondIndex - 1) =
+        aPrevious.Translated((aStep / 3.0) * aVelocity(aPrevious));
+      aPoles(anIndex, 3 * aSecondIndex) =
+        aPosition.Translated((-aStep / 3.0) * aVelocity(aPosition));
+      aPoles(anIndex, 3 * aSecondIndex + 1) = aPosition;
+      for (int aStepIndex = 3 * aSecondIndex - 1; aStepIndex <= 3 * aSecondIndex + 1; ++aStepIndex)
+      {
+        aWeights(anIndex, aStepIndex) = aGenerator->Weight(anIndex);
+      }
       aPrevious = aPosition;
     }
   }
@@ -810,9 +925,13 @@ inline std::optional<OrbitInterval> ExposedPlanarChord(const gp_Pnt& theFirst,
   const double aFirst = aSecondDerivative(theFirst);
   const double aLast  = aSecondDerivative(theLast);
   if (aFirst >= 0.0 && aLast >= 0.0)
+  {
     return OrbitInterval{0.0, 1.0};
+  }
   if (aFirst <= 0.0 && aLast <= 0.0)
+  {
     return std::nullopt;
+  }
   const double aRoot = aFirst / (aFirst - aLast);
   return aFirst > 0.0 ? OrbitInterval{0.0, aRoot} : OrbitInterval{aRoot, 1.0};
 }
@@ -882,7 +1001,9 @@ public:
         myRise(theRise)
   {
     if (!std::isfinite(myRise) || myRise == 0.0)
+    {
       throw Standard_ConstructionError("Screw orbit coordinates require nonzero rise");
+    }
   }
 
   double Axial(const gp_Pnt& thePoint) const
@@ -993,11 +1114,15 @@ public:
     {
       const double anEnd = std::min(aStart + aQuarterTurn, theLast);
       if (!(anEnd > aStart))
+      {
         throw Standard_ConstructionError("Screw orbit range exceeds parameter precision");
+      }
       const auto aSegment = aCurve->Trim(aStart * aScale, anEnd * aScale, Precision::PConfusion());
       myIntersector.Perform(aSegment, aStart * aScale, anEnd * aScale);
       if (!myIntersector.IsDone())
+      {
         throw Standard_ConstructionError("Could not intersect screw orbit with stationary solid");
+      }
       for (int anIndex = 1; anIndex <= myIntersector.NbPnt(); ++anIndex)
       {
         const double aHit = std::clamp(myIntersector.WParameter(anIndex) / aScale, aStart, anEnd);
@@ -1010,18 +1135,24 @@ public:
     std::sort(aBreaks.begin(), aBreaks.end());
     for (std::size_t anIndex = 1; anIndex < aBreaks.size(); ++anIndex)
     {
-      const double a = aBreaks[anIndex - 1], b = aBreaks[anIndex];
-      if (b - a <= aParamTolerance)
+      const double anA = aBreaks[anIndex - 1], aB = aBreaks[anIndex];
+      if (aB - anA <= aParamTolerance)
+      {
         continue;
-      myClassifier.Perform(aCurve->Value(aScale * (a + (b - a) / 2.0)), myTolerance);
+      }
+      myClassifier.Perform(aCurve->Value(aScale * (anA + (aB - anA) / 2.0)), myTolerance);
       if (myClassifier.State() == TopAbs_IN || myClassifier.State() == TopAbs_ON)
-        anOccupied.push_back({a, b});
+      {
+        anOccupied.push_back({anA, aB});
+      }
     }
 
     const auto aMerged = SweepOrbitIntervals(anOccupied, 0.0);
     anOccupied.clear();
     for (const auto& anInterval : aMerged)
+    {
       anOccupied.push_back({anInterval.First, anInterval.Last});
+    }
     return anOccupied;
   }
 

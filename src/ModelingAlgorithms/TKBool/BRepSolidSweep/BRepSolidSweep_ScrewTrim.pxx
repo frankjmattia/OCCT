@@ -26,7 +26,7 @@ struct PatchCollector : BRepBuilderAPI_Sewing
 struct IntersectingScrewEnvelope : ScrewEnvelope
 {
   using ScrewEnvelope::ScrewEnvelope;
-  static constexpr int profileIntervals = 128;
+  static constexpr int THE_PROFILE_INTERVALS = 128;
 
   struct CapLateralJoin
   {
@@ -239,7 +239,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           const gp_Vec error(source.point, partner);
           if (error.Magnitude() < 1e-9)
           {
-            const double eased = 0.5 * (1.0 - std::cos(pi * v));
+            const double eased = 0.5 * (1.0 - std::cos(THE_PI * v));
             if (discriminant(part, eased) < 0.0)
               break;
             capJoins.push_back({u, q, v, part, branch, {}, {}, lag});
@@ -328,7 +328,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     const double          amplitude = std::hypot(e.a, e.b);
     const bool            mixed     = std::abs(e.c) < amplitude;
     const double          phase     = std::atan2(e.b, e.a);
-    const double          half      = mixed ? std::acos(-e.c / amplitude) : pi;
+    const double          half      = mixed ? std::acos(-e.c / amplitude) : THE_PI;
     const double          first     = phase - half;
     const double          last      = phase + half;
     const gp_Pnt          center    = base.Translated(z * axis);
@@ -349,7 +349,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       if (mixed)
       {
         const double            a = positive ? first : last;
-        const double            b = positive ? last : first + 2.0 * pi;
+        const double            b = positive ? last : first + 2.0 * THE_PI;
         BRepBuilderAPI_MakeEdge arc(circle, a, b);
         BRepBuilderAPI_MakeEdge chord(pose(point(b), t), pose(point(a), t));
         wire.Add(arc.Edge());
@@ -421,7 +421,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       if (patch.part >= 0)
       {
         const double station =
-          patch.first + (patch.last - patch.first) * (0.5 * (1.0 - std::cos(pi * u)));
+          patch.first + (patch.last - patch.first) * (0.5 * (1.0 - std::cos(THE_PI * u)));
         const auto   meridian = profile(patch.part, station);
         const gp_Vec radial(base.Translated(meridian.z * axis), contactPoint);
         normal = meridian.nz * axis + meridian.nr * radial.Normalized();
@@ -1422,7 +1422,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     if (capJoins.size() != 1 || capJoins.front().lag <= 0.0)
       throw Standard_ConstructionError("Expected one front cap/lateral join with positive lag");
     const auto&           join      = capJoins.front();
-    const double          station   = 0.5 * (1.0 - std::cos(pi * join.lateralU));
+    const double          station   = 0.5 * (1.0 - std::cos(THE_PI * join.lateralU));
     const bool            capAtLowU = profile(join.part, 0.0).z > profile(join.part, 1.0).z;
     BRepBuilderAPI_Sewing trimmed(0.8 * tolerance);
     std::vector<std::pair<TopoDS_Face, std::string>> trimInputs;
@@ -1509,7 +1509,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       else
       {
         lateralSupport = support;
-        lateralU = std::acos(1.0 - 2.0 * (station - patch.first) / (patch.last - patch.first)) / pi;
+        lateralU = std::acos(1.0 - 2.0 * (station - patch.first) / (patch.last - patch.first)) / THE_PI;
         lateralStrip =
           makePart(capAtLowU ? lateralU : 0.0, capAtLowU ? 1.0 : lateralU, 0.0, angle - join.lag);
         if (join.finalBoundary.size() != 33)
@@ -1517,11 +1517,11 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         auto boundary = join.finalBoundary;
         for (auto& sample : boundary)
         {
-          const double profileStation = 0.5 * (1.0 - std::cos(pi * sample.X()));
+          const double profileStation = 0.5 * (1.0 - std::cos(THE_PI * sample.X()));
           const double interval       = (profileStation - patch.first) / (patch.last - patch.first);
           if (interval < 0.0 || interval > 1.0)
             throw Standard_ConstructionError("Final wheel trim crosses a lateral patch boundary");
-          sample.SetX(std::acos(1.0 - 2.0 * interval) / pi);
+          sample.SetX(std::acos(1.0 - 2.0 * interval) / THE_PI);
         }
         addTransition(boundary, capAtLowU ? 1.0 : 0.0, "final-wheel lateral");
       }
@@ -1823,12 +1823,12 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     for (int branch : {-1, 1})
     {
       const auto pointAt = [&](double u) { return contact(part, a, b, branch, u); };
-      const auto uPoles  = hermite(1.0, profileIntervals, [&](double u) {
+      const auto uPoles  = hermite(1.0, THE_PROFILE_INTERVALS, [&](double u) {
         const double delta = 1e-4;
         const double lo = std::max(0.0, u - delta), hi = std::min(1.0, u + delta);
         return Sample{pointAt(u), gp_Vec(pointAt(lo), pointAt(hi)) / (hi - lo)};
       });
-      const auto patch   = surface(1.0, profileIntervals, 3, angle, timeIntervals, 3, [&](int i) {
+      const auto patch   = surface(1.0, THE_PROFILE_INTERVALS, 3, angle, timeIntervals, 3, [&](int i) {
         return hermite(angle, timeIntervals, [&](double t) { return moving(uPoles[i], t); });
       });
       BRepBuilderAPI_MakeFace face(patch, 1.0e-7);
@@ -1836,9 +1836,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         throw Standard_ConstructionError("Could not build a valid wheel envelope patch");
       addPatch(sewing, face.Face(), "lateral contact", part, a, b, branch);
       ++count;
-      for (int i = 0; i < 3 * profileIntervals; ++i)
+      for (int i = 0; i < 3 * THE_PROFILE_INTERVALS; ++i)
       {
-        const double u = (i + 0.5) / (3.0 * profileIntervals);
+        const double u = (i + 0.5) / (3.0 * THE_PROFILE_INTERVALS);
         for (int j = 0; j < timeIntervals; ++j)
         {
           const double t       = angle * (j + 0.5) / timeIntervals;

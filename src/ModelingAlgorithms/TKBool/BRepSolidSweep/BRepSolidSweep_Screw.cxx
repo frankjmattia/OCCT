@@ -87,7 +87,7 @@ TopoDS_Solid buildBuriedBranchEnvelope(ScrewEnvelope&                           
   const gp_Vec  aShift     = -aScale * gp_Vec(gp::Origin(), anOrigin);
   if (aScale <= gp::Resolution() || !std::isfinite(aTolerance)
       || aTolerance <= Precision::Confusion() || !std::isfinite(anAdvance)
-      || !std::isfinite(theMotion.Angle * (anAdvance / (2.0 * pi)))
+      || !std::isfinite(theMotion.Angle * (anAdvance / (2.0 * THE_PI)))
       || !std::isfinite(aScale * theEnvelope.width) || !std::isfinite(aShift.X())
       || !std::isfinite(aShift.Y()) || !std::isfinite(aShift.Z())
       || (std::abs(aScale - 1.0) <= Precision::Confusion()
@@ -155,13 +155,13 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
   }
   const gp_Pnt& anOrigin   = theMotion.Axis.Location();
   const gp_Dir& aDirection = theMotion.Axis.Direction();
-  if (!std::isfinite(theMotion.Angle) || theMotion.Angle < 0.0 || theMotion.Angle > 4.0 * pi
+  if (!std::isfinite(theMotion.Angle) || theMotion.Angle < 0.0 || theMotion.Angle > 4.0 * THE_PI
       || !std::isfinite(theMotion.AdvancePerTurn) || !std::isfinite(theMotion.SurfaceTolerance)
       || theMotion.SurfaceTolerance <= Precision::Confusion() || !std::isfinite(anOrigin.X())
       || !std::isfinite(anOrigin.Y()) || !std::isfinite(anOrigin.Z())
       || !std::isfinite(aDirection.X()) || !std::isfinite(aDirection.Y())
       || !std::isfinite(aDirection.Z())
-      || !std::isfinite(theMotion.Angle * (theMotion.AdvancePerTurn / (2.0 * pi))))
+      || !std::isfinite(theMotion.Angle * (theMotion.AdvancePerTurn / (2.0 * THE_PI))))
   {
     throw Standard_ConstructionError("Invalid screw motion or surface tolerance");
   }

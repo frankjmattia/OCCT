@@ -21,6 +21,8 @@
 #include <variant>
 
 //! Builds the volume occupied by a solid undergoing rigid motion.
+//! Each motion accepts the inputs described by BRepSolidSweep_Sweep.
+//! The source solid is preserved. Results may share unchanged subshapes.
 //! Subshape history is not provided by this operation.
 class BRepOffsetAPI_MakeSolidSweep : public BRepBuilderAPI_MakeShape
 {
@@ -37,22 +39,29 @@ public:
                                            HelicalTranslation,
                                            ScrewMotion>;
 
-  //! Initializes the builder. Build() or Solid() computes the swept volume.
+  //! Stores the solid and motion for later evaluation. Build(), Shape() or Solid()
+  //! computes the swept volume.
   Standard_EXPORT BRepOffsetAPI_MakeSolidSweep(const TopoDS_Solid& theSolid,
                                                const Motion&       theMotion);
 
+  //! Clears any previous result and computes the swept volume.
+  //! Cancellation leaves the builder in the not-done state. Invalid or
+  //! unsupported inputs raise Standard_ConstructionError and leave it not done.
   Standard_EXPORT void Build(
     const Message_ProgressRange& theRange = Message_ProgressRange()) override;
 
-  //! Returns the swept solid, building it if necessary.
+  //! Returns the swept solid. If the builder is not done, this starts a build
+  //! without a progress indicator, including after a cancelled build.
   Standard_EXPORT TopoDS_Solid Solid();
 
   //! Convenience entry point for constructing and returning a swept solid.
   Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid& theSolid, const Motion& theMotion);
 
+  //! Sweeps the solid by the specified revolving motion.
   Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid&    theSolid,
                                             const RevolvingMotion& theMotion);
 
+  //! Sweeps the solid by the specified rigid placement law.
   Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid& theSolid,
                                             const RigidMotion&  theMotion);
 

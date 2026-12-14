@@ -32,9 +32,11 @@ void BRepOffsetAPI_MakeSolidSweep::Build(const Message_ProgressRange& theRange)
     return;
   }
   const TopoDS_Solid aResult = std::visit(
-    [this](const auto& theMotion) { return BRepSolidSweep_Sweep::Sweep(mySolid, theMotion); },
+    [this, &theRange](const auto& theMotion) {
+      return BRepSolidSweep_Sweep::Sweep(mySolid, theMotion, theRange);
+    },
     myMotion);
-  if (theRange.More())
+  if (theRange.More() && !aResult.IsNull())
   {
     myShape = aResult;
     Done();

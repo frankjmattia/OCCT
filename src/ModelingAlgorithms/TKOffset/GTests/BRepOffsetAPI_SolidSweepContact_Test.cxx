@@ -452,3 +452,39 @@ TEST(BRepOffsetAPI_SolidSweepContactTest, RoundedScrewCutTranslatedAndScaled)
 {
   checkRoundedCut(1.7, 0.7, false, gp_Vec(0.2, -0.3, 0.4));
 }
+
+TEST(BRepOffsetAPI_SolidSweepContactTest, GeneralScrewBuildCanBeCancelledAndRetried)
+{
+  class CancelOnProgress : public Message_ProgressIndicator
+  {
+  protected:
+    bool UserBreak() override { return myCancel.load(); }
+
+    void Show(const Message_ProgressScope&, bool) override
+    {
+      if (GetPosition() > 0.0 && GetPosition() < 1.0)
+      {
+        myCancel.store(true);
+      }
+    }
+
+  private:
+    std::atomic_bool myCancel{false};
+  };
+
+  const gp_Ax2       aFrame(gp_Pnt(0.0, 1.0, 0.0), gp::DZ(), gp::DX());
+  const TopoDS_Solid aBody = BRepPrimAPI_MakeCylinder(aFrame, 0.5, 0.4).Solid();
+  const BRepOffsetAPI_MakeSolidSweep::ScrewMotion aMotion{gp::OX(),
+                                                          std::acos(-1.0) / 6.0,
+                                                          4.0,
+                                                          1.0e-4};
+  BRepOffsetAPI_MakeSolidSweep                    aBuilder(aBody, aMotion);
+  const occ::handle<CancelOnProgress>             aProgress = new CancelOnProgress;
+  aBuilder.Build(aProgress->Start());
+  EXPECT_FALSE(aBuilder.IsDone());
+
+  aBuilder.Build();
+  ASSERT_TRUE(aBuilder.IsDone());
+  EXPECT_TRUE(BRepCheck_Analyzer(aBuilder.Solid()).IsValid());
+  EXPECT_TRUE(BRepCheck_Analyzer(aBody).IsValid());
+}

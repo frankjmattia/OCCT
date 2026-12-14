@@ -23,6 +23,7 @@
 #include <BOPTools_AlgoTools3D.hxx>
 #include <IntTools_Context.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
@@ -32,6 +33,7 @@
 #include <BRepTools.hxx>
 #include <Geom_SurfaceOfLinearExtrusion.hxx>
 #include <Geom_TrimmedCurve.hxx>
+#include <Message_ProgressScope.hxx>
 #include <NCollection_IndexedDataMap.hxx>
 #include <NCollection_List.hxx>
 #include <TopExp.hxx>
@@ -39,9 +41,18 @@
 #include <TopoDS_Shell.hxx>
 #include <gp_Trsf.hxx>
 
+#include <iterator>
+#include <limits>
+#include <map>
+
 namespace
 {
 constexpr double THE_PI = 3.14159265358979323846;
+
+double velocityMagnitude(const gp_Vec& theVelocity)
+{
+  return std::hypot(theVelocity.X(), theVelocity.Y(), theVelocity.Z());
+}
 
 double normalVelocity(const TopoDS_Face&                     theFace,
                       const BRepAdaptor_Surface&             theSurface,
@@ -67,14 +78,84 @@ struct ContactGenerator
   TopoDS_Shape                   Source;
 };
 
+double contactDistance(const Geom_BoundedCurve& theReference,
+                       const Geom_BoundedCurve& theCandidate,
+                       bool                     theReverse)
+{
+  const auto pointAt = [](const Geom_BoundedCurve& theCurve, double theFraction) {
+    return theCurve.Value(theCurve.FirstParameter()
+                          + theFraction * (theCurve.LastParameter() - theCurve.FirstParameter()));
+  };
+  double aDistance = 0.0;
+  for (const double aFraction : {0.0, 0.25, 0.5, 0.75, 1.0})
+  {
+    aDistance += pointAt(theReference, aFraction)
+                   .Distance(pointAt(theCandidate, theReverse ? 1.0 - aFraction : aFraction));
+  }
+  return aDistance;
+}
+
+void orderContacts(std::vector<ContactGenerator>&       theGenerators,
+                   const std::vector<ContactGenerator>& theReference)
+{
+  if (theGenerators.size() != theReference.size())
+  {
+    throw Standard_ConstructionError("Moving contact topology changed");
+  }
+
+  std::vector<ContactGenerator> aSorted;
+  std::vector<bool>             isUsed(theGenerators.size(), false);
+  for (const auto& aReference : theReference)
+  {
+    size_t aMatch         = theGenerators.size();
+    double aBestDistance  = std::numeric_limits<double>::infinity();
+    bool   needsReversing = false;
+    for (size_t i = 0; i < theGenerators.size(); ++i)
+    {
+      const auto& aCandidate = theGenerators[i];
+      if (!aCandidate.Source.IsSame(aReference.Source))
+      {
+        continue;
+      }
+      for (const bool isReversed : {false, true})
+      {
+        const double aDistance = contactDistance(*aReference.Curve, *aCandidate.Curve, isReversed);
+        if (aDistance < aBestDistance)
+        {
+          aBestDistance  = aDistance;
+          aMatch         = i;
+          needsReversing = isReversed;
+        }
+      }
+    }
+    if (aMatch == theGenerators.size() || isUsed[aMatch])
+    {
+      throw Standard_ConstructionError("Moving contact branch correspondence changed");
+    }
+    isUsed[aMatch] = true;
+    aSorted.push_back(theGenerators[aMatch]);
+    if (needsReversing)
+    {
+      aSorted.back().Curve = occ::down_cast<Geom_BoundedCurve>(aSorted.back().Curve->Reversed());
+    }
+  }
+  theGenerators = std::move(aSorted);
+}
+
 std::vector<ContactGenerator> collectGenerators(const TopoDS_Solid&                    theSolid,
                                                 const BRepSolidSweep::ContactVelocity& theVelocity,
                                                 double                                 theTolerance,
-                                                int theMaxSamples = 257)
+                                                int                          theMaxSamples = 257,
+                                                const Message_ProgressRange& theRange      = {})
 {
+  Message_ProgressScope         aProgress(theRange, "Collect sweep contact generators", 2);
   std::vector<ContactGenerator> aGenerators;
   for (TopExp_Explorer anExplorer(theSolid, TopAbs_FACE); anExplorer.More(); anExplorer.Next())
   {
+    if (!aProgress.More())
+    {
+      return {};
+    }
     const auto                aFace = TopoDS::Face(anExplorer.Current());
     const BRepAdaptor_Surface aSurface(aFace);
     if (aSurface.GetType() == GeomAbs_Plane)
@@ -98,6 +179,11 @@ std::vector<ContactGenerator> collectGenerators(const TopoDS_Solid&             
       }
     }
   }
+  aProgress.Next();
+  if (!aProgress.More())
+  {
+    return {};
+  }
 
   NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>
     anAdjacent;
@@ -105,6 +191,10 @@ std::vector<ContactGenerator> collectGenerators(const TopoDS_Solid&             
   BRepClass3d_SolidClassifier aStationary(theSolid);
   for (int i = 1; i <= anAdjacent.Extent(); ++i)
   {
+    if (!aProgress.More())
+    {
+      return {};
+    }
     const auto& aFaces = anAdjacent.FindFromIndex(i);
     if (aFaces.Extent() != 2)
       continue;
@@ -149,8 +239,14 @@ void addCaps(BRepBuilderAPI_Sewing&                 aSewing,
              const BRepSolidSweep::ContactVelocity& theVelocity,
              double                                 aTolerance,
              const TopLoc_Location*                 theStart,
-             const TopLoc_Location*                 theEnd)
+             const TopLoc_Location*                 theEnd,
+             const Message_ProgressRange&           theRange = {})
 {
+  Message_ProgressScope aProgress(theRange, "Build sweep endpoint faces", 2);
+  if (!aProgress.More())
+  {
+    return;
+  }
   BOPAlgo_Splitter aSplitter;
   aSplitter.SetNonDestructive(true);
   aSplitter.SetFuzzyValue(0.3 * aTolerance);
@@ -159,13 +255,21 @@ void addCaps(BRepBuilderAPI_Sewing&                 aSewing,
   for (const auto& aGenerator : theGenerators)
     if (!aGenerator.SplitEdge.IsNull())
       aSplitter.AddTool(aGenerator.SplitEdge);
-  aSplitter.Perform();
+  aSplitter.Perform(aProgress.Next());
+  if (!aProgress.More())
+  {
+    return;
+  }
   if (aSplitter.HasErrors())
     throw Standard_ConstructionError("Could not split endpoint faces at screw contact");
 
   for (TopExp_Explorer anExplorer(aSplitter.Shape(), TopAbs_FACE); anExplorer.More();
        anExplorer.Next())
   {
+    if (!aProgress.More())
+    {
+      return;
+    }
     const auto                aFace = TopoDS::Face(anExplorer.Current());
     const BRepAdaptor_Surface aSurface(aFace);
     double                    u0, u1, v0, v1;
@@ -191,12 +295,22 @@ void addCaps(BRepBuilderAPI_Sewing&                 aSewing,
   }
 }
 
-TopoDS_Solid closeEnvelope(BRepBuilderAPI_Sewing& aSewing)
+TopoDS_Solid closeEnvelope(BRepBuilderAPI_Sewing&       theSewing,
+                           const Message_ProgressRange& theRange = Message_ProgressRange())
 {
-  aSewing.Perform();
-  const auto& aShell = aSewing.SewedShape();
-  if (aShell.IsNull() || aShell.ShapeType() != TopAbs_SHELL || aSewing.NbFreeEdges() != 0
-      || aSewing.NbMultipleEdges() != 0)
+  Message_ProgressScope aProgress(theRange, "Close sweep envelope", 1);
+  if (!aProgress.More())
+  {
+    return {};
+  }
+  theSewing.Perform(aProgress.Next());
+  if (!aProgress.More())
+  {
+    return {};
+  }
+  const auto& aShell = theSewing.SewedShape();
+  if (aShell.IsNull() || aShell.ShapeType() != TopAbs_SHELL || theSewing.NbFreeEdges() != 0
+      || theSewing.NbMultipleEdges() != 0)
     throw Standard_ConstructionError("Trimmed screw contact envelope did not close");
   auto aSolid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(aShell)).Solid();
   if (!BRepLib::OrientClosedSolid(aSolid) || !BRepCheck_Analyzer(aSolid).IsValid())
@@ -205,12 +319,22 @@ TopoDS_Solid closeEnvelope(BRepBuilderAPI_Sewing& aSewing)
 }
 
 template <class PlacementLaw>
-TopoDS_Solid trimMovingEnvelope(BRepBuilderAPI_Sewing& theCandidate,
-                                const TopoDS_Solid&    theSolid,
-                                const PlacementLaw&    thePlacement,
-                                double                 theTolerance)
+TopoDS_Solid trimMovingEnvelope(BRepBuilderAPI_Sewing&       theCandidate,
+                                const TopoDS_Solid&          theSolid,
+                                const PlacementLaw&          thePlacement,
+                                double                       theTolerance,
+                                const Message_ProgressRange& theRange = Message_ProgressRange())
 {
-  theCandidate.Perform();
+  Message_ProgressScope aProgress(theRange, "Trim sweep envelope", 5);
+  if (!aProgress.More())
+  {
+    return {};
+  }
+  theCandidate.Perform(aProgress.Next());
+  if (!aProgress.More())
+  {
+    return {};
+  }
   BOPAlgo_Builder aSplit;
   aSplit.SetNonDestructive(true);
   aSplit.SetFuzzyValue(0.3 * theTolerance);
@@ -218,7 +342,11 @@ TopoDS_Solid trimMovingEnvelope(BRepBuilderAPI_Sewing& theCandidate,
   aSplit.SetRunParallel(true);
   for (TopExp_Explorer anIt(theCandidate.SewedShape(), TopAbs_FACE); anIt.More(); anIt.Next())
     aSplit.AddArgument(anIt.Current());
-  aSplit.Perform();
+  aSplit.Perform(aProgress.Next());
+  if (!aProgress.More())
+  {
+    return {};
+  }
   if (aSplit.HasErrors())
     throw Standard_ConstructionError("Could not intersect moving envelope faces");
 
@@ -233,61 +361,67 @@ TopoDS_Solid trimMovingEnvelope(BRepBuilderAPI_Sewing& theCandidate,
     aStationary.Perform(aLocal, theTolerance);
     return aStationary.State() == TopAbs_IN;
   };
-  constexpr int        aStationCount = 256;
-  std::vector<gp_Trsf> anInverse;
-  for (int i = 0; i <= aStationCount; ++i)
-    anInverse.push_back(thePlacement(double(i) / aStationCount).Inverted());
+  std::map<double, gp_Trsf> anInversePoses;
+  const auto                inverseAt = [&](double theTime) -> const gp_Trsf& {
+    auto [anEntry, isNew] = anInversePoses.try_emplace(theTime);
+    if (isNew)
+    {
+      anEntry->second = thePlacement(theTime).Inverted();
+      if (!BRepSolidSweep::IsRigidPlacement(anEntry->second))
+      {
+        throw Standard_ConstructionError("Inverse sweep placement is not finite and rigid");
+      }
+    }
+    return anEntry->second;
+  };
 
   IntCurvesFace_ShapeIntersector anIntersector;
   anIntersector.Load(theSolid, Precision::Confusion());
   const auto isBuriedPoint = [&](const gp_Pnt& thePoint) {
-    for (const auto& aPose : anInverse)
-      if (isInsideAt(thePoint, aPose))
-        return true;
-
-    // A short visit can fall between every sampled pose. Intersect a
-    // tolerance-checked fit of the inverse trajectory, then classify the
-    // actual placement in every resulting interval.
-    for (int aCount = 8; aCount <= 128; aCount *= 2)
+    constexpr int aStationCount = 256;
+    for (int i = 0; i <= aStationCount; ++i)
     {
-      const auto aParameters = BRepSolidSweep::RibbonParameters(aCount);
-      occ::handle<NCollection_HArray1<gp_Pnt>> aPoints =
-        new NCollection_HArray1<gp_Pnt>(1, aCount + 1);
-      for (int i = 0; i <= aCount; ++i)
-        aPoints->SetValue(i + 1, thePoint.Transformed(anInverse[i * aStationCount / aCount]));
-      if (aPoints->First().Distance(aPoints->Last()) <= gp::Resolution()
-          && std::all_of(aPoints->begin(), aPoints->end(), [&](const gp_Pnt& theProbe) {
-               return aPoints->First().Distance(theProbe) <= gp::Resolution();
-             }))
+      if (!aProgress.More())
+      {
         return false;
-      const auto aCurve     = BRepSolidSweep::InterpolateRibbonCurve(aPoints, aParameters);
-      bool       isAccurate = true;
-      for (int i = 1; i < 4 * aCount && isAccurate; ++i)
-      {
-        const double t      = double(i) / (4 * aCount);
-        const gp_Pnt aProbe = thePoint.Transformed(thePlacement(t).Inverted());
-        isAccurate          = aCurve->Value(t).Distance(aProbe) <= 0.15 * theTolerance;
       }
-      if (!isAccurate)
-        continue;
+      if (isInsideAt(thePoint, inverseAt(double(i) / aStationCount)))
+      {
+        return true;
+      }
+    }
 
-      const occ::handle<GeomAdaptor_Curve> anAdaptor = new GeomAdaptor_Curve(aCurve);
-      anIntersector.Perform(anAdaptor, 0.0, 1.0);
-      if (!anIntersector.IsDone())
-        throw Standard_ConstructionError("Could not intersect inverse sweep trajectory");
-      std::vector<double> aBreaks{0.0, 1.0};
-      for (int i = 1; i <= anIntersector.NbPnt(); ++i)
-        aBreaks.push_back(std::clamp(anIntersector.WParameter(i), 0.0, 1.0));
-      std::sort(aBreaks.begin(), aBreaks.end());
-      for (size_t i = 1; i < aBreaks.size(); ++i)
-      {
-        const double aMiddle = 0.5 * (aBreaks[i - 1] + aBreaks[i]);
-        if (isInsideAt(thePoint, thePlacement(aMiddle).Inverted()))
-          return true;
-      }
+    // Intersect a tolerance-checked inverse trajectory to find visits that
+    // fall between the sampled placements. Classify at the actual placement.
+    const auto aCurve = BRepSolidSweep::FitInverseTrajectory(
+      [&](double theTime) { return thePoint.Transformed(inverseAt(theTime)); },
+      0.15 * theTolerance);
+    if (aCurve.IsNull())
+    {
       return false;
     }
-    throw Standard_ConstructionError("Inverse sweep trajectory exceeds tolerance");
+
+    const occ::handle<GeomAdaptor_Curve> anAdaptor = new GeomAdaptor_Curve(aCurve);
+    anIntersector.Perform(anAdaptor, 0.0, 1.0);
+    if (!anIntersector.IsDone())
+    {
+      throw Standard_ConstructionError("Could not intersect inverse sweep trajectory");
+    }
+    std::vector<double> aBreaks{0.0, 1.0};
+    for (int i = 1; i <= anIntersector.NbPnt(); ++i)
+    {
+      aBreaks.push_back(std::clamp(anIntersector.WParameter(i), 0.0, 1.0));
+    }
+    std::sort(aBreaks.begin(), aBreaks.end());
+    for (size_t i = 1; i < aBreaks.size(); ++i)
+    {
+      const double aMiddle = 0.5 * (aBreaks[i - 1] + aBreaks[i]);
+      if (isInsideAt(thePoint, inverseAt(aMiddle)))
+      {
+        return true;
+      }
+    }
+    return false;
   };
 
   // Volumetric cells disambiguate nearly coincident trims. A face with
@@ -297,7 +431,11 @@ TopoDS_Solid trimMovingEnvelope(BRepBuilderAPI_Sewing& theCandidate,
   aVolume.SetAvoidInternalShapes(true);
   for (TopExp_Explorer anIt(aSplit.Shape(), TopAbs_FACE); anIt.More(); anIt.Next())
     aVolume.AddArgument(anIt.Current());
-  aVolume.Perform();
+  aVolume.Perform(aProgress.Next());
+  if (!aProgress.More())
+  {
+    return {};
+  }
   if (aVolume.HasErrors())
     throw Standard_ConstructionError("Could not form cells from moving envelope");
 
@@ -305,6 +443,10 @@ TopoDS_Solid trimMovingEnvelope(BRepBuilderAPI_Sewing& theCandidate,
   std::vector<TopoDS_Solid>           anOccupied;
   for (TopExp_Explorer anIt(aVolume.Shape(), TopAbs_SOLID); anIt.More(); anIt.Next())
   {
+    if (!aProgress.More())
+    {
+      return {};
+    }
     const auto aCell = TopoDS::Solid(anIt.Current());
     if (!BRepCheck_Analyzer(aCell).IsValid())
       throw Standard_ConstructionError("Moving envelope partition has an invalid cell");
@@ -341,6 +483,11 @@ TopoDS_Solid trimMovingEnvelope(BRepBuilderAPI_Sewing& theCandidate,
     if (isBuriedPoint(*aWitness))
       anOccupied.push_back(aCell);
   }
+  aProgress.Next();
+  if (!aProgress.More())
+  {
+    return {};
+  }
   if (anOccupied.empty())
     throw Standard_ConstructionError("Moving envelope has no occupied cells");
   if (anOccupied.size() == 1)
@@ -363,7 +510,7 @@ TopoDS_Solid trimMovingEnvelope(BRepBuilderAPI_Sewing& theCandidate,
   for (int i = 1; i <= aFaces.Extent(); ++i)
     if (aFaces.FindFromIndex(i) == 1)
       aSewing.Add(aFaces.FindKey(i));
-  return closeEnvelope(aSewing);
+  return closeEnvelope(aSewing, aProgress.Next());
 }
 
 TopoDS_Solid sweepStraightContact(const TopoDS_Solid& theSolid,
@@ -407,6 +554,40 @@ TopoDS_Solid sweepStraightContact(const TopoDS_Solid& theSolid,
 }
 } // namespace
 
+//=================================================================================================
+
+TopoDS_Solid BRepSolidSweep_TrimScrewEnvelope(BRepBuilderAPI_Sewing&                   theCandidate,
+                                              const TopoDS_Solid&                      theSource,
+                                              const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
+                                              const Message_ProgressRange&             theRange)
+{
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  const BRepSolidSweep::ScrewPlacementSpan aSpan{theMotion.Axis,
+                                                 theMotion.Angle,
+                                                 theMotion.Angle
+                                                   * (theMotion.AdvancePerTurn / (2.0 * THE_PI)),
+                                                 gp_Vec()};
+  // Protect the source topology when sewing the exact endpoint skins.
+  BRepBuilderAPI_Copy aCopy(theSource, false);
+  for (const double aFraction : {0.0, 1.0})
+  {
+    const TopLoc_Location aLocation(aSpan.Transformation(aFraction));
+    for (TopExp_Explorer anIt(aCopy.Shape(), TopAbs_FACE); anIt.More(); anIt.Next())
+    {
+      theCandidate.Add(anIt.Current().Moved(aLocation));
+    }
+  }
+  return trimMovingEnvelope(
+    theCandidate,
+    theSource,
+    [&](double theFraction) { return aSpan.Transformation(theFraction); },
+    theMotion.SurfaceTolerance,
+    theRange);
+}
+
 TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(const TopoDS_Solid&                      theSolid,
                                                  const BRepSolidSweep_Sweep::ScrewMotion& theMotion)
 {
@@ -438,11 +619,15 @@ TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(const TopoDS_Solid&            
 TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&    theSolid,
                                          const RevolvingMotion& theParameters)
 {
+  if (!std::isfinite(theParameters.Length) || theParameters.Length <= 0.0)
+  {
+    throw Standard_ConstructionError("Expected a finite positive revolving motion interval");
+  }
   const BRepSolidSweep::RevolvingMotion aLaw(theParameters.Axis,
                                              theParameters.Drift,
                                              theParameters.InitialRate,
                                              theParameters.RateDenominatorSlope);
-  if (theParameters.InitialRate == 0.0 && theParameters.Length > 0.0)
+  if (theParameters.InitialRate == 0.0)
   {
     const auto anEnd = aLaw.Placement(theParameters.Length);
     return sweepStraightContact(theSolid,
@@ -467,28 +652,34 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid& theSolid, const Rig
   const double aLength    = theMotion.Last - theMotion.First;
   const double aTolerance = theMotion.SurfaceTolerance;
   if (theSolid.IsNull() || !BRepCheck_Analyzer(theSolid).IsValid() || !theMotion.Evaluate
+      || !std::isfinite(theMotion.First) || !std::isfinite(theMotion.Last)
       || !std::isfinite(aLength) || aLength <= 0.0 || !std::isfinite(aTolerance)
       || aTolerance < Precision::Confusion())
     throw Standard_ConstructionError("Expected a valid solid, motion interval and tolerance");
 
   const auto poseAt = [&](double theTime) {
-    const auto aPose = theMotion.Evaluate(theMotion.First + theTime * aLength);
-    if (aPose.Placement.IsNegative()
-        || std::abs(aPose.Placement.ScaleFactor() - 1.0) > Precision::Angular()
-        || !std::isfinite(aPose.Placement.TranslationPart().SquareModulus()))
+    const double aStation = theTime == 1.0 ? theMotion.Last : theMotion.First + theTime * aLength;
+    const auto   aPose    = theMotion.Evaluate(aStation);
+    if (!BRepSolidSweep::IsRigidPlacement(aPose.Placement))
+    {
       throw Standard_ConstructionError("Sweep motion requires a finite rigid placement");
+    }
+    const double anAngularSpeed = velocityMagnitude(aPose.AngularVelocity);
+    const double aLinearSpeed   = velocityMagnitude(aPose.OriginVelocity);
+    if (!std::isfinite(anAngularSpeed) || !std::isfinite(aLinearSpeed)
+        || (anAngularSpeed <= gp::Resolution() && aLinearSpeed <= gp::Resolution()))
+    {
+      throw Standard_ConstructionError("Sweep motion requires finite nonzero velocity");
+    }
     return aPose;
   };
   const auto referenceVelocity = [](const RigidPose& thePose) {
-    const auto   anInverse = thePose.Placement.Inverted();
-    const gp_Vec anAngular = thePose.AngularVelocity.Transformed(anInverse);
-    const gp_Vec aLinear   = thePose.OriginVelocity.Transformed(anInverse);
-    const double aSpeed =
-      anAngular.Magnitude() > Precision::Angular() ? anAngular.Magnitude() : aLinear.Magnitude();
-    if (!std::isfinite(aSpeed) || aSpeed <= gp::Resolution()
-        || !std::isfinite(anAngular.SquareMagnitude()) || !std::isfinite(aLinear.SquareMagnitude()))
-      throw Standard_ConstructionError("Sweep motion requires finite nonzero velocity");
-    return BRepSolidSweep::ContactVelocity{gp::Origin(), anAngular / aSpeed, aLinear / aSpeed};
+    const gp_Mat aRotation = thePose.Placement.HVectorialPart().Transposed();
+    const double aSpeed    = std::max(velocityMagnitude(thePose.AngularVelocity),
+                                      velocityMagnitude(thePose.OriginVelocity));
+    const gp_Vec anAngular(aRotation * (thePose.AngularVelocity.XYZ() / aSpeed));
+    const gp_Vec aLinear(aRotation * (thePose.OriginVelocity.XYZ() / aSpeed));
+    return BRepSolidSweep::ContactVelocity{gp::Origin(), anAngular, aLinear};
   };
   const auto collect = [&](const BRepSolidSweep::ContactVelocity& theVelocity) {
     return collectGenerators(theSolid, theVelocity, 0.15 * aTolerance);
@@ -524,18 +715,25 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid& theSolid, const Rig
     if (aCount != 2)
       throw Standard_ConstructionError("Moving contact must form closed loops");
 
-  const auto evaluate = [&](double theTime) {
-    const auto aPose = theTime == 0.0 ? aStartPose : theTime == 1.0 ? anEndPose : poseAt(theTime);
-    const auto aGenerators = theTime == 0.0   ? aStartGenerators
-                             : theTime == 1.0 ? anEndGenerators
-                                              : collect(referenceVelocity(aPose));
-    if (aGenerators.size() != aJunctions.size())
-      throw Standard_ConstructionError("Moving contact topology changed");
+  std::map<double, std::vector<ContactGenerator>> aTracked{{0.0, aStartGenerators}};
+  const auto                                      evaluate = [&](double theTime) {
+    const auto aPose   = theTime == 0.0 ? aStartPose : theTime == 1.0 ? anEndPose : poseAt(theTime);
+    auto       anEntry = aTracked.lower_bound(theTime);
+    if (anEntry == aTracked.end() || anEntry->first != theTime)
+    {
+      auto       aGenerators = theTime == 1.0 ? anEndGenerators : collect(referenceVelocity(aPose));
+      const auto aPrevious   = std::prev(anEntry);
+      const auto aNearest =
+        anEntry != aTracked.end() && anEntry->first - theTime < theTime - aPrevious->first
+          ? anEntry
+          : aPrevious;
+      orderContacts(aGenerators, aNearest->second);
+      anEntry = aTracked.emplace_hint(anEntry, theTime, std::move(aGenerators));
+    }
+    const auto&                                  aGenerators = anEntry->second;
     std::vector<BRepSolidSweep::MovingGenerator> aMoved;
     for (size_t i = 0; i < aGenerators.size(); ++i)
     {
-      if (!aGenerators[i].Source.IsSame(aStartGenerators[i].Source))
-        throw Standard_ConstructionError("Moving contact changed its source");
       const auto aCurve =
         occ::down_cast<Geom_BoundedCurve>(aGenerators[i].Curve->Transformed(aPose.Placement));
       aMoved.push_back({aCurve, aJunctions[i].first, aJunctions[i].second});

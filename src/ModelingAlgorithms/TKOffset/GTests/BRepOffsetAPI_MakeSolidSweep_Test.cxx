@@ -893,7 +893,9 @@ void checkRevolvingBox(double theRadialDrift)
   BRepClass3d_SolidClassifier aClassifier(aSweep);
   int                         anInside = 0, anOutside = 0;
   for (double x : {0.19, 0.6, 1.2, 1.65, 2.2})
+  {
     for (double y : {1.7, 2.26, 2.53, 2.89, 3.26, 3.5})
+    {
       for (double z : {-0.2, 0.32, 0.82, 1.27, 1.81, 2.1})
       {
         const gp_Pnt aPoint(x, y, z);
@@ -911,7 +913,9 @@ void checkRevolvingBox(double theRadialDrift)
         }
         // Discard samples within the maximum change between adjacent poses.
         if (std::abs(aDistance) < 0.003)
+        {
           continue;
+        }
         aClassifier.Perform(aPoint, 1e-6);
         if (aDistance < 0.0)
         {
@@ -924,6 +928,8 @@ void checkRevolvingBox(double theRadialDrift)
           EXPECT_EQ(aClassifier.State(), TopAbs_OUT);
         }
       }
+    }
+  }
   EXPECT_GT(anInside, 20);
   EXPECT_GT(anOutside, 20);
 }
@@ -967,12 +973,16 @@ void checkCurvedRigidSweep(bool theRotates)
   const auto aSweep = BRepOffsetAPI_MakeSolidSweep::Sweep(aBox, aMotion);
   ASSERT_TRUE(BRepCheck_Analyzer(aSweep).IsValid());
   for (TopExp_Explorer anIt(aSweep, TopAbs_SHELL); anIt.More(); anIt.Next())
+  {
     EXPECT_TRUE(BRep_Tool::IsClosed(anIt.Current()));
+  }
 
   BRepClass3d_SolidClassifier aClassifier(aSweep);
   int                         anInside = 0, anOutside = 0;
   for (double x : {-0.4, 0.12, 0.51, 0.87, 1.27, 1.76, 2.11, 2.3})
+  {
     for (double y : {0.17, 0.41, 0.72, 1.13, 1.56, 1.82})
+    {
       for (double z : {0.12, 0.37, 0.81, 1.06, 1.42, 1.84})
       {
         double aDistance = 10.0;
@@ -994,13 +1004,17 @@ void checkCurvedRigidSweep(bool theRotates)
         }
         // Exclude points within the change possible between two sampled poses.
         if (std::abs(aDistance) < 0.004)
+        {
           continue;
+        }
         aClassifier.Perform(gp_Pnt(x, y, z), 1e-6);
         anInside += aDistance < 0.0;
         anOutside += aDistance > 0.0;
         EXPECT_EQ(aClassifier.State(), aDistance < 0.0 ? TopAbs_IN : TopAbs_OUT)
           << x << ", " << y << ", " << z;
       }
+    }
+  }
   EXPECT_GT(anInside, 20);
   EXPECT_GT(anOutside, 20);
 }

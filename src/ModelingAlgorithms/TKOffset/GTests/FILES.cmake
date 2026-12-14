@@ -10,4 +10,5 @@ set(OCCT_TKOffset_GTests_FILES
   BRepOffsetAPI_MakeSolidSweep_Test.cxx
   BRepOffsetAPI_MakeThickSolid_Test.cxx
   BRepOffsetAPI_ThruSections_Test.cxx
+  BRepOffsetAPI_SolidSweepContact_Test.cxx
 )

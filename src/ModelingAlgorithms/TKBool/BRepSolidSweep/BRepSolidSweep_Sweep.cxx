@@ -465,7 +465,7 @@ TopoDS_Face HelixSpan::uprightWall(double theRadius) const
   for (std::size_t aCornerIndex = 0; aCornerIndex < aCorners.size(); ++aCornerIndex)
   {
     GC_MakeSegment2d        aSegment(aCorners[aCornerIndex],
-                                     aCorners[(aCornerIndex + 1) % aCorners.size()]);
+                              aCorners[(aCornerIndex + 1) % aCorners.size()]);
     BRepBuilderAPI_MakeEdge anEdge(aSegment.Value(), aSurface);
     aWire.Add(anEdge.Edge());
   }
@@ -701,8 +701,8 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
       throw Standard_ConstructionError("Helical path exceeds the span limit");
     }
     Message_ProgressScope          aProgress(theSubRange,
-                                             "Build helical spans",
-                                             static_cast<double>(theBoundaries.size()));
+                                    "Build helical spans",
+                                    static_cast<double>(theBoundaries.size()));
     TopoDS_Solid                   aFirstSpan;
     NCollection_List<TopoDS_Shape> anOtherSpans;
     for (std::size_t aBoundaryIndex = 1; aBoundaryIndex < theBoundaries.size(); ++aBoundaryIndex)

@@ -303,9 +303,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           }
           const double aStep = 1e-6;
           const double aLeft = std::max(0.0, aV - aStep), aRight = std::min(1.0, aV + aStep);
-          const gp_Vec aDv          = gp_Vec(contact(aPart, 0.0, 1.0, aBranch, aRight),
-                                             contact(aPart, 0.0, 1.0, aBranch, aLeft))
-                                      / (aRight - aLeft);
+          const gp_Vec aDv = gp_Vec(contact(aPart, 0.0, 1.0, aBranch, aRight),
+                                    contact(aPart, 0.0, 1.0, aBranch, aLeft))
+                             / (aRight - aLeft);
           const gp_Vec aDu          = theChord.Rotated(rotation, aQ);
           const auto&  aDq          = aSource.derivative;
           const double aDeterminant = aDu.Dot(aDq.Crossed(aDv));
@@ -424,9 +424,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       }
       const double            aT = anAtEnd ? angle : 0.0;
       const gp_Circ           aCircle(gp_Ax2(pose(aCenter, aT),
-                                             gp_Dir(axis.Rotated(rotation, aT)),
-                                             gp_Dir(radialX.Rotated(rotation, aT))),
-                                      aRadius);
+                                   gp_Dir(axis.Rotated(rotation, aT)),
+                                   gp_Dir(radialX.Rotated(rotation, aT))),
+                            aRadius);
       BRepBuilderAPI_MakeWire aWire;
       if (aMixed)
       {
@@ -501,7 +501,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     BRepSolidSweep::OrbitIntersector            anOccupancy(theBody, 1.0e-7);
     const auto                                  aPoint = [&](const InputPatch& theP, double theU) {
       return theP.part >= 0 ? contact(theP.part, theP.first, theP.last, theP.side, theU)
-                            : BRep_Tool::Surface(theP.face)->Value(theU, 0.0);
+                                                             : BRep_Tool::Surface(theP.face)->Value(theU, 0.0);
     };
     const auto anExposed = [&](const InputPatch& thePatch, double theU, double theT) {
       const auto aContactPoint = aPoint(thePatch, theU);
@@ -613,7 +613,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             const auto       aSide  = [&](const InputPatch& thePatch, double theX, double theT) {
               return std::array{anExposed(thePatch, std::max(0.0, theX - aFlank), theT) ? 'E' : 'B',
                                 anExposed(thePatch, std::min(1.0, theX + aFlank), theT) ? 'E'
-                                                                                        : 'B'};
+                                                                                               : 'B'};
             };
             const auto aSidesA = aSide(*anA.patch, aU, aTimeA),
                        aSidesB = aSide(*aB.patch, aV, aTimeB);
@@ -1008,9 +1008,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             {
               const bool aSameEndpoint = (aFixed.side != 0) == (theTrace.fixedTime != 0.0);
               const std::string_view aKind(aFixed.kind);
-              const bool aSameFace = anOwner >= 0
-                                       ? aKind == "endpoint band" && aFixed.part == anOwner
-                                       : aKind == (anOwner == -1 ? "back cap" : "front cap");
+              const bool             aSameFace = anOwner >= 0
+                                                                ? aKind == "endpoint band" && aFixed.part == anOwner
+                                                                : aKind == (anOwner == -1 ? "back cap" : "front cap");
               if (aSameEndpoint && aSameFace)
               {
                 aTrimSurface = BRep_Tool::Surface(aFixed.face);
@@ -1028,10 +1028,10 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           for (const auto& aFixed : inputPatches)
           {
             const std::string_view aKind = aFixed.kind;
-            const bool aSameEndpoint     = (aFixed.side != 0) == (theTrace.fixedTime != 0.0);
-            const bool aSameFace         = anOwner >= 0
-                                             ? aKind == "endpoint band" && aFixed.part == anOwner
-                                             : aKind == (anOwner == -1 ? "back cap" : "front cap");
+            const bool aSameEndpoint = (aFixed.side != 0) == (theTrace.fixedTime != 0.0);
+            const bool aSameFace = anOwner >= 0
+                                                  ? aKind == "endpoint band" && aFixed.part == anOwner
+                                                  : aKind == (anOwner == -1 ? "back cap" : "front cap");
             if (!aSameEndpoint || !aSameFace)
             {
               continue;
@@ -1040,11 +1040,11 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             double     aFrom, aTo;
             const auto aCurve               = BRep_Tool::Curve(anEdge, aFrom, aTo);
             double     aProjectionTolerance = 0.0;
-            const auto aPlane               = occ::handle<Geom_Plane>::DownCast(aStationary);
+            const auto aPlane = occ::handle<Geom_Plane>::DownCast(aStationary);
             auto       aPcurve =
               aPlane.IsNull()
-                ? GeomProjLib::Curve2d(aCurve, aFrom, aTo, aStationary, aProjectionTolerance)
-                : GeomAPI::To2d(aCurve, aPlane->Pln());
+                                   ? GeomProjLib::Curve2d(aCurve, aFrom, aTo, aStationary, aProjectionTolerance)
+                                   : GeomAPI::To2d(aCurve, aPlane->Pln());
             const auto aCheckProjection = [&](const occ::handle<Geom2d_Curve>& theProjected) {
               if (theProjected.IsNull())
               {
@@ -1360,12 +1360,12 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
                     if (anAnchor.first.Distance(aCurve->Value(aT)) < 0.5 * theTolerance)
                     {
                       const double aPeriod = aSurface->IsUPeriodic() ? aSurface->UPeriod() : 0.0;
-                      aU = anAnchor.second.X()
+                      aU                   = anAnchor.second.X()
                            + (aPeriod == 0.0
                                 ? 0.0
                                 : aPeriod * std::round((aU - anAnchor.second.X()) / aPeriod));
                       const double aVPeriod = aSurface->IsVPeriodic() ? aSurface->VPeriod() : 0.0;
-                      aV = anAnchor.second.Y()
+                      aV                    = anAnchor.second.Y()
                            + (aVPeriod == 0.0
                                 ? 0.0
                                 : aVPeriod * std::round((aV - anAnchor.second.Y()) / aVPeriod));
@@ -1877,8 +1877,8 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     {
       const double aT = (angle - aJoin.lag) * anIndex / 128.0;
       aMaxGap         = std::max(aMaxGap,
-                                 aCapSupport->Value(aJoin.capU, aJoin.lag + aT)
-                                   .Distance(aLateralSupport->Value(aLateralU, aT)));
+                         aCapSupport->Value(aJoin.capU, aJoin.lag + aT)
+                           .Distance(aLateralSupport->Value(aLateralU, aT)));
     }
     aTrimmed.Perform();
     const auto& aCapImage =
@@ -2128,10 +2128,10 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       for (const auto& anEdge : {theOldEdge, theNewEdge, aRim})
       {
         double     aFirst, aLast, aFitTolerance = 1e-6;
-        const auto aCurve = BRep_Tool::Curve(anEdge, aFirst, aLast);
-        auto aProjected = anEdge.IsSame(theOldEdge)
-                            ? BRep_Tool::CurveOnSurface(anEdge, theFace, aFirst, aLast)
-                            : GeomProjLib::Curve2d(aCurve, aFirst, aLast, aSupport, aFitTolerance);
+        const auto aCurve     = BRep_Tool::Curve(anEdge, aFirst, aLast);
+        auto       aProjected = anEdge.IsSame(theOldEdge)
+                                  ? BRep_Tool::CurveOnSurface(anEdge, theFace, aFirst, aLast)
+                                  : GeomProjLib::Curve2d(aCurve, aFirst, aLast, aSupport, aFitTolerance);
         if (aProjected.IsNull())
         {
           constexpr int aSamples = 25;

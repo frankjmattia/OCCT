@@ -1,5 +1,16 @@
 // Created for Open CASCADE Technology.
-// SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
+// Copyright (c) 2026 OPEN CASCADE SAS
+//
+// This file is part of Open CASCADE Technology software library.
+//
+// This library is free software; you can redistribute it and/or modify it under
+// the terms of the GNU Lesser General Public License version 2.1 as published
+// by the Free Software Foundation, with special exception defined in the file
+// OCCT_LGPL_EXCEPTION.txt. Consult the file LICENSE_LGPL_21.txt included in OCCT
+// distribution for complete text of the license and disclaimer of any warranty.
+//
+// Alternatively, this file may be used under the terms of Open CASCADE
+// commercial license or contractual agreement.
 
 #include "../BRepSolidSweep/BRepSolidSweep_MovingRibbons.hxx"
 #include "../BRepSolidSweep/BRepSolidSweep_OrbitIntervals.hxx"
@@ -60,12 +71,12 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ExactHelixIntersectsBox)
 {
   const auto aBox = BRepPrimAPI_MakeBox(gp_Pnt(-2.0, 0.5, -4.0), 4.0, 1.0, 8.0).Solid();
   BRepSolidSweep::OrbitIntersector anIntersector(aBox, 1.0e-7);
-  const double                     aPi = std::acos(-1.0);
-  const auto aResult                   = anIntersector.Occupied(gp_Pnt(1.0, 0.0, 0.0),
-                                                                gp_Ax1(gp_Pnt(), gp_Dir(0, 0, 1)),
-                                                                0.25,
-                                                                0.0,
-                                                                4.0 * aPi);
+  const double                     aPi     = std::acos(-1.0);
+  const auto                       aResult = anIntersector.Occupied(gp_Pnt(1.0, 0.0, 0.0),
+                                              gp_Ax1(gp_Pnt(), gp_Dir(0, 0, 1)),
+                                              0.25,
+                                              0.0,
+                                              4.0 * aPi);
   ASSERT_EQ(aResult.size(), 2u);
   EXPECT_NEAR(aResult[0].First, aPi / 6.0, 1.0e-7);
   EXPECT_NEAR(aResult[0].Last, 5.0 * aPi / 6.0, 1.0e-7);
@@ -275,9 +286,9 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RevolvedContactSatisfiesNormalVelocityOn
   BRepAdaptor_Surface aSurface(aFace);
   for (const double aFraction : {0.35, 0.5, 0.67})
   {
-    const double aV     = aSurface.FirstVParameter()
-                          + aFraction * (aSurface.LastVParameter() - aSurface.FirstVParameter());
-    const auto   aRoots = BRepSolidSweep::RevolvedScrewContactAngles(aFace, anAxis, aRise, aV);
+    const double aV = aSurface.FirstVParameter()
+                      + aFraction * (aSurface.LastVParameter() - aSurface.FirstVParameter());
+    const auto aRoots = BRepSolidSweep::RevolvedScrewContactAngles(aFace, anAxis, aRise, aV);
     ASSERT_EQ(aRoots.size(), 2u);
     for (const double aU : aRoots)
     {

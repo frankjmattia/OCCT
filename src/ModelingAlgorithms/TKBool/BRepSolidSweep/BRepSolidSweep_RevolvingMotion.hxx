@@ -132,7 +132,9 @@ public:
     const auto   aField = ReferenceVelocity(theStation);
     const double aSpeed = aField.Angular.Magnitude();
     if (aSpeed <= Precision::Angular())
+    {
       return std::nullopt;
+    }
 
     const gp_Dir aDirection(aField.Angular);
     const gp_Vec aUnit(aDirection);
@@ -161,7 +163,9 @@ private:
   {
     const double aRelativeChange = myRateDenominatorSlope * theStation;
     if (!std::isfinite(aRelativeChange) || aRelativeChange <= -1.0)
+    {
       throw Standard_ConstructionError("Station outside revolving motion domain");
+    }
     return aRelativeChange;
   }
 

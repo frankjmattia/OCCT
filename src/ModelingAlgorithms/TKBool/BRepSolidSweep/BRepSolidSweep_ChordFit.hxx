@@ -50,33 +50,6 @@ inline int ChordIntervals(double theArcLength, double theRadius, double theToler
 
 //! Uniform repeats the historical fixed station schedule.
 //! Curvature sets the first guess from ChordIntervals and still doubles on failure.
-enum class ScrewStationSchedule
-{
-  Uniform,
-  Curvature
-};
-
-//! One accepted contact patch from the screw envelope fitter.
-struct ScrewPatchFit
-{
-  int    SurfaceType      = 0;
-  int    SurfaceMeridian  = 0;
-  int    ContactMeridian  = 0;
-  int    ProposedMeridian = 0;
-  int    ProposedScrew    = 0;
-  int    UniformMeridian  = 0;
-  int    UniformScrew     = 0;
-  int    Attempts         = 0;
-  int    AcceptedMeridian = 0;
-  int    AcceptedScrew    = 0;
-  double CoarseDeviation  = 0.0;
-  double DenseDeviation   = 0.0;
-};
-
-Standard_EXPORT void                 SetScrewStationSchedule(ScrewStationSchedule theSchedule);
-Standard_EXPORT ScrewStationSchedule ActiveScrewStationSchedule();
-Standard_EXPORT void                 ClearScrewPatchFits();
-Standard_EXPORT const std::vector<ScrewPatchFit>& ScrewPatchFits();
 } // namespace BRepSolidSweep
 
 #endif

@@ -913,12 +913,86 @@ struct ScrewEnvelope
                     static_cast<int>(std::ceil(angle / (pi / 4.0))));
   }
 
+  using HiddenBranches = std::array<bool, 2>;
+
+  HiddenBranches HiddenCylinderBranches(int thePart) const
+  {
+    const auto& aSurface = bands[thePart].Surface;
+    if (aSurface->GetType() != GeomAbs_Cylinder)
+    {
+      return {};
+    }
+
+    const double  aRadius = aSurface->Cylinder().Radius();
+    const double  aFirst  = profile(thePart, 0.0).z;
+    const double  aLast   = profile(thePart, 1.0).z;
+    const gp_Vec  anOffset(rotation.Location(), base);
+    const gp_Vec  aVelocity       = vertical.Crossed(anOffset) + rise * vertical;
+    const gp_Vec  aTransverse     = aVelocity - aVelocity.Dot(axis) * axis;
+    const gp_Vec  aVelocitySlope  = vertical.Crossed(axis);
+    const double  aSpeedSlope     = aVelocitySlope.Magnitude();
+    const double  anAxialRotation = vertical.Dot(axis);
+    constexpr int aSamples        = 32;
+    const double  aHalfSpacing    = std::abs(aLast - aFirst) / (2.0 * aSamples);
+
+    double                aMinSpeed     = std::numeric_limits<double>::infinity();
+    std::array<double, 2> aMaxClearance = {-aMinSpeed, -aMinSpeed};
+    for (int i = 0; i <= aSamples; ++i)
+    {
+      const double aZ              = aFirst + (aLast - aFirst) * (double(i) / aSamples);
+      const gp_Vec aRadialVelocity = aTransverse + aZ * aVelocitySlope;
+      const double aSpeed          = aRadialVelocity.Magnitude();
+      if (!std::isfinite(aSpeed) || aSpeed <= Precision::Confusion())
+      {
+        return {};
+      }
+      aMinSpeed            = std::min(aMinSpeed, aSpeed);
+      const gp_Vec aNormal = axis.Crossed(aRadialVelocity) / aSpeed;
+      for (int aSide = 0; aSide < 2; ++aSide)
+      {
+        const double aSign          = aSide == 0 ? -1.0 : 1.0;
+        const gp_Vec aRadial        = aSign * aNormal;
+        const gp_Vec aPoint         = anOffset + aZ * axis + aRadius * aRadial;
+        const gp_Vec anAcceleration = vertical.Crossed(vertical.Crossed(aPoint));
+        const double aTangentSpeed  = aSign * aSpeed - aRadius * anAxialRotation;
+        // Second derivative of signed radial clearance under the inverse screw.
+        // A negative value means both neighboring placements contain the point.
+        const double aClearance =
+          aRadial.Dot(anAcceleration) + aTangentSpeed * aTangentSpeed / aRadius;
+        if (!std::isfinite(aClearance))
+        {
+          return {};
+        }
+        aMaxClearance[aSide] = std::max(aMaxClearance[aSide], aClearance);
+      }
+    }
+
+    // Bound the clearance derivative in z. The unit contact normal changes
+    // at most at |dV/dz|/min|V| for transverse velocity V. The acceleration
+    // operator is a projection with norm one, and |d|V|/dz| <= |dV/dz|.
+    aMinSpeed -= aHalfSpacing * aSpeedSlope;
+    if (aMinSpeed <= Precision::Confusion())
+    {
+      return {};
+    }
+    const double aMaxSpeed = std::max((aTransverse + aFirst * aVelocitySlope).Magnitude(),
+                                      (aTransverse + aLast * aVelocitySlope).Magnitude());
+    const double aMaxOffset =
+      std::max((anOffset + aFirst * axis).Magnitude(), (anOffset + aLast * axis).Magnitude());
+    const double aClearanceSlope =
+      1.0 + (aMaxOffset + 2.0 * aRadius) * aSpeedSlope / aMinSpeed
+      + 2.0 * (aMaxSpeed / aRadius + std::abs(anAxialRotation)) * aSpeedSlope;
+    const double aMargin = aHalfSpacing * aClearanceSlope + Precision::Confusion();
+    return {aMaxClearance[0] < -aMargin, aMaxClearance[1] < -aMargin};
+  }
+
   void addInterval(BRepBuilderAPI_Sewing& sewing,
                    int                    part,
                    double                 a,
                    double                 b,
                    int&                   count,
-                   double                 tolerance)
+                   double                 tolerance,
+                   const HiddenBranches&  theHidden)
   {
     const bool useCurvature =
       myFitContext == nullptr || myFitContext->Schedule == ScrewStationSchedule::Curvature;
@@ -926,6 +1000,10 @@ struct ScrewEnvelope
     const int uniformScrew    = std::max(timeIntervals, 1);
     for (int branch : {-1, 1})
     {
+      if (theHidden[branch > 0 ? 1 : 0])
+      {
+        continue;
+      }
       const auto pointAt         = [&](double u) { return contact(part, a, b, branch, u); };
       const int  surfaceMeridian = BRepSolidSweep::ChordIntervals(meridianArcLength(part, a, b),
                                                                   meridianRadius(part),
@@ -1104,6 +1182,7 @@ struct ScrewEnvelope
 
   bool AddBands(BRepBuilderAPI_Sewing&             theSewing,
                 double                             theTolerance,
+                const std::vector<HiddenBranches>* theHidden,
                 const Message_ProgressRange&       theRange)
   {
     Message_ProgressScope aProgress(theRange, "Build screw contact bands", int(bands.size()));
@@ -1120,11 +1199,16 @@ struct ScrewEnvelope
         const double a = boundaries[i - 1], b = boundaries[i], mid = 0.5 * (a + b);
         if (discriminant(part, mid) > 0.0)
         {
-          addInterval(theSewing, part, a, b, count, theTolerance);
-          addEndpointBand(theSewing, part, a, b, false, true);
-          addEndpointBand(theSewing, part, a, b, true, true);
+          const HiddenBranches aHidden =
+            theHidden == nullptr ? HiddenBranches{} : (*theHidden)[part];
+          addInterval(theSewing, part, a, b, count, theTolerance, aHidden);
+          if (theHidden == nullptr)
+          {
+            addEndpointBand(theSewing, part, a, b, false, true);
+            addEndpointBand(theSewing, part, a, b, true, true);
+          }
         }
-        else
+        else if (theHidden == nullptr)
         {
           addEndpointBand(theSewing, part, a, b, equation(profile(part, mid)).c > 0.0, false);
         }
@@ -1135,7 +1219,7 @@ struct ScrewEnvelope
     {
       return false;
     }
-    if (count == 0)
+    if (count == 0 && theHidden == nullptr)
     {
       throw Standard_ConstructionError("Screw envelope has no contact patches");
     }
@@ -1152,7 +1236,7 @@ struct ScrewEnvelope
     }
     CheckUntrimmedMotion();
     BRepBuilderAPI_Sewing sewing(0.8 * tolerance);
-    if (!AddBands(sewing, tolerance, aProgress.Next()))
+    if (!AddBands(sewing, tolerance, nullptr, aProgress.Next()))
     {
       return {};
     }

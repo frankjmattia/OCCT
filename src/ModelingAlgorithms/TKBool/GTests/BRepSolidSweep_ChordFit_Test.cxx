@@ -247,7 +247,7 @@ bool checkCylinderContact(const TopoDS_Solid&                      theSwept,
         const double aT         = theMotion.Angle * aFraction;
         const gp_Pnt anExpected = aSource.Rotated(theMotion.Axis, aT)
                                     .Translated((aRise * aT) * gp_Vec(theMotion.Axis.Direction()));
-        const double anError    = aSurface->Value(aU, aT).Distance(anExpected);
+        const double anError = aSurface->Value(aU, aT).Distance(anExpected);
         if (!std::isfinite(anError))
         {
           return false;
@@ -333,7 +333,7 @@ bool checkTorusContact(const TopoDS_Solid&                      theSwept,
         const gp_Pnt anExpected = aSource(aKind, aU, aBranch)
                                     .Rotated(theMotion.Axis, aT)
                                     .Translated((aRise * aT) * gp_Vec(theMotion.Axis.Direction()));
-        const double anError    = aSurface->Value(aU, aT).Distance(anExpected);
+        const double anError = aSurface->Value(aU, aT).Distance(anExpected);
         if (!std::isfinite(anError))
         {
           return false;

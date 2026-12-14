@@ -786,7 +786,7 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid& theSolid, const Rig
   const auto aReferenceVelocity = [](const RigidPose& thePose) {
     const gp_Mat aRotation = thePose.Placement.HVectorialPart().Transposed();
     const double aSpeed    = std::max(velocityMagnitude(thePose.AngularVelocity),
-                                      velocityMagnitude(thePose.OriginVelocity));
+                                   velocityMagnitude(thePose.OriginVelocity));
     const gp_Vec anAngular(aRotation * (thePose.AngularVelocity.XYZ() / aSpeed));
     const gp_Vec aLinear(aRotation * (thePose.OriginVelocity.XYZ() / aSpeed));
     return BRepSolidSweep::ContactVelocity{gp::Origin(), anAngular, aLinear};
@@ -839,12 +839,12 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid& theSolid, const Rig
     auto       anEntry = aTracked.lower_bound(theTime);
     if (anEntry == aTracked.end() || anEntry->first != theTime)
     {
-      auto aGenerators     = theTime == 1.0 ? anEndGenerators : aCollect(aReferenceVelocity(aPose));
+      auto aGenerators = theTime == 1.0 ? anEndGenerators : aCollect(aReferenceVelocity(aPose));
       const auto aPrevious = std::prev(anEntry);
       const auto aNearest =
         anEntry != aTracked.end() && anEntry->first - theTime < theTime - aPrevious->first
-          ? anEntry
-          : aPrevious;
+                                               ? anEntry
+                                               : aPrevious;
       orderContacts(aGenerators, aNearest->second);
       anEntry = aTracked.emplace_hint(anEntry, theTime, std::move(aGenerators));
     }

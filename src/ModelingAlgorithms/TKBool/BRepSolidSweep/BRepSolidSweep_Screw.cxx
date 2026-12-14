@@ -15,6 +15,7 @@
 #include "BRepSolidSweep_ScrewEnvelope.pxx"
 
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepCheck_Result.hxx>
 #include <BRepGProp.hxx>
@@ -38,6 +39,104 @@ namespace
 TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(const TopoDS_Solid&                      theSolid,
                                                  const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
                                                  const Message_ProgressRange&             theRange);
+
+TopoDS_Solid BRepSolidSweep_TrimScrewEnvelope(BRepBuilderAPI_Sewing&                   theCandidate,
+                                              const TopoDS_Solid&                      theSource,
+                                              const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
+                                              const Message_ProgressRange&             theRange);
+
+namespace
+{
+TopoDS_Solid buildBuriedBranchEnvelope(ScrewEnvelope&                           theEnvelope,
+                                       const TopoDS_Solid&                      theSource,
+                                       const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
+                                       const std::vector<ScrewEnvelope::HiddenBranches>& theHidden,
+                                       const Message_ProgressRange&                      theRange)
+{
+  const auto aTrim =
+    [&](ScrewEnvelope&                           theWorkingEnvelope,
+        const TopoDS_Solid&                      theWorkingSource,
+        const BRepSolidSweep_Sweep::ScrewMotion& theWorkingMotion) -> TopoDS_Solid {
+    Message_ProgressScope aProgress(theRange, "Build and trim screw envelope", 2);
+    BRepBuilderAPI_Sewing aCandidate(0.8 * theWorkingMotion.SurfaceTolerance);
+    if (!theWorkingEnvelope.AddBands(aCandidate,
+                                     theWorkingMotion.SurfaceTolerance,
+                                     &theHidden,
+                                     aProgress.Next()))
+    {
+      return {};
+    }
+    return BRepSolidSweep_TrimScrewEnvelope(aCandidate,
+                                            theWorkingSource,
+                                            theWorkingMotion,
+                                            aProgress.Next());
+  };
+
+  // The cell intersections include tangential joins between exact endpoint
+  // bands and fitted contact ribbons. Work at unit body diameter around the
+  // screw axis to keep their numerical precision consistent with model scale.
+  const double aDiameter = 2.0 * theEnvelope.maxRadius;
+  if (!std::isfinite(aDiameter) || aDiameter <= gp::Resolution())
+  {
+    return aTrim(theEnvelope, theSource, theMotion);
+  }
+  const double  aScale     = 1.0 / aDiameter;
+  const double  aTolerance = aScale * theMotion.SurfaceTolerance;
+  const double  anAdvance  = aScale * theMotion.AdvancePerTurn;
+  const gp_Pnt& anOrigin   = theMotion.Axis.Location();
+  const gp_Vec  aShift     = -aScale * gp_Vec(gp::Origin(), anOrigin);
+  if (aScale <= gp::Resolution() || !std::isfinite(aTolerance)
+      || aTolerance <= Precision::Confusion() || !std::isfinite(anAdvance)
+      || !std::isfinite(theMotion.Angle * (anAdvance / (2.0 * pi)))
+      || !std::isfinite(aScale * theEnvelope.width) || !std::isfinite(aShift.X())
+      || !std::isfinite(aShift.Y()) || !std::isfinite(aShift.Z())
+      || (std::abs(aScale - 1.0) <= Precision::Confusion()
+          && anOrigin.IsEqual(gp::Origin(), Precision::Confusion())))
+  {
+    return aTrim(theEnvelope, theSource, theMotion);
+  }
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+
+  gp_Trsf aToWorking;
+  aToWorking.SetScale(gp::Origin(), aScale);
+  aToWorking.SetTranslationPart(aShift);
+  const gp_Pnt aWorkingBase = theEnvelope.base.Transformed(aToWorking);
+  if (!std::isfinite(aWorkingBase.X()) || !std::isfinite(aWorkingBase.Y())
+      || !std::isfinite(aWorkingBase.Z()))
+  {
+    return aTrim(theEnvelope, theSource, theMotion);
+  }
+  const TopoDS_Solid aWorkingSource =
+    TopoDS::Solid(BRepBuilderAPI_Transform(theSource, aToWorking).Shape());
+  const BRepSolidSweep_Sweep::ScrewMotion aWorkingMotion{
+    gp_Ax1(gp::Origin(), theMotion.Axis.Direction()),
+    theMotion.Angle,
+    anAdvance,
+    aTolerance};
+  const auto aBody = readBody(aWorkingSource, aWorkingMotion);
+  if (!aBody)
+  {
+    return aTrim(theEnvelope, theSource, theMotion);
+  }
+  // The transform preserves the face order used by the branch masks.
+  ScrewEnvelope      aWorkingEnvelope(*aBody, aWorkingMotion);
+  const TopoDS_Solid aWorkingResult = aTrim(aWorkingEnvelope, aWorkingSource, aWorkingMotion);
+  if (aWorkingResult.IsNull() || theRange.UserBreak())
+  {
+    return {};
+  }
+  const TopoDS_Solid aResult =
+    TopoDS::Solid(BRepBuilderAPI_Transform(aWorkingResult, aToWorking.Inverted()).Shape());
+  if (!BRepCheck_Analyzer(aResult).IsValid())
+  {
+    throw Standard_ConstructionError("Scaled screw envelope did not produce a valid solid");
+  }
+  return theRange.More() ? aResult : TopoDS_Solid();
+}
+} // namespace
 
 TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid& theSolid, const ScrewMotion& theMotion)
 {
@@ -95,6 +194,19 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
   {
     IntersectingScrewEnvelope aTrimmed(*aBody, theMotion);
     return aTrimmed.buildTrimmed(theSolid, theMotion.SurfaceTolerance, theRange);
+  }
+  std::vector<ScrewEnvelope::HiddenBranches> aHidden;
+  bool                                       hasHiddenBranches = false;
+  for (int aPart = 0; aPart < int(anEnvelope.bands.size()); ++aPart)
+  {
+    const auto aBranches = anEnvelope.HiddenCylinderBranches(aPart);
+    aHidden.push_back(aBranches);
+    hasHiddenBranches = hasHiddenBranches || aBranches[0] || aBranches[1];
+  }
+  if (hasHiddenBranches)
+  {
+    anEnvelope.CheckUntrimmedMotion();
+    return buildBuriedBranchEnvelope(anEnvelope, theSolid, theMotion, aHidden, theRange);
   }
   return anEnvelope.build(theMotion.SurfaceTolerance, theRange);
 }

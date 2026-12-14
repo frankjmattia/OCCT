@@ -68,6 +68,55 @@ double solidVolume(const TopoDS_Shape& theShape)
   return aProperties.Mass();
 }
 
+TopoDS_Solid makeRoundedCylinder(const gp_Ax2& theFrame,
+                                 double        theCrestRadius,
+                                 double        theWidth,
+                                 double        theCorner)
+{
+  const double aPi     = std::acos(-1.0);
+  const double aRadius = theCrestRadius - theCorner;
+  const gp_Vec anAxis(theFrame.Direction());
+  const auto aLocation = [&](double theZ) { return theFrame.Location().Translated(theZ * anAxis); };
+  const auto anAxes    = [&](double theZ) {
+    return gp_Ax3(aLocation(theZ), theFrame.Direction(), theFrame.XDirection());
+  };
+
+  BRepBuilderAPI_Sewing aSewing(1.0e-6);
+  aSewing.Add(BRepBuilderAPI_MakeFace(gp_Torus(anAxes(theCorner), aRadius, theCorner),
+                                      0.0,
+                                      2.0 * aPi,
+                                      -0.5 * aPi,
+                                      0.0)
+                .Face());
+  aSewing.Add(BRepBuilderAPI_MakeFace(gp_Torus(anAxes(theWidth - theCorner), aRadius, theCorner),
+                                      0.0,
+                                      2.0 * aPi,
+                                      0.0,
+                                      0.5 * aPi)
+                .Face());
+  const double      aLength = theWidth - 2.0 * theCorner;
+  const gp_Cylinder aCylinder(anAxes(theCorner), theCrestRadius);
+  aSewing.Add(BRepBuilderAPI_MakeFace(aCylinder, 0.0, 2.0 * aPi, 0.0, aLength).Face());
+
+  const auto addCap = [&](double theZ, double theRadius) {
+    const gp_Ax2            aFrame(aLocation(theZ), theFrame.Direction(), theFrame.XDirection());
+    BRepBuilderAPI_MakeEdge anEdge(gp_Circ(aFrame, theRadius));
+    BRepBuilderAPI_MakeWire aWire(anEdge.Edge());
+    aSewing.Add(BRepBuilderAPI_MakeFace(aWire.Wire()).Face());
+  };
+  addCap(0.0, aRadius);
+  addCap(theWidth, aRadius);
+
+  aSewing.Perform();
+  const TopoDS_Shape& aShell = aSewing.SewedShape();
+  if (aShell.IsNull() || aShell.ShapeType() != TopAbs_SHELL || aSewing.NbFreeEdges() != 0)
+    return {};
+  TopoDS_Solid aResult = BRepBuilderAPI_MakeSolid(TopoDS::Shell(aShell)).Solid();
+  if (!BRepLib::OrientClosedSolid(aResult) || !BRepCheck_Analyzer(aResult).IsValid())
+    return {};
+  return aResult;
+}
+
 } // namespace
 
 TEST(BRepOffsetAPI_SolidSweepContactTest, RejectsInvalidRigidMotion)
@@ -232,4 +281,174 @@ TEST(BRepOffsetAPI_SolidSweepContactTest, RevolvingAndRigidMotionAgree)
     aRigidClassifier.Perform(aProbe, 1.0e-7);
     EXPECT_EQ(aRevolvingClassifier.State(), aRigidClassifier.State());
   }
+}
+
+namespace
+{
+void checkSweepSelfInterference(const TopoDS_Solid& theSweep)
+{
+  NCollection_List<TopoDS_Shape> anArguments;
+  anArguments.Append(theSweep);
+  BOPAlgo_CheckerSI aChecker;
+  aChecker.SetArguments(anArguments);
+  aChecker.SetNonDestructive(true);
+  aChecker.SetLevelOfCheck(5);
+  aChecker.Perform();
+  ASSERT_FALSE(aChecker.HasErrors());
+  ASSERT_NE(aChecker.PDS(), nullptr);
+  const BOPDS_DS& aData = aChecker.DS();
+  for (const BOPDS_Pair& aPair : aData.Interferences())
+  {
+    int aFirst, aSecond;
+    aPair.Indices(aFirst, aSecond);
+    EXPECT_TRUE(aData.IsNewShape(aFirst) || aData.IsNewShape(aSecond))
+      << "Interference between sweep subshapes " << aFirst << " and " << aSecond;
+  }
+}
+
+void checkRoundedCut(double        theScale,
+                     double        theBoxY,
+                     bool          theRepeat,
+                     const gp_Vec& theOffset = gp_Vec())
+{
+  const double aPi = std::acos(-1.0);
+  const gp_Ax2 aFrame(gp_Pnt(0.0, theScale, 0.0).Translated(theOffset), gp::DZ(), gp::DX());
+  const auto   aBody = makeRoundedCylinder(aFrame, 0.5 * theScale, 0.4 * theScale, 0.05 * theScale);
+  ASSERT_FALSE(aBody.IsNull());
+  ASSERT_TRUE(BRepCheck_Analyzer(aBody).IsValid());
+
+  const BRepOffsetAPI_MakeSolidSweep::ScrewMotion aMotion{
+    gp_Ax1(gp::Origin().Translated(theOffset), gp::DX()),
+    aPi / 6.0,
+    4.0 * theScale,
+    1.0e-4 * theScale};
+  const TopoDS_Solid aSweep = BRepOffsetAPI_MakeSolidSweep::Sweep(aBody, aMotion);
+  ASSERT_FALSE(aSweep.IsNull());
+  ASSERT_TRUE(BRepCheck_Analyzer(aSweep).IsValid());
+  ASSERT_TRUE(BRepCheck_Analyzer(aBody).IsValid());
+  checkSweepSelfInterference(aSweep);
+  const TopoDS_Solid aBox =
+    BRepPrimAPI_MakeBox(
+      gp_Pnt(-0.2 * theScale, theBoxY * theScale, -0.1 * theScale).Translated(theOffset),
+      0.8 * theScale,
+      0.7 * theScale,
+      1.2 * theScale)
+      .Solid();
+
+  double    aRetainedVolume = 0.0;
+  const int aRuns           = theRepeat ? 3 : 1;
+  for (int aRun = 0; aRun < aRuns; ++aRun)
+  {
+    SCOPED_TRACE(aRun);
+    NCollection_List<TopoDS_Shape> anArguments, aTools;
+    anArguments.Append(aBox);
+    aTools.Append(aSweep);
+    BRepAlgoAPI_Cut aCut;
+    aCut.SetArguments(anArguments);
+    aCut.SetTools(aTools);
+    aCut.SetNonDestructive(aRun < 2);
+    aCut.Build();
+    ASSERT_FALSE(aCut.HasErrors());
+    ASSERT_FALSE(aCut.Shape().IsNull());
+    ASSERT_TRUE(BRepCheck_Analyzer(aCut.Shape()).IsValid());
+    ASSERT_TRUE(BRepCheck_Analyzer(aBox).IsValid());
+    ASSERT_TRUE(BRepCheck_Analyzer(aSweep).IsValid());
+    ASSERT_TRUE(TopExp_Explorer(aCut.Shape(), TopAbs_SOLID).More());
+    if (aCut.Shape().ShapeType() == TopAbs_COMPOUND)
+    {
+      for (TopoDS_Iterator anIt(aCut.Shape()); anIt.More(); anIt.Next())
+      {
+        EXPECT_EQ(anIt.Value().ShapeType(), TopAbs_SOLID);
+      }
+    }
+    const double aVolume = solidVolume(aCut.Shape());
+    EXPECT_GT(aVolume, 0.0);
+    EXPECT_LT(aVolume, solidVolume(aBox));
+    if (aRun != 0)
+    {
+      EXPECT_NEAR(aVolume, aRetainedVolume, 1.0e-6 * theScale * theScale * theScale);
+      continue;
+    }
+    aRetainedVolume = aVolume;
+    BRepClass3d_SolidClassifier aClassifier(aCut.Shape());
+
+    // Classify away from the tolerance band using the analytic rounded
+    // profile in every sampled inverse screw placement.
+    constexpr int                     aStations = 512;
+    std::array<double, aStations + 1> aCos, aSin, anAdvance;
+    for (int i = 0; i <= aStations; ++i)
+    {
+      const double aPhase = aMotion.Angle * i / aStations;
+      aCos[i]             = std::cos(aPhase);
+      aSin[i]             = std::sin(aPhase);
+      anAdvance[i]        = 4.0 * aPhase / (2.0 * aPi);
+    }
+    int aMaterial = 0;
+    int aVoid     = 0;
+    for (double x : {-0.183, -0.124, -0.035, 0.062, 0.16, 0.25, 0.34, 0.43, 0.52, 0.586})
+    {
+      for (double aYFromBox : {0.025, 0.098, 0.203, 0.277, 0.384, 0.479, 0.582, 0.675})
+      {
+        const double y = theBoxY + aYFromBox;
+        for (double z : {-0.075,
+                         0.025,
+                         0.168,
+                         0.244,
+                         0.315,
+                         0.381,
+                         0.455,
+                         0.534,
+                         0.618,
+                         0.734,
+                         0.836,
+                         0.891,
+                         0.969,
+                         1.078})
+        {
+          double aClearance = 1.0;
+          for (int i = 0; i <= aStations; ++i)
+          {
+            const double aLocalY       = y * aCos[i] + z * aSin[i] - 1.0;
+            const double aLocalZ       = z * aCos[i] - y * aSin[i];
+            const double aRadial       = std::hypot(x - anAdvance[i], aLocalY);
+            const double aRadialOffset = std::max(0.0, aRadial - 0.45);
+            const double anAxialOffset = std::max({0.0, 0.05 - aLocalZ, aLocalZ - 0.35});
+            aClearance = std::min(aClearance, std::hypot(aRadialOffset, anAxialOffset) - 0.05);
+          }
+          if (std::abs(aClearance) < 0.004)
+          {
+            continue;
+          }
+
+          const bool hasMaterial = aClearance > 0.0;
+          aMaterial += hasMaterial ? 1 : 0;
+          aVoid += hasMaterial ? 0 : 1;
+          aClassifier.Perform(
+            gp_Pnt(x * theScale, y * theScale, z * theScale).Translated(theOffset),
+            1.0e-7);
+          EXPECT_EQ(aClassifier.State(), hasMaterial ? TopAbs_IN : TopAbs_OUT)
+            << x << ", " << y << ", " << z;
+        }
+      }
+    }
+    EXPECT_GT(aMaterial, 100);
+    EXPECT_GT(aVoid, 100);
+  }
+}
+} // namespace
+
+TEST(BRepOffsetAPI_SolidSweepContactTest, RoundedScrewCut)
+{
+  checkRoundedCut(1.0, 0.7, true);
+}
+
+TEST(BRepOffsetAPI_SolidSweepContactTest, RoundedScrewCutPerturbationAndScale)
+{
+  checkRoundedCut(1.0, 0.701, false);
+  checkRoundedCut(2.0, 0.7, false);
+}
+
+TEST(BRepOffsetAPI_SolidSweepContactTest, RoundedScrewCutTranslatedAndScaled)
+{
+  checkRoundedCut(1.7, 0.7, false, gp_Vec(0.2, -0.3, 0.4));
 }

@@ -39,12 +39,57 @@
 #include <cmath>
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <vector>
 #include <optional>
 #include <utility>
 
 namespace BRepSolidSweep
 {
+//! Check all coordinates before using a placement in rigid motion calculations.
+inline bool IsRigidPlacement(const gp_Trsf& thePlacement)
+{
+  constexpr double aTolerance = 64.0 * std::numeric_limits<double>::epsilon();
+  const double     aScale     = thePlacement.ScaleFactor();
+  if (!std::isfinite(aScale) || std::abs(aScale - 1.0) > aTolerance)
+  {
+    return false;
+  }
+
+  const gp_Mat aRotation = thePlacement.HVectorialPart();
+  for (int i = 1; i <= 3; ++i)
+  {
+    if (!std::isfinite(thePlacement.TranslationPart().Coord(i)))
+    {
+      return false;
+    }
+    for (int j = 1; j <= 3; ++j)
+    {
+      if (!std::isfinite(aRotation.Value(i, j)))
+      {
+        return false;
+      }
+    }
+  }
+
+  if (!(std::abs(aRotation.Determinant() - 1.0) <= aTolerance))
+  {
+    return false;
+  }
+  const gp_Mat aGram = aRotation.Transposed() * aRotation;
+  for (int i = 1; i <= 3; ++i)
+  {
+    for (int j = 1; j <= 3; ++j)
+    {
+      if (!(std::abs(aGram.Value(i, j) - (i == j ? 1.0 : 0.0)) <= aTolerance))
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 //! Principal rigid screw joining two placements. Angles are in [0, pi].
 //! For a zero-angle span, only Translation is defined geometrically.
 struct ScrewPlacementSpan
@@ -73,14 +118,19 @@ struct ScrewPlacementSpan
 
 inline ScrewPlacementSpan ScrewBetweenPlacements(const gp_Trsf& theStart, const gp_Trsf& theEnd)
 {
-  if (std::abs(theStart.ScaleFactor() - 1.0) > Precision::Confusion()
-      || std::abs(theEnd.ScaleFactor() - 1.0) > Precision::Confusion())
+  if (!IsRigidPlacement(theStart) || !IsRigidPlacement(theEnd))
+  {
     throw Standard_ConstructionError("Screw placements must be rigid and orientation-preserving");
+  }
 
   const gp_Trsf aRelative = theEnd * theStart.Inverted();
-  const gp_Vec  aTranslation(aRelative.TranslationPart());
-  gp_XYZ        anAxis;
-  double        anAngle;
+  if (!IsRigidPlacement(aRelative))
+  {
+    throw Standard_ConstructionError("Relative screw placement is not finite and rigid");
+  }
+  const gp_Vec aTranslation(aRelative.TranslationPart());
+  gp_XYZ       anAxis;
+  double       anAngle;
   if (!aRelative.GetRotation(anAxis, anAngle) || std::abs(anAngle) <= Precision::Angular())
     return {gp_Ax1(), 0.0, 0.0, aTranslation};
 

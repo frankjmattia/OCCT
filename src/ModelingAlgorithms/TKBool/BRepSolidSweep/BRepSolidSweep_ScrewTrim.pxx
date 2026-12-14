@@ -130,8 +130,6 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       return profile(part, reversed ? 1.0 - v : v).r
              - std::sqrt(std::max(0.0, local.SquareMagnitude() - z * z));
     };
-    double     maxResidual = 0.0, endU = 0.0;
-    int        matched = 0, planar = 0;
     const auto acceleration = [&](const gp_Pnt& point) {
       return vertical.Crossed(vertical.Crossed(gp_Vec(rotation.Location(), point))).Dot(axis);
     };
@@ -139,7 +137,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     const double end      = acceleration(first.Translated(chord));
     const double initialU = start / (start - end);
     if (initialU < 0.0 || initialU > 1.0)
-      throw Standard_Failure("Initial trim does not approach an interior chord point");
+      throw Standard_ConstructionError("Initial trim does not approach an interior chord point");
     boundary.emplace_back(initialU, 0.0);
     for (int step = 1; step <= 33; ++step)
     {
@@ -155,8 +153,6 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         const double r = (local - width * axis).Magnitude();
         if (r <= cap.r && step < 32)
         {
-          ++planar;
-          ++matched;
           boundary.emplace_back(planeU, t);
           continue;
         }
@@ -194,12 +190,10 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       }
       if (bestDistance > 1.0)
         continue;
-      ++matched;
-      maxResidual = std::max(maxResidual, std::abs(clearance(t, bestU)));
-      if (step == 32)
-        endU = bestU;
-      else
+      if (step != 32)
+      {
         boundary.emplace_back(bestU, t);
+      }
     }
     boundary.emplace_back(sharedU, lag);
     const double zFirst = gp_Vec(base, pose(first, rimLag)).Dot(axis);
@@ -384,7 +378,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       });
       BRepBuilderAPI_MakeFace face(patch, 0.0, 1.0, 0.0, angle, 1.0e-7);
       if (!face.IsDone() || !BRepCheck_Analyzer(face.Face()).IsValid())
-        throw Standard_Failure("Local cap trim produced an invalid face");
+        throw Standard_ConstructionError("Local cap trim produced an invalid face");
       addPatch(sewing, face.Face(), front ? "front chord" : "back chord", -1, 0, angle, 0);
     }
   }
@@ -573,7 +567,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             rim = a;
           }
       if (gap > Precision::Confusion())
-        throw Standard_Failure("Endpoint trim skipped a stationary face");
+        throw Standard_ConstructionError("Endpoint trim skipped a stationary face");
 
       const auto previous = boundary.back();
       gp_Pnt2d   uv((previous.X() + next.X()) * 0.5, (previous.Y() + next.Y()) * 0.5);
@@ -602,7 +596,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         uv.SetX(uv.X() - 2.0 * h * error.Crossed(dt) / determinant);
         uv.SetY(uv.Y() - 2.0 * h * du.Crossed(error) / determinant);
       }
-      throw Standard_Failure("Endpoint trim could not intersect stationary face seam");
+      throw Standard_ConstructionError("Endpoint trim could not intersect stationary face seam");
     };
     constexpr int timeSteps = 32, stations = 256;
     for (int step = 1; step <= timeSteps + 1; ++step)
@@ -653,7 +647,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       }
     }
     if (matched < timeSteps - 1 || std::min(previous, 1.0 - previous) > 0.1)
-      throw Standard_Failure("Could not follow the back trim to the end of the motion");
+      throw Standard_ConstructionError("Could not follow the back trim to the end of the motion");
     const double limit = previous < 0.5 ? 0.0 : 1.0;
     boundary.emplace_back(limit, atStart ? first : last);
     trace.supports.push_back(priorSupport);
@@ -684,7 +678,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
 
       GeomAPI_ProjectPointOnSurf project(p, stationary, 1e-9);
       if (!project.IsDone() || project.NbPoints() == 0)
-        throw Standard_Failure("Could not locate the stationary surface projection");
+        throw Standard_ConstructionError("Could not locate the stationary surface projection");
       double u, v;
       project.LowerDistanceParameters(u, v);
       gp_Pnt projected;
@@ -732,12 +726,12 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       Geom2dAPI_Interpolate fit(points, parameters, false, 1e-10);
       fit.Perform();
       if (!fit.IsDone())
-        throw Standard_Failure("Could not fit a stationary endpoint intersection");
+        throw Standard_ConstructionError("Could not fit a stationary endpoint intersection");
       if (stationary.IsNull())
         return fit.Curve();
 
       std::vector<gp_Pnt2d> refined;
-      double                worst = 0.0, worstTime = 0.0;
+      double                worst = 0.0;
       for (std::size_t i = 1; i < samples.size(); ++i)
       {
         refined.push_back(samples[i - 1]);
@@ -748,8 +742,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           const double residual = std::abs(distance(point));
           if (residual > worst)
           {
-            worst     = residual;
-            worstTime = t;
+            worst = residual;
           }
           if (residual > 0.2 * tolerance)
             refined.push_back(correct(gp_Pnt2d(point.X(), t)));
@@ -762,7 +755,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       refined.push_back(samples.back());
       samples = std::move(refined);
     }
-    throw Standard_Failure("Endpoint intersection missed the fit tolerance");
+    throw Standard_ConstructionError("Endpoint intersection missed the fit tolerance");
   }
 
   TopoDS_Solid checkBackTrim(const TopoDS_Solid& frontTrimmed,
@@ -770,7 +763,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
                              const TopoDS_Solid& body)
   {
     if (backJoins.size() != 1)
-      throw Standard_Failure("Expected one exposed lateral join near the back cap");
+      throw Standard_ConstructionError("Expected one exposed lateral join near the back cap");
     const auto& join   = backJoins.front();
     const auto  first  = BRep_Tool::Surface(join.first->face);
     const auto  second = BRep_Tool::Surface(join.second->face);
@@ -779,7 +772,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         return std::string_view(p.kind) == "back chord";
       });
     if (backChord == inputPatches.end())
-      throw Standard_Failure("Missing back cap chord");
+      throw Standard_ConstructionError("Missing back cap chord");
     const auto   buried = BRep_Tool::Surface(backChord->face);
     const double start = std::max(0.0, join.lag), end = std::min(angle, angle + join.lag);
     // Outside the common helical span, the competing pose is constrained by
@@ -818,7 +811,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       const auto   add     = [&](double u0, double u1, double v0, double v1) {
         BRepBuilderAPI_MakeFace trimmed(support, u0, u1, v0, v1, Precision::Confusion());
         if (!trimmed.IsDone())
-          throw Standard_Failure("Could not bound a back trim face");
+          throw Standard_ConstructionError("Could not bound a back trim face");
         sewing.Add(trimmed.Face());
         return trimmed.Face();
       };
@@ -851,8 +844,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             fitEndpointTrim(support, boundary, first, last, trimSurface, tolerance);
           const TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(fitted, support).Edge();
           if (!BRepLib::BuildCurve3d(edge, 0.1 * tolerance))
-            throw Standard_Failure("Could not build a 3D endpoint trim edge");
-          bool attached = false;
+            throw Standard_ConstructionError("Could not build a 3D endpoint trim edge");
           for (const auto& fixed : inputPatches)
           {
             const std::string_view kind         = fixed.kind;
@@ -935,7 +927,6 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
                                fixed.face,
                                std::max(residual, Precision::Confusion()));
             builder.Range(edge, fixed.face, from, to);
-            attached = true;
           }
           wire.Add(edge);
         };
@@ -958,7 +949,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         BRepBuilderAPI_MakeFace trimmed(support, wire.Wire(), true);
         if (!trimmed.IsDone() || !BRepLib::BuildCurves3d(trimmed.Face(), 1e-6)
             || !BRepCheck_Analyzer(trimmed.Face()).IsValid())
-          throw Standard_Failure("Could not build a finite-motion back trim face");
+          throw Standard_ConstructionError("Could not build a finite-motion back trim face");
         sewing.Add(trimmed.Face());
       };
       if (t0 > Precision::Confusion())
@@ -968,7 +959,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       (onFirst ? firstStrip : secondStrip) = add(low ? 0.0 : u, low ? u : 1.0, t0, t1);
     }
     if (firstStrip.IsNull() || secondStrip.IsNull())
-      throw Standard_Failure("Back trim support faces could not be recovered");
+      throw Standard_ConstructionError("Back trim support faces could not be recovered");
     sewing.Perform();
     const auto& a = sewing.IsModified(firstStrip) ? sewing.Modified(firstStrip) : firstStrip;
     const auto& b = sewing.IsModified(secondStrip) ? sewing.Modified(secondStrip) : secondStrip;
@@ -977,7 +968,8 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       for (TopExp_Explorer eb(b, TopAbs_EDGE); eb.More(); eb.Next())
         shared += ea.Current().IsSame(eb.Current());
     if (shared != 1)
-      throw Standard_Failure("The exposed lateral faces did not share their back trim edge");
+      throw Standard_ConstructionError(
+        "The exposed lateral faces did not share their back trim edge");
     TopoDS_Shape             shell = sewing.SewedShape();
     std::vector<TopoDS_Edge> freeEdges;
     const auto               hasOnlyLateralSupports = [](const EndpointTrace& trace) {
@@ -1114,7 +1106,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
                 const double               t = from + (to - from) * (i - 1) / (count - 1.0);
                 GeomAPI_ProjectPointOnSurf projection(curve->Value(t), surface, 1e-9);
                 if (!projection.IsDone() || projection.NbPoints() == 0)
-                  throw Standard_Failure("Could not project a closure sample");
+                  throw Standard_ConstructionError("Could not project a closure sample");
                 double u, v;
                 projection.LowerDistanceParameters(u, v);
                 if (i > 1 && surface->IsUPeriodic())
@@ -1149,7 +1141,8 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
                 fit = std::max(fit, projection.LowerDistance());
               }
               if (fit > tolerance * 0.5)
-                throw Standard_Failure("Could not project a closure edge to its endpoint face");
+                throw Standard_ConstructionError(
+                  "Could not project a closure edge to its endpoint face");
               Geom2dAPI_Interpolate fitCurve(points, parameters, false, 1e-10);
               fitCurve.Perform();
               uv = fitCurve.Curve();
@@ -1176,9 +1169,10 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             residual = std::max(residual, surface->Value(xy.X(), xy.Y()).Distance(curve->Value(t)));
           }
           if (residual > tolerance * 0.5)
-            throw Standard_Failure(("Closure pcurve residual " + std::to_string(residual) + " on "
-                                    + owner.kind + " anchors " + std::to_string(anchors.size()))
-                                     .c_str());
+            throw Standard_ConstructionError(("Closure pcurve residual " + std::to_string(residual)
+                                              + " on " + owner.kind + " anchors "
+                                              + std::to_string(anchors.size()))
+                                               .c_str());
           builder.UpdateEdge(edge,
                              uv,
                              surface,
@@ -1191,13 +1185,13 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         wire.Add(edge);
       }
       if (!wire.IsDone())
-        throw Standard_Failure("Could not build endpoint closure wire");
+        throw Standard_ConstructionError("Could not build endpoint closure wire");
       BRepBuilderAPI_MakeFace face(surface, wire.Wire(), true);
       if (!face.IsDone())
-        throw Standard_Failure("Endpoint closure face builder failed");
+        throw Standard_ConstructionError("Endpoint closure face builder failed");
       BRepLib::SameParameter(face.Face(), 0.1 * tolerance, true);
       if (!BRepCheck_Analyzer(face.Face()).IsValid())
-        throw Standard_Failure("Endpoint closure patch invalid");
+        throw Standard_ConstructionError("Endpoint closure patch invalid");
       target->Add(face.Face());
     };
     if (multiband)
@@ -1370,7 +1364,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     }
     const auto& finalSewing = multiband ? capClosure : completed;
     if (finalSewing.NbFreeEdges() != 0 || finalSewing.NbMultipleEdges() != 0)
-      throw Standard_Failure("Endpoint closure did not close the envelope");
+      throw Standard_ConstructionError("Endpoint closure did not close the envelope");
     TopoDS_Solid result;
     for (TopExp_Explorer ex(finalSewing.SewedShape(), TopAbs_SHELL); ex.More(); ex.Next())
     {
@@ -1380,7 +1374,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       GProp_GProps props;
       BRepGProp::VolumeProperties(solid, props);
       if (!oriented || !valid)
-        throw Standard_Failure("Endpoint closure produced an invalid shell");
+        throw Standard_ConstructionError("Endpoint closure produced an invalid shell");
       if (std::abs(props.Mass()) <= std::pow(Precision::Confusion(), 3))
       {
         int                     faces = 0;
@@ -1395,19 +1389,19 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
                   && (!current->Axis().Direction().IsParallel(plane->Axis().Direction(),
                                                               Precision::Angular())
                       || plane->Pln().Distance(current->Location()) > Precision::Confusion())))
-            throw Standard_Failure("Unexpected nonplanar zero-volume shell");
+            throw Standard_ConstructionError("Unexpected nonplanar zero-volume shell");
           plane = current;
         }
         if (faces != 2)
-          throw Standard_Failure("Unexpected zero-volume shell");
+          throw Standard_ConstructionError("Unexpected zero-volume shell");
         continue;
       }
       if (!result.IsNull())
-        throw Standard_Failure("Endpoint closure produced multiple volumetric shells");
+        throw Standard_ConstructionError("Endpoint closure produced multiple volumetric shells");
       result = solid;
     }
     if (result.IsNull())
-      throw Standard_Failure("No valid closed main shell");
+      throw Standard_ConstructionError("No valid closed main shell");
     return result;
   }
 
@@ -1426,7 +1420,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
   TopoDS_Solid sewFrontTrim(double tolerance)
   {
     if (capJoins.size() != 1 || capJoins.front().lag <= 0.0)
-      throw Standard_Failure("Expected one front cap/lateral join with positive lag");
+      throw Standard_ConstructionError("Expected one front cap/lateral join with positive lag");
     const auto&           join      = capJoins.front();
     const double          station   = 0.5 * (1.0 - std::cos(pi * join.lateralU));
     const bool            capAtLowU = profile(join.part, 0.0).z > profile(join.part, 1.0).z;
@@ -1456,7 +1450,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       const auto makePart = [&](double u0, double u1, double t0, double t1) {
         BRepBuilderAPI_MakeFace face(support, u0, u1, t0, t1, Precision::Confusion());
         if (!face.IsDone())
-          throw Standard_Failure("Could not build a bounded trim face");
+          throw Standard_ConstructionError("Could not build a bounded trim face");
         trimmed.Add(face.Face());
         trimInputs.emplace_back(face.Face(), cap ? "trimmed front chord" : "trimmed lateral");
         return face.Face();
@@ -1484,7 +1478,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             return p.Y() == splitTime;
           });
           if (split == boundary.begin() || split == boundary.end())
-            throw Standard_Failure("Cannot locate cap-rim trim vertex");
+            throw Standard_ConstructionError("Cannot locate cap-rim trim vertex");
           const int index = int(split - boundary.begin());
           addCurve(0, index);
           addCurve(index, int(boundary.size()) - 1);
@@ -1496,11 +1490,11 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         addSegment(last, first);
         addSegment(first, boundary.front());
         if (!wire.IsDone())
-          throw Standard_Failure("Transition trim wire did not close");
+          throw Standard_ConstructionError("Transition trim wire did not close");
         BRepBuilderAPI_MakeFace face(support, wire.Wire(), true);
         if (!face.IsDone() || !BRepLib::BuildCurves3d(face.Face(), 1e-6)
             || !BRepCheck_Analyzer(face.Face()).IsValid())
-          throw Standard_Failure("Could not build a wheel-pose transition trim face");
+          throw Standard_ConstructionError("Could not build a wheel-pose transition trim face");
         trimmed.Add(face.Face());
         trimInputs.emplace_back(face.Face(), label);
       };
@@ -1508,7 +1502,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       {
         capSupport = support;
         if (join.initialBoundary.size() != 35)
-          throw Standard_Failure("Initial wheel trim curve is incomplete");
+          throw Standard_ConstructionError("Initial wheel trim curve is incomplete");
         addTransition(join.initialBoundary, 1.0, "initial-wheel front chord", join.rimLag);
         capStrip = makePart(join.capU, 1.0, join.lag, angle);
       }
@@ -1519,21 +1513,21 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         lateralStrip =
           makePart(capAtLowU ? lateralU : 0.0, capAtLowU ? 1.0 : lateralU, 0.0, angle - join.lag);
         if (join.finalBoundary.size() != 33)
-          throw Standard_Failure("Final wheel trim curve is incomplete");
+          throw Standard_ConstructionError("Final wheel trim curve is incomplete");
         auto boundary = join.finalBoundary;
         for (auto& sample : boundary)
         {
           const double profileStation = 0.5 * (1.0 - std::cos(pi * sample.X()));
           const double interval       = (profileStation - patch.first) / (patch.last - patch.first);
           if (interval < 0.0 || interval > 1.0)
-            throw Standard_Failure("Final wheel trim crosses a lateral patch boundary");
+            throw Standard_ConstructionError("Final wheel trim crosses a lateral patch boundary");
           sample.SetX(std::acos(1.0 - 2.0 * interval) / pi);
         }
         addTransition(boundary, capAtLowU ? 1.0 : 0.0, "final-wheel lateral");
       }
     }
     if (capStrip.IsNull() || lateralStrip.IsNull())
-      throw Standard_Failure("Missing a support face for the front cap trim");
+      throw Standard_ConstructionError("Missing a support face for the front cap trim");
     for (int i = 0; i <= 128; ++i)
     {
       const double t = (angle - join.lag) * i / 128.0;
@@ -1551,7 +1545,8 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         if (first.Current().IsSame(last.Current()))
           ++shared;
     if (shared != 1 || maxGap > tolerance)
-      throw Standard_Failure("Front cap and lateral faces did not share the helical trim edge");
+      throw Standard_ConstructionError(
+        "Front cap and lateral faces did not share the helical trim edge");
     const auto&                             shell = trimmed.SewedShape();
     std::array<std::vector<TopoDS_Edge>, 2> endpointLoops;
     TopoDS_Edge                             oldStartCap, oldStartBand, newStartCap, newStartBand;
@@ -1681,19 +1676,19 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             const auto projected =
               GeomProjLib::ProjectOnPlane(curve, planeSurface, plane.Axis().Direction(), true);
             if (projected.IsNull())
-              throw Standard_Failure("Final cap trim could not be projected");
+              throw Standard_ConstructionError("Final cap trim could not be projected");
             wire.Add(BRepBuilderAPI_MakeEdge(projected, first, last).Edge());
           }
           if (!wire.IsDone())
-            throw Standard_Failure("Final cap trim wire did not close");
+            throw Standard_ConstructionError("Final cap trim wire did not close");
           BRepBuilderAPI_MakeFace region(plane, wire.Wire(), true);
           if (!region.IsDone() || !BRepCheck_Analyzer(region.Face()).IsValid())
-            throw Standard_Failure("Final cap trim region is invalid");
+            throw Standard_ConstructionError("Final cap trim region is invalid");
           const auto& oldEnd =
             trimmed.IsModified(cap->face) ? trimmed.Modified(cap->face) : cap->face;
           BRepAlgoAPI_Cut subtract(oldEnd, region.Face());
           if (subtract.HasErrors() || subtract.Shape().IsNull())
-            throw Standard_Failure("Final cap trim subtraction failed");
+            throw Standard_ConstructionError("Final cap trim subtraction failed");
           oldEndCap    = oldEnd;
           endCapResult = subtract.Shape();
         }
@@ -1701,7 +1696,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     }
     if (startCap.IsNull() || startBand.IsNull() || oldStartCap.IsNull() || oldStartBand.IsNull()
         || newStartCap.IsNull() || newStartBand.IsNull() || oldEndCap.IsNull())
-      throw Standard_Failure("Could not identify both start rim trim loops");
+      throw Standard_ConstructionError("Could not identify both start rim trim loops");
     const auto commonPoint = [](const TopoDS_Edge& a, const TopoDS_Edge& b) {
       double     a0, a1, b0, b1;
       const auto ca = BRep_Tool::Curve(a, a0, a1), cb = BRep_Tool::Curve(b, b0, b1);
@@ -1715,7 +1710,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             distance = result.SquareDistance(cb->Value(v));
           }
       if (distance > 1e-10)
-        throw Standard_Failure("Start trim curves do not meet at the rim");
+        throw Standard_ConstructionError("Start trim curves do not meet at the rim");
       return result;
     };
     const auto oldRim = commonPoint(oldStartCap, oldStartBand);
@@ -1758,7 +1753,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             GeomAPI_ProjectPointOnSurf
               project(curve->Value(t), support, u0 - 0.01, u1 + 0.01, v0 - 0.01, v1 + 0.01, 1e-9);
             if (!project.NbPoints())
-              throw Standard_Failure("Cannot project a rounded-rim trim sample");
+              throw Standard_ConstructionError("Cannot project a rounded-rim trim sample");
             double u, v;
             project.LowerDistanceParameters(u, v);
             points->SetValue(i, gp_Pnt2d(u, v));
@@ -1771,7 +1766,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         }
         if (fitTolerance > 1e-5)
         {
-          throw Standard_Failure("Start rim trim could not be projected");
+          throw Standard_ConstructionError("Start rim trim could not be projected");
         }
         const auto projectedEdge = BRepBuilderAPI_MakeEdge(projected, support, first, last).Edge();
         BRep_Builder builder;
@@ -1780,18 +1775,19 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           builder.UpdateVertex(TopoDS::Vertex(vertices.Current()), tolerance * 0.1);
         wire.Add(projectedEdge);
         if (!wire.IsDone())
-          throw Standard_Failure("Projected start trim edge did not join");
+          throw Standard_ConstructionError("Projected start trim edge did not join");
       }
       if (!wire.IsDone())
-        throw Standard_Failure("Start cap or rounded-band trim loop did not close");
+        throw Standard_ConstructionError("Start cap or rounded-band trim loop did not close");
       BRepBuilderAPI_MakeFace region(support, wire.Wire(), true);
       if (!region.IsDone() || !BRepLib::BuildCurves3d(region.Face(), 1e-6))
-        throw Standard_Failure("Start cap or rounded-band cutter could not build 3D curves");
+        throw Standard_ConstructionError(
+          "Start cap or rounded-band cutter could not build 3D curves");
       if (!BRepCheck_Analyzer(region.Face()).IsValid())
-        throw Standard_Failure("Start cap or rounded-band cutter is invalid");
+        throw Standard_ConstructionError("Start cap or rounded-band cutter is invalid");
       BRepAlgoAPI_Cut cut(face, region.Face());
       if (cut.HasErrors() || cut.Shape().IsNull())
-        throw Standard_Failure("Start cap or rounded-band subtraction failed");
+        throw Standard_ConstructionError("Start cap or rounded-band subtraction failed");
       return cut.Shape();
     };
     const auto            capResult  = subtractStart(startCap, oldStartCap, newStartCap);
@@ -1814,7 +1810,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       if (valid)
         return solid;
     }
-    throw Standard_Failure("Front cap trim did not close as a valid solid");
+    throw Standard_ConstructionError("Front cap trim did not close as a valid solid");
   }
 
   void addInterval(BRepBuilderAPI_Sewing& sewing,
@@ -1837,7 +1833,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       });
       BRepBuilderAPI_MakeFace face(patch, 1.0e-7);
       if (!face.IsDone() || !BRepCheck_Analyzer(face.Face()).IsValid())
-        throw Standard_Failure("Could not build a valid wheel envelope patch");
+        throw Standard_ConstructionError("Could not build a valid wheel envelope patch");
       addPatch(sewing, face.Face(), "lateral contact", part, a, b, branch);
       ++count;
       for (int i = 0; i < 3 * profileIntervals; ++i)
@@ -1845,8 +1841,13 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         const double u = (i + 0.5) / (3.0 * profileIntervals);
         for (int j = 0; j < timeIntervals; ++j)
         {
-          const double t = angle * (j + 0.5) / timeIntervals;
-          worst          = std::max(worst, pose(pointAt(u), t).Distance(patch->Value(u, t)));
+          const double t       = angle * (j + 0.5) / timeIntervals;
+          const double anError = pose(pointAt(u), t).Distance(patch->Value(u, t));
+          if (!std::isfinite(anError))
+          {
+            throw Standard_ConstructionError("Non-finite screw envelope fit residual");
+          }
+          worst = std::max(worst, anError);
         }
       }
     }
@@ -1865,22 +1866,21 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       addPatch(sewing, TopoDS::Face(collector.Input(i)), "endpoint band", part, a, b, last);
   }
 
-  TopoDS_Solid buildTrimmed(const TopoDS_Solid& body, double tolerance)
+  TopoDS_Solid buildTrimmed(const TopoDS_Solid&          body,
+                            double                       tolerance,
+                            const Message_ProgressRange& theRange)
   {
-    validateMeridian();
+    Message_ProgressScope aProgress(theRange, "Trim screw envelope", int(bands.size()) + 3);
     BRepBuilderAPI_Sewing sewing(0.8 * tolerance);
     int                   count = 0;
     double                worst = 0.0;
     for (int part = 0; part < static_cast<int>(bands.size()); ++part)
     {
-      std::vector<double> boundaries{0.0};
-      for (int i = 1; i <= 128; ++i)
+      if (!aProgress.More())
       {
-        const double a = (i - 1) / 128.0, b = i / 128.0;
-        if ((discriminant(part, a) >= 0.0) != (discriminant(part, b) >= 0.0))
-          boundaries.push_back(root(part, a, b));
+        return {};
       }
-      boundaries.push_back(1.0);
+      const std::vector<double> boundaries = ContactBoundaries(part);
       for (std::size_t i = 1; i < boundaries.size(); ++i)
       {
         const double a = boundaries[i - 1], b = boundaries[i], mid = 0.5 * (a + b);
@@ -1895,6 +1895,11 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           addEndpointPatch(sewing, part, a, b, equation(profile(part, mid)).c > 0.0, false);
         }
       }
+      aProgress.Next();
+    }
+    if (!aProgress.More())
+    {
+      return {};
     }
     if (count == 0 || worst > tolerance)
     {
@@ -1904,7 +1909,18 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     addCap(sewing, false);
     addCap(sewing, true);
     findBackTrimJoins(body);
-    auto frontTrimmed = sewFrontTrim(tolerance);
-    return checkBackTrim(frontTrimmed, tolerance, body);
+    aProgress.Next();
+    if (!aProgress.More())
+    {
+      return {};
+    }
+    const TopoDS_Solid aFrontTrimmed = sewFrontTrim(tolerance);
+    aProgress.Next();
+    if (!aProgress.More())
+    {
+      return {};
+    }
+    const TopoDS_Solid aResult = checkBackTrim(aFrontTrimmed, tolerance, body);
+    return aProgress.More() ? aResult : TopoDS_Solid();
   }
 };

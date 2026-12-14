@@ -1,6 +1,7 @@
 // Created for Open CASCADE Technology.
 // SPDX-License-Identifier: LGPL-2.1-only WITH OCCT-exception-1.0
 
+#include "../BRepSolidSweep/BRepSolidSweep_MovingRibbons.hxx"
 #include "../BRepSolidSweep/BRepSolidSweep_OrbitIntervals.hxx"
 #include "../BRepSolidSweep/BRepSolidSweep_RevolvingMotion.hxx"
 
@@ -10,6 +11,7 @@
 #include <BRepCheck_Analyzer.hxx>
 #include <gp_Torus.hxx>
 #include <gp_Cylinder.hxx>
+#include <GC_MakeSegment.hxx>
 #include <Geom_Circle.hxx>
 #include <Geom_TrimmedCurve.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -17,6 +19,8 @@
 #include <TopoDS.hxx>
 #include <TopExp_Explorer.hxx>
 #include <gtest/gtest.h>
+
+#include <limits>
 
 TEST(BRepSolidSweep_OrbitIntervalsTest, OverlapRetainsExteriorSources)
 {
@@ -466,4 +470,110 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, TranslationFindsNarrowTorusContactAtTrim
       const double v      = std::atan2(aPoint.Z(), std::hypot(aPoint.X(), aPoint.Y()) - aMajor);
       EXPECT_NEAR(std::cos(u) * std::cos(v) + 0.017 * std::sin(v), 0.0, 1e-4);
     }
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, RejectsNonRigidScrewPlacements)
+{
+  const gp_Trsf anIdentity;
+  gp_Trsf       aPlacement;
+  aPlacement.SetScale(gp_Pnt(), 1.001);
+  EXPECT_THROW(BRepSolidSweep::ScrewBetweenPlacements(anIdentity, aPlacement),
+               Standard_ConstructionError);
+  aPlacement.SetMirror(gp_Pnt());
+  EXPECT_THROW(BRepSolidSweep::ScrewBetweenPlacements(aPlacement, anIdentity),
+               Standard_ConstructionError);
+  aPlacement.SetRotation(gp::OX(), std::numeric_limits<double>::quiet_NaN());
+  EXPECT_THROW(BRepSolidSweep::ScrewBetweenPlacements(anIdentity, aPlacement),
+               Standard_ConstructionError);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, RejectsInvalidRevolvingMotion)
+{
+  const double aNaN       = std::numeric_limits<double>::quiet_NaN();
+  const double anInfinity = std::numeric_limits<double>::infinity();
+  EXPECT_THROW(
+    BRepSolidSweep::RevolvingMotion(gp_Ax1(gp_Pnt(aNaN, 0.0, 0.0), gp::DZ()), gp_Vec(), 1.0, 0.0),
+    Standard_ConstructionError);
+  EXPECT_THROW(BRepSolidSweep::RevolvingMotion(gp::OZ(), gp_Vec(0.0, anInfinity, 0.0), 1.0, 0.0),
+               Standard_ConstructionError);
+  const BRepSolidSweep::RevolvingMotion aMotion(gp::OZ(), gp_Vec(1.0, 0.0, 0.0), 2.0, -0.5);
+  EXPECT_THROW(aMotion.Placement(2.0), Standard_ConstructionError);
+  EXPECT_THROW(aMotion.Placement(aNaN), Standard_ConstructionError);
+  const BRepSolidSweep::RevolvingMotion aFastMotion(gp::OZ(),
+                                                    gp_Vec(),
+                                                    std::numeric_limits<double>::max(),
+                                                    0.0);
+  EXPECT_THROW(aFastMotion.Placement(2.0), Standard_ConstructionError);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, InverseTrajectoryRefinesPeriodicAlias)
+{
+  const double aTurn    = 2.0 * std::acos(-1.0);
+  const auto   aPointAt = [=](double theTime) {
+    return gp_Pnt(1.0, 0.0, 0.0).Rotated(gp::OZ(), 8.0 * aTurn * theTime);
+  };
+  // Every sample of the initial eight-interval interpolant is identical.
+  for (int i = 0; i <= 8; ++i)
+  {
+    EXPECT_LT(aPointAt(i / 8.0).Distance(aPointAt(0.0)), 1.0e-12);
+  }
+  constexpr double aTolerance = 1.0e-2;
+  const auto       aCurve     = BRepSolidSweep::FitInverseTrajectory(aPointAt, aTolerance);
+  ASSERT_FALSE(aCurve.IsNull());
+  for (int i = 0; i <= 512; ++i)
+  {
+    const double aTime = i / 512.0;
+    EXPECT_LE(aCurve->Value(aTime).Distance(aPointAt(aTime)), aTolerance);
+  }
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, InverseTrajectoryRejectsUnresolvedPeriodicAlias)
+{
+  const double aTurn    = 2.0 * std::acos(-1.0);
+  const auto   aPointAt = [=](double theTime) {
+    return gp_Pnt(1.0, 0.0, 0.0).Rotated(gp::OZ(), 512.0 * aTurn * theTime);
+  };
+  EXPECT_THROW(BRepSolidSweep::FitInverseTrajectory(aPointAt, 1.0e-5), Standard_ConstructionError);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, InverseTrajectoryFindsVisitBetweenPoses)
+{
+  const auto aBox     = BRepPrimAPI_MakeBox(gp_Pnt(0.5008, 0.0, 0.0), 0.0002, 1.0, 1.0).Solid();
+  const auto aPointAt = [](double theTime) { return gp_Pnt(theTime, 0.5, 0.5); };
+  BRepClass3d_SolidClassifier aClassifier(aBox);
+  for (int i = 0; i <= 256; ++i)
+  {
+    aClassifier.Perform(aPointAt(i / 256.0), Precision::Confusion());
+    ASSERT_EQ(aClassifier.State(), TopAbs_OUT);
+  }
+
+  const auto aCurve = BRepSolidSweep::FitInverseTrajectory(aPointAt, 1.0e-6);
+  ASSERT_FALSE(aCurve.IsNull());
+  const occ::handle<GeomAdaptor_Curve> anAdaptor = new GeomAdaptor_Curve(aCurve);
+  IntCurvesFace_ShapeIntersector       anIntersector;
+  anIntersector.Load(aBox, Precision::Confusion());
+  anIntersector.Perform(anAdaptor, 0.0, 1.0);
+  ASSERT_TRUE(anIntersector.IsDone());
+  ASSERT_EQ(anIntersector.NbPnt(), 2);
+  const double aMiddle = 0.5 * (anIntersector.WParameter(1) + anIntersector.WParameter(2));
+  EXPECT_NEAR(aMiddle, 0.5009, 1.0e-7);
+  aClassifier.Perform(aPointAt(aMiddle), Precision::Confusion());
+  EXPECT_EQ(aClassifier.State(), TopAbs_IN);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, RibbonFitRejectsSeparatedJunctions)
+{
+  const auto aGenerators = [](double theTime) {
+    const gp_Vec aShift(0.0, 0.0, theTime);
+    const gp_Pnt aFirst  = gp_Pnt(0.0, 0.0, 0.0).Translated(aShift);
+    const gp_Pnt aSecond = gp_Pnt(1.0, 0.0, 0.0).Translated(aShift);
+    const gp_Pnt aThird  = gp_Pnt(0.0, 1.0, 0.0).Translated(aShift);
+    const auto   aBranch = theTime < 0.75 ? GC_MakeSegment(aSecond, aThird).Value()
+                                          : GC_MakeSegment(aThird, aSecond).Value();
+    return std::vector<BRepSolidSweep::MovingGenerator>{
+      {GC_MakeSegment(aFirst, aSecond).Value(), 0, 1},
+      {aBranch, 1, 2},
+      {GC_MakeSegment(aThird, aFirst).Value(), 2, 0}};
+  };
+  EXPECT_THROW(BRepSolidSweep::FitMovingRibbons(aGenerators, 1.0e-5), Standard_ConstructionError);
 }

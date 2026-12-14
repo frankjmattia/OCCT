@@ -40,29 +40,48 @@ public:
         myRateDenominatorSlope(theRateDenominatorSlope)
   {
     if (!std::isfinite(myInitialRate) || !std::isfinite(myRateDenominatorSlope)
-        || !std::isfinite(myDrift.SquareMagnitude()))
+        || !isFinite(myAxis.Location().XYZ()) || !isFinite(myAxis.Direction().XYZ())
+        || !isFinite(myDrift.XYZ()))
+    {
       throw Standard_ConstructionError("Non-finite revolving motion");
+    }
   }
 
   double Phase(double theStation) const
   {
     const double aRelativeChange = checkedRelativeChange(theStation);
-    if (aRelativeChange == 0.0)
-      return myInitialRate * theStation;
-    return myInitialRate * theStation * (std::log1p(aRelativeChange) / aRelativeChange);
+    const double aStationFactor  = aRelativeChange == 0.0
+                                     ? theStation
+                                     : theStation * (std::log1p(aRelativeChange) / aRelativeChange);
+    const double aPhase          = myInitialRate * aStationFactor;
+    if (!std::isfinite(aPhase))
+    {
+      throw Standard_ConstructionError("Non-finite revolving phase");
+    }
+    return aPhase;
   }
 
   double AngularRate(double theStation) const
   {
-    return myInitialRate / (1.0 + checkedRelativeChange(theStation));
+    const double aRate = myInitialRate / (1.0 + checkedRelativeChange(theStation));
+    if (!std::isfinite(aRate))
+    {
+      throw Standard_ConstructionError("Non-finite revolving angular rate");
+    }
+    return aRate;
   }
 
   gp_Trsf Placement(double theStation) const
   {
     gp_Trsf aRotation, aTranslation;
     aRotation.SetRotation(myAxis, Phase(theStation));
-    aTranslation.SetTranslation(theStation * myDrift);
-    return aRotation * aTranslation;
+    aTranslation.SetTranslation(driftAt(theStation));
+    const gp_Trsf aPlacement = aRotation * aTranslation;
+    if (!isFinite(aPlacement.TranslationPart()))
+    {
+      throw Standard_ConstructionError("Non-finite revolving placement");
+    }
+    return aPlacement;
   }
 
   //! The angular and linear terms of the instantaneous velocity field.
@@ -81,9 +100,12 @@ public:
 
   VelocityField Velocity(double theStation) const
   {
-    return {myAxis.Location(),
-            AngularRate(theStation) * gp_Vec(myAxis.Direction()),
-            myDrift.Rotated(myAxis, Phase(theStation))};
+    const gp_Vec aLinear = myDrift.Rotated(myAxis, Phase(theStation));
+    if (!isFinite(aLinear.XYZ()))
+    {
+      throw Standard_ConstructionError("Non-finite revolving velocity");
+    }
+    return {myAxis.Location(), AngularRate(theStation) * gp_Vec(myAxis.Direction()), aLinear};
   }
 
   struct ReferenceScrew
@@ -95,9 +117,12 @@ public:
   //! Velocity of the moving solid pulled back into its initial frame.
   VelocityField ReferenceVelocity(double theStation) const
   {
-    return {myAxis.Location().Translated(-theStation * myDrift),
-            AngularRate(theStation) * gp_Vec(myAxis.Direction()),
-            myDrift};
+    const gp_Pnt aCenter = myAxis.Location().Translated(-driftAt(theStation));
+    if (!isFinite(aCenter.XYZ()))
+    {
+      throw Standard_ConstructionError("Non-finite reference axis location");
+    }
+    return {aCenter, AngularRate(theStation) * gp_Vec(myAxis.Direction()), myDrift};
   }
 
   //! Instantaneous screw in the initial frame, with a positive angular
@@ -116,6 +141,22 @@ public:
   }
 
 private:
+  static bool isFinite(const gp_XYZ& theCoordinates)
+  {
+    return std::isfinite(theCoordinates.X()) && std::isfinite(theCoordinates.Y())
+           && std::isfinite(theCoordinates.Z());
+  }
+
+  gp_Vec driftAt(double theStation) const
+  {
+    const gp_Vec aDrift = theStation * myDrift;
+    if (!isFinite(aDrift.XYZ()))
+    {
+      throw Standard_ConstructionError("Non-finite revolving translation");
+    }
+    return aDrift;
+  }
+
   double checkedRelativeChange(double theStation) const
   {
     const double aRelativeChange = myRateDenominatorSlope * theStation;

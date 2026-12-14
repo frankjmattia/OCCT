@@ -21,12 +21,22 @@
 #include <NCollection_HArray1.hxx>
 #include <Standard_ConstructionError.hxx>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <vector>
 
 namespace BRepSolidSweep
 {
+//! Include off-grid probes so periodic motion sampled on a dyadic grid can
+//! still be distinguished from a stationary or slowly moving trajectory.
+constexpr std::array<double, 5> MovingProbeFractions{0.21132486540518713,
+                                                     0.25,
+                                                     0.5,
+                                                     0.75,
+                                                     0.78867513459481287};
+
 //! A contact curve at one station, with consistently ordered ends.
 //! Equal junction indices mark ends that must follow the same trajectory.
 struct MovingGenerator
@@ -54,6 +64,64 @@ inline occ::handle<Geom_BSplineCurve> InterpolateRibbonCurve(
   if (!anInterpolation.IsDone())
     throw Standard_ConstructionError("Could not interpolate moving contact");
   return anInterpolation.Curve();
+}
+
+//! A null curve represents a trajectory stationary to the fit tolerance.
+template <class PointEvaluator>
+occ::handle<Geom_BSplineCurve> FitInverseTrajectory(PointEvaluator thePointAt, double theTolerance)
+{
+  constexpr int aMaxIntervals = 128;
+  for (int aCount = 8; aCount <= aMaxIntervals; aCount *= 2)
+  {
+    const auto                               aParameters = RibbonParameters(aCount);
+    occ::handle<NCollection_HArray1<gp_Pnt>> aPoints =
+      new NCollection_HArray1<gp_Pnt>(1, aCount + 1);
+    for (int i = 1; i <= aCount + 1; ++i)
+    {
+      aPoints->SetValue(i, thePointAt(aParameters->Value(i)));
+    }
+    const gp_Pnt& aFirst = aPoints->First();
+    const bool    isStationary =
+      std::all_of(aPoints->begin(), aPoints->end(), [&](const gp_Pnt& thePoint) {
+        return aFirst.Distance(thePoint) <= theTolerance;
+      });
+    occ::handle<Geom_BSplineCurve> aCurve;
+    if (!isStationary)
+    {
+      // A periodic trajectory can coincide at some consecutive fit points.
+      // In that case refine before trying the interpolation again.
+      if (std::adjacent_find(aPoints->begin(),
+                             aPoints->end(),
+                             [](const gp_Pnt& theA, const gp_Pnt& theB) {
+                               return theA.Distance(theB) <= gp::Resolution();
+                             })
+          != aPoints->end())
+      {
+        continue;
+      }
+      aCurve = InterpolateRibbonCurve(aPoints, aParameters);
+    }
+
+    bool isAccurate = true;
+    for (int i = 0; i < aCount && isAccurate; ++i)
+    {
+      for (const double aFraction : MovingProbeFractions)
+      {
+        const double aTime = (i + aFraction) / aCount;
+        const gp_Pnt aFit  = isStationary ? aFirst : aCurve->Value(aTime);
+        if (!(aFit.Distance(thePointAt(aTime)) <= theTolerance))
+        {
+          isAccurate = false;
+          break;
+        }
+      }
+    }
+    if (isAccurate)
+    {
+      return aCurve;
+    }
+  }
+  throw Standard_ConstructionError("Inverse sweep trajectory exceeds tolerance");
 }
 
 //! Fit continuous tensor-product patches from consistently identified contact
@@ -85,8 +153,20 @@ std::vector<occ::handle<Geom_BSplineSurface>> FitMovingRibbons(StationEvaluator 
 
       const auto addJunction = [&](int theIndex, const gp_Pnt& thePoint) {
         auto [aJunction, isFirst] = aStation.Junctions.try_emplace(theIndex, thePoint);
-        if (!isFirst && aJunction->second.Distance(thePoint) > 0.25 * theTolerance)
+        if (!isFirst && !(aJunction->second.Distance(thePoint) <= 0.25 * theTolerance))
+        {
           throw Standard_ConstructionError("Moving contact junction separated");
+        }
+        if (isFirst)
+        {
+          for (const auto& [anotherIndex, anotherPoint] : aStation.Junctions)
+          {
+            if (anotherIndex != theIndex && anotherPoint.Distance(thePoint) <= 0.25 * theTolerance)
+            {
+              throw Standard_ConstructionError("Moving contact junctions merged");
+            }
+          }
+        }
       };
       for (size_t i = 0; i < aStation.Generators.size(); ++i)
       {
@@ -131,7 +211,7 @@ std::vector<occ::handle<Geom_BSplineSurface>> FitMovingRibbons(StationEvaluator 
       for (int i = 1; i < 4 * aNu; ++i)
       {
         const double u = double(i) / (4 * aNu);
-        if (aRows[j]->Value(u).Distance(pointAt(aStation, aGen, u)) > 0.25 * theTolerance)
+        if (!(aRows[j]->Value(u).Distance(pointAt(aStation, aGen, u)) <= 0.25 * theTolerance))
           return occ::handle<Geom_BSplineSurface>();
       }
     }
@@ -182,18 +262,23 @@ std::vector<occ::handle<Geom_BSplineSurface>> FitMovingRibbons(StationEvaluator 
       if (aSurface.IsNull())
         throw Standard_ConstructionError("Moving generator interpolation exceeds tolerance");
 
-      for (int j = 1; j < 4 * aNv && !needsMoreStations; ++j)
+      for (int j = 0; j < aNv && !needsMoreStations; ++j)
       {
-        if (j % 4 == 0)
-          continue;
-        const double v        = double(j) / (4 * aNv);
-        const auto&  aStation = stationAt(v);
-        for (int i = 0; i <= 4 * aNu; ++i)
+        for (const double aFraction : MovingProbeFractions)
         {
-          const double u = double(i) / (4 * aNu);
-          if (aSurface->Value(u, v).Distance(pointAt(aStation, aGen, u)) > 0.5 * theTolerance)
+          const double v        = (j + aFraction) / aNv;
+          const auto&  aStation = stationAt(v);
+          for (int i = 0; i <= 4 * aNu; ++i)
           {
-            needsMoreStations = true;
+            const double u = double(i) / (4 * aNu);
+            if (!(aSurface->Value(u, v).Distance(pointAt(aStation, aGen, u)) <= 0.5 * theTolerance))
+            {
+              needsMoreStations = true;
+              break;
+            }
+          }
+          if (needsMoreStations)
+          {
             break;
           }
         }

@@ -105,12 +105,17 @@ std::optional<gp_Circ> readDisk(const TopoDS_Face& theFace)
 }
 
 std::optional<AxisymmetricBody> readBody(const TopoDS_Solid&                      theSolid,
-                                         const BRepSolidSweep_Sweep::ScrewMotion& theMotion)
+                                         const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
+                                         const Message_ProgressRange&             theRange = {})
 {
   std::vector<Band>    aBands;
   std::vector<gp_Circ> aCaps;
   for (TopExp_Explorer aFaces(theSolid, TopAbs_FACE); aFaces.More(); aFaces.Next())
   {
+    if (theRange.UserBreak())
+    {
+      return std::nullopt;
+    }
     const TopoDS_Face&        aFace = TopoDS::Face(aFaces.Current());
     const BRepAdaptor_Surface aSurface(aFace);
     if (aSurface.GetType() == GeomAbs_Plane)
@@ -187,6 +192,10 @@ std::optional<AxisymmetricBody> readBody(const TopoDS_Solid&                    
   double aMaxRadius = std::max(aCaps.front().Radius(), aCaps.back().Radius());
   for (const Band& aBand : aBands)
   {
+    if (theRange.UserBreak())
+    {
+      return std::nullopt;
+    }
     const gp_Vec anOffset(aBase, aBand.Axis.Location());
     if (!aBand.Axis.Direction().IsParallel(anAxis, Precision::Angular())
         || anOffset.Crossed(aDirection).Magnitude() > 10.0 * Precision::Confusion())
@@ -232,6 +241,11 @@ struct ScrewFitContext
   std::vector<ScrewPatchFit> Fits;
 };
 
+// Cancellation unwinds the nested sampling callbacks without returning partially fitted geometry.
+struct ScrewSweepCancelled
+{
+};
+
 // In the co-rotating frame the velocity field is stationary. At each
 // meridian station the tangency equation is a*cos(phi) + b*sin(phi) + c = 0.
 struct ScrewEnvelope
@@ -254,6 +268,36 @@ struct ScrewEnvelope
   std::vector<MeridianBand> bands;
   ScrewFitContext*          myFitContext;
 
+private:
+  const Message_ProgressRange* myCancellationRange = nullptr;
+
+protected:
+  class CancellationGuard
+  {
+  public:
+    CancellationGuard(ScrewEnvelope& theEnvelope, const Message_ProgressRange& theRange)
+        : myEnvelope(theEnvelope),
+          myPreviousRange(theEnvelope.myCancellationRange)
+    {
+      myEnvelope.myCancellationRange = &theRange;
+    }
+
+    ~CancellationGuard() { myEnvelope.myCancellationRange = myPreviousRange; }
+
+  private:
+    ScrewEnvelope&               myEnvelope;
+    const Message_ProgressRange* myPreviousRange;
+  };
+
+  void checkCancelled() const
+  {
+    if (myCancellationRange != nullptr && myCancellationRange->UserBreak())
+    {
+      throw ScrewSweepCancelled{};
+    }
+  }
+
+public:
   ScrewEnvelope(const AxisymmetricBody&                  theBody,
                 const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
                 ScrewFitContext*                         theFitContext = nullptr)
@@ -686,6 +730,7 @@ struct ScrewEnvelope
     aPoles.push_back(aFirst.point);
     for (int anIndex = 1; anIndex <= theIntervals; ++anIndex)
     {
+      checkCancelled();
       const Sample aLast = theEvaluate(anIndex * aStep);
       aPoles.push_back(aFirst.point.Translated((aStep / 3.0) * aFirst.derivative));
       aPoles.push_back(aLast.point.Translated((-aStep / 3.0) * aLast.derivative));
@@ -722,6 +767,7 @@ struct ScrewEnvelope
     NCollection_Array2<double> aWeights(1, aUCount, 1, aVCount);
     for (int anIndex = 0; anIndex < aUCount; ++anIndex)
     {
+      checkCancelled();
       const auto aValues = theColumn(anIndex);
       for (int aSecondIndex = 0; aSecondIndex < aVCount; ++aSecondIndex)
       {
@@ -735,7 +781,11 @@ struct ScrewEnvelope
     NCollection_Array1<int>    aUm(1, theUIntervals + 1), aVm(1, theVIntervals + 1);
     knots(aUk, aUm, theUEnd, theUIntervals, theUDegree);
     knots(aVk, aVm, theVEnd, theVIntervals, theVDegree);
-    return new Geom_BSplineSurface(aPoles, aWeights, aUk, aVk, aUm, aVm, theUDegree, theVDegree);
+    checkCancelled();
+    auto aSurface = occ::handle<Geom_BSplineSurface>(
+      new Geom_BSplineSurface(aPoles, aWeights, aUk, aVk, aUm, aVm, theUDegree, theVDegree));
+    checkCancelled();
+    return aSurface;
   }
 
   occ::handle<Geom_SurfaceOfRevolution> endpointSurface(int thePart, double theT)
@@ -787,6 +837,7 @@ struct ScrewEnvelope
     std::array<gp_Pnt2d, aStations> aLowerPoints, aUpperPoints;
     for (int anIndex = 0; anIndex < aStations; ++anIndex)
     {
+      checkCancelled();
       const double aS = double(anIndex) / (aStations - 1);
       const double aU = EasedStation(theA, theB, aS);
       auto aLower     = uv(thePart, aU, theLast, false, anIndex == 0 || anIndex == aStations - 1);
@@ -808,11 +859,14 @@ struct ScrewEnvelope
         new NCollection_HArray1<gp_Pnt2d>(1, aStations);
       for (int anIndex = 0; anIndex < aStations; ++anIndex)
       {
+        checkCancelled();
         aPoints->SetValue(anIndex + 1,
                           theSamples[theBackwards ? aStations - 1 - anIndex : anIndex]);
       }
       Geom2dAPI_Interpolate aFit(aPoints, false, 1e-10);
+      checkCancelled();
       aFit.Perform();
+      checkCancelled();
       return aFit.Curve();
     };
 
@@ -891,6 +945,7 @@ struct ScrewEnvelope
     gp_Pnt        aPoints[aSamples + 1];
     for (int anIndex = 0; anIndex <= aSamples; ++anIndex)
     {
+      checkCancelled();
       aPoints[anIndex] =
         contact(thePart, theA, theB, theBranch, static_cast<double>(anIndex) / aSamples);
     }
@@ -922,6 +977,7 @@ struct ScrewEnvelope
     double aMaxPoleRadius = 0.0;
     for (const gp_Pnt& aPoint : thePoles)
     {
+      checkCancelled();
       const gp_Vec aFrom(rotation.Location(), aPoint);
       const double aRadius = vertical.Crossed(aFrom).Magnitude();
       if (!std::isfinite(aRadius))
@@ -938,7 +994,8 @@ struct ScrewEnvelope
 
   using HiddenBranches = std::array<bool, 2>;
 
-  HiddenBranches HiddenCylinderBranches(int thePart) const
+  HiddenBranches HiddenCylinderBranches(int                          thePart,
+                                        const Message_ProgressRange& theRange = {}) const
   {
     const auto& aSurface = bands[thePart].Surface;
     if (aSurface->GetType() != GeomAbs_Cylinder)
@@ -962,6 +1019,10 @@ struct ScrewEnvelope
     std::array<double, 2> aMaxClearance = {-aMinSpeed, -aMinSpeed};
     for (int anIndex = 0; anIndex <= aSamples; ++anIndex)
     {
+      if (theRange.UserBreak())
+      {
+        return {};
+      }
       const double aZ              = aFirst + (aLast - aFirst) * (double(anIndex) / aSamples);
       const gp_Vec aRadialVelocity = aTransverse + aZ * aVelocitySlope;
       const double aSpeed          = aRadialVelocity.Magnitude();
@@ -1024,6 +1085,7 @@ struct ScrewEnvelope
     const int aUniformScrew    = std::max(timeIntervals, 1);
     for (int aBranch : {-1, 1})
     {
+      checkCancelled();
       if (theHidden[aBranch > 0 ? 1 : 0])
       {
         continue;
@@ -1050,6 +1112,7 @@ struct ScrewEnvelope
       bool      anAccepted        = false;
       for (int anAttempt = 0; anAttempt < 12 && !anAccepted; ++anAttempt)
       {
+        checkCancelled();
         const auto aUPoles = hermite(1.0, aStations, [&](double theU) {
           const double aDelta = 1e-4;
           const double aLo = std::max(0.0, theU - aDelta), aHi = std::min(1.0, theU + aDelta);
@@ -1061,6 +1124,7 @@ struct ScrewEnvelope
             double aWorst = 0.0;
             for (int anIndex = 0; anIndex < theSampleCount; ++anIndex)
             {
+              checkCancelled();
               const double aU         = (anIndex + 0.5) / static_cast<double>(theSampleCount);
               const double aPosition  = aU * aStations;
               const int    anInterval = std::min(static_cast<int>(aPosition), aStations - 1);
@@ -1114,6 +1178,7 @@ struct ScrewEnvelope
           double aWorst = 0.0;
           for (int anIndex = 0; anIndex < theUCount; ++anIndex)
           {
+            checkCancelled();
             const double aU     = (anIndex + 0.5) / static_cast<double>(theUCount);
             const gp_Pnt aPoint = aPointAt(aU);
             for (int aSecondIndex = 0; aSecondIndex < theTCount; ++aSecondIndex)
@@ -1160,11 +1225,13 @@ struct ScrewEnvelope
           continue;
         }
 
+        checkCancelled();
         BRepBuilderAPI_MakeFace aFace(aPatch, 1.0e-7);
         if (!aFace.IsDone() || !BRepCheck_Analyzer(aFace.Face()).IsValid())
         {
           throw Standard_ConstructionError("Could not build a valid screw envelope patch");
         }
+        checkCancelled();
         theSewing.Add(aFace.Face());
         ++theCount;
         if (myFitContext != nullptr)
@@ -1212,7 +1279,9 @@ struct ScrewEnvelope
                 double                             theTolerance,
                 const std::vector<HiddenBranches>* theHidden,
                 const Message_ProgressRange&       theRange)
+  try
   {
+    CancellationGuard     aCancellation(*this, theRange);
     Message_ProgressScope aProgress(theRange, "Build screw contact bands", int(bands.size()));
     int                   aCount = 0;
     for (int aPart = 0; aPart < static_cast<int>(bands.size()); ++aPart)
@@ -1222,8 +1291,12 @@ struct ScrewEnvelope
         return false;
       }
       const std::vector<double> aBoundaries = ContactBoundaries(aPart);
+      Message_ProgressScope     aFitProgress(aProgress.Next(),
+                                             "Fit screw contact ribbons",
+                                             int(aBoundaries.size()));
       for (std::size_t anIndex = 1; anIndex < aBoundaries.size(); ++anIndex)
       {
+        checkCancelled();
         const double anA = aBoundaries[anIndex - 1], aB = aBoundaries[anIndex],
                      aMid = 0.5 * (anA + aB);
         if (discriminant(aPart, aMid) > 0.0)
@@ -1241,8 +1314,8 @@ struct ScrewEnvelope
         {
           addEndpointBand(theSewing, aPart, anA, aB, equation(profile(aPart, aMid)).c > 0.0, false);
         }
+        aFitProgress.Next();
       }
-      aProgress.Next();
     }
     if (!aProgress.More())
     {
@@ -1255,8 +1328,21 @@ struct ScrewEnvelope
 
     return true;
   }
+  catch (const ScrewSweepCancelled&)
+  {
+    return false;
+  }
+  catch (const Standard_Failure&)
+  {
+    if (theRange.UserBreak())
+    {
+      return false;
+    }
+    throw;
+  }
 
   TopoDS_Solid build(double theTolerance, const Message_ProgressRange& theRange = {})
+  try
   {
     Message_ProgressScope aProgress(theRange, "Build screw envelope", 2);
     if (!aProgress.More())
@@ -1270,9 +1356,18 @@ struct ScrewEnvelope
       return {};
     }
 
+    Message_ProgressScope aSewProgress(aProgress.Next(), "Sew screw envelope", 2);
     addDisk(aSewing, false);
     addDisk(aSewing, true);
-    aSewing.Perform();
+    if (!aSewProgress.More())
+    {
+      return {};
+    }
+    aSewing.Perform(aSewProgress.Next());
+    if (!aSewProgress.More())
+    {
+      return {};
+    }
     const TopoDS_Shape& aShell = aSewing.SewedShape();
     if (aShell.IsNull() || aShell.ShapeType() != TopAbs_SHELL || aSewing.NbFreeEdges() != 0
         || aSewing.NbMultipleEdges() != 0)
@@ -1284,7 +1379,15 @@ struct ScrewEnvelope
     {
       throw Standard_ConstructionError("Screw envelope did not produce a valid solid");
     }
-    return aProgress.More() ? aResult : TopoDS_Solid();
+    return aSewProgress.More() ? aResult : TopoDS_Solid();
+  }
+  catch (const Standard_Failure&)
+  {
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
+    throw;
   }
 };
 

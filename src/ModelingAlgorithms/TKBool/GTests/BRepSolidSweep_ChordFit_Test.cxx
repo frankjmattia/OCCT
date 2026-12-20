@@ -27,9 +27,11 @@
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <GeomAbs_SurfaceType.hxx>
 #include <Geom_BSplineSurface.hxx>
+#include <Standard_ConstructionError.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
@@ -560,6 +562,11 @@ TEST(BRepSolidSweep_ChordFit, ZeroScrewReturnsValidInput)
   aMotion.Angle              = 0.0;
   EXPECT_TRUE(BRepSolidSweep_Sweep::Sweep(aBox, aMotion).IsSame(aBox));
   EXPECT_THROW(BRepSolidSweep_Sweep::Sweep(TopoDS_Solid(), aMotion), Standard_ConstructionError);
+
+  TopoDS_Solid anEmptySolid;
+  BRep_Builder().MakeSolid(anEmptySolid);
+  ASSERT_FALSE(anEmptySolid.IsNull());
+  EXPECT_THROW(BRepSolidSweep_Sweep::Sweep(anEmptySolid, aMotion), Standard_ConstructionError);
 
   aMotion.SurfaceTolerance = std::numeric_limits<double>::quiet_NaN();
   EXPECT_THROW(BRepSolidSweep_Sweep::Sweep(aBox, aMotion), Standard_ConstructionError);

@@ -84,6 +84,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       double       aDistance  = 0.0;
       for (int anIndex = 1; anIndex <= 256; ++anIndex)
       {
+        checkCancelled();
         double aLo = 2.0 * aLength * (anIndex - 1) / 256.0;
         double aHi = 2.0 * aLength * anIndex / 256.0;
         if (aClearance(aT, aCapU + aDirection * aLo) <= 0.0
@@ -168,6 +169,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     theBoundary.emplace_back(anInitialU, 0.0);
     for (int aStep = 1; aStep <= 33; ++aStep)
     {
+      checkCancelled();
       const double aT            = aStep == 33 ? (theRimLag + theLag) / 2.0 : theLag * aStep / 32.0;
       double       aBestDistance = 2.0, aBestU = 0.0;
       const double aZ0     = gp_Vec(base, pose(theFirst, aT)).Dot(axis);
@@ -187,6 +189,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       std::vector<double> aSamples{0.0, 1.0};
       for (int anIndex = 1; anIndex < 256; ++anIndex)
       {
+        checkCancelled();
         aSamples.push_back(anIndex / 256.0);
       }
       for (int aStepIndex = 0; aStepIndex < 19; ++aStepIndex)
@@ -205,6 +208,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       std::sort(aSamples.begin(), aSamples.end());
       for (std::size_t anIndex = 1; anIndex < aSamples.size(); ++anIndex)
       {
+        checkCancelled();
         double aLo = aSamples[anIndex - 1], aHi = aSamples[anIndex];
         if (aClearance(aT, aLo) <= 0.0 || aClearance(aT, aHi) > 0.0)
         {
@@ -257,6 +261,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     // then carries the intersection point along a shared helix.
     for (int aPart = 0; aPart < int(bands.size()); ++aPart)
     {
+      checkCancelled();
       if (std::min(std::abs(profile(aPart, 0.0).z - width), std::abs(profile(aPart, 1.0).z - width))
           > Precision::Confusion())
       {
@@ -268,6 +273,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         double aNearest = 1e100;
         for (int anIndex = 0; anIndex <= 256; ++anIndex)
         {
+          checkCancelled();
           const double aStation = anIndex / 256.0;
           const double aDistance =
             contact(aPart, 0.0, 1.0, aBranch, aStation).SquareDistance(theRimPoint);
@@ -303,9 +309,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           }
           const double aStep = 1e-6;
           const double aLeft = std::max(0.0, aV - aStep), aRight = std::min(1.0, aV + aStep);
-          const gp_Vec aDv = gp_Vec(contact(aPart, 0.0, 1.0, aBranch, aRight),
-                                    contact(aPart, 0.0, 1.0, aBranch, aLeft))
-                             / (aRight - aLeft);
+          const gp_Vec aDv          = gp_Vec(contact(aPart, 0.0, 1.0, aBranch, aRight),
+                                             contact(aPart, 0.0, 1.0, aBranch, aLeft))
+                                      / (aRight - aLeft);
           const gp_Vec aDu          = theChord.Rotated(rotation, aQ);
           const auto&  aDq          = aSource.derivative;
           const double aDeterminant = aDu.Dot(aDq.Crossed(aDv));
@@ -366,6 +372,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     constexpr int aStations = 2048;
     for (int anIndex = 2; anIndex <= aStations; ++anIndex)
     {
+      checkCancelled();
       double       aLo = angle * (anIndex - 1) / aStations, aHi = angle * anIndex / aStations;
       const double aPrevious = aResidual(aLo), aCurrent = aResidual(aHi);
       if (!std::isfinite(aPrevious) || !std::isfinite(aCurrent)
@@ -424,9 +431,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       }
       const double            aT = anAtEnd ? angle : 0.0;
       const gp_Circ           aCircle(gp_Ax2(pose(aCenter, aT),
-                                   gp_Dir(axis.Rotated(rotation, aT)),
-                                   gp_Dir(radialX.Rotated(rotation, aT))),
-                            aRadius);
+                                             gp_Dir(axis.Rotated(rotation, aT)),
+                                             gp_Dir(radialX.Rotated(rotation, aT))),
+                                      aRadius);
       BRepBuilderAPI_MakeWire aWire;
       if (aMixed)
       {
@@ -501,7 +508,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     BRepSolidSweep::OrbitIntersector            anOccupancy(theBody, 1.0e-7);
     const auto                                  aPoint = [&](const InputPatch& theP, double theU) {
       return theP.part >= 0 ? contact(theP.part, theP.first, theP.last, theP.side, theU)
-                                                             : BRep_Tool::Surface(theP.face)->Value(theU, 0.0);
+                            : BRep_Tool::Surface(theP.face)->Value(theU, 0.0);
     };
     const auto anExposed = [&](const InputPatch& thePatch, double theU, double theT) {
       const auto aContactPoint = aPoint(thePatch, theU);
@@ -529,6 +536,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     std::vector<Trace> aTraces;
     for (const auto& aPatch : inputPatches)
     {
+      checkCancelled();
       const std::string_view aKind = aPatch.kind;
       if (aKind != "lateral contact" && aKind != "back chord")
       {
@@ -537,22 +545,27 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       auto& aTrace = aTraces.emplace_back(Trace{&aPatch, {}});
       for (int anIndex = 0; anIndex <= aSteps; ++anIndex)
       {
+        checkCancelled();
         aTrace.samples[anIndex] = aCoordinates.Key(aPoint(aPatch, double(anIndex) / aSteps));
       }
     }
     for (std::size_t anIndex = 0; anIndex < aTraces.size(); ++anIndex)
     {
+      checkCancelled();
       for (std::size_t aSecondIndex = anIndex; aSecondIndex < aTraces.size(); ++aSecondIndex)
       {
+        checkCancelled();
         const auto& anA = aTraces[anIndex];
         const auto& aB  = aTraces[aSecondIndex];
         for (int aStepIndex = 0; aStepIndex < aSteps; ++aStepIndex)
         {
+          checkCancelled();
           const gp_Vec2d aDa(anA.samples[aStepIndex], anA.samples[aStepIndex + 1]);
           for (int aSegmentIndex = anIndex == aSecondIndex ? aStepIndex + 2 : 0;
                aSegmentIndex < aSteps;
                ++aSegmentIndex)
           {
+            checkCancelled();
             const gp_Vec2d aDb(aB.samples[aSegmentIndex], aB.samples[aSegmentIndex + 1]);
             const double   aDeterminant = aDa.Crossed(aDb);
             if (std::abs(aDeterminant) < 1e-15)
@@ -613,7 +626,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             const auto       aSide  = [&](const InputPatch& thePatch, double theX, double theT) {
               return std::array{anExposed(thePatch, std::max(0.0, theX - aFlank), theT) ? 'E' : 'B',
                                 anExposed(thePatch, std::min(1.0, theX + aFlank), theT) ? 'E'
-                                                                                               : 'B'};
+                                                                                        : 'B'};
             };
             const auto aSidesA = aSide(*anA.patch, aU, aTimeA),
                        aSidesB = aSide(*aB.patch, aV, aTimeB);
@@ -700,6 +713,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       gp_Pnt2d   aUv((aPrevious.X() + theNext.X()) * 0.5, (aPrevious.Y() + theNext.Y()) * 0.5);
       for (int anIteration = 0; anIteration < 20; ++anIteration)
       {
+        checkCancelled();
         const auto     aPoint = aMeridianCoordinates(aUv);
         const gp_Vec2d anError(aRim, aPoint);
         if (anError.Magnitude() < 1e-10)
@@ -732,6 +746,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     constexpr int aTimeSteps = 32, aStations = 256;
     for (int aStep = 1; aStep <= aTimeSteps + 1; ++aStep)
     {
+      checkCancelled();
       const double aFraction  = aStep < aTimeSteps    ? aStep / double(aTimeSteps)
                                 : aStep == aTimeSteps ? 0.99
                                                       : 0.999;
@@ -744,6 +759,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       bool   aLeft = aClearance(0.0).distance < 0.0;
       for (int anIndex = 1; anIndex <= aStations; ++anIndex)
       {
+        checkCancelled();
         const bool aRight = aClearance(anIndex / double(aStations)).distance < 0.0;
         if (aLeft != aRight && aRight == theKeepLow)
         {
@@ -795,6 +811,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       std::reverse(aBoundary.begin(), aBoundary.end());
       for (auto& anIndex : aTrace.seamVertices)
       {
+        checkCancelled();
         anIndex = int(aBoundary.size()) - 1 - anIndex;
       }
       std::reverse(aTrace.seamVertices.begin(), aTrace.seamVertices.end());
@@ -835,6 +852,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     const auto aCorrect = [&](gp_Pnt2d theUv) {
       for (int anIndex = 0; anIndex < 20; ++anIndex)
       {
+        checkCancelled();
         const double anError = aDistance(theUv);
         if (std::abs(anError) <= 0.01 * theTolerance)
         {
@@ -863,11 +881,13 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     {
       for (std::size_t anIndex = 1; anIndex + 1 < aSamples.size(); ++anIndex)
       {
+        checkCancelled();
         aSamples[anIndex] = aCorrect(aSamples[anIndex]);
       }
     }
     for (int anAttempt = 0; anAttempt < 8; ++anAttempt)
     {
+      checkCancelled();
       const int  aCount = int(aSamples.size());
       const auto aPoints =
         occ::handle<NCollection_HArray1<gp_Pnt2d>>(new NCollection_HArray1<gp_Pnt2d>(1, aCount));
@@ -875,11 +895,14 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         occ::handle<NCollection_HArray1<double>>(new NCollection_HArray1<double>(1, aCount));
       for (int anIndex = 1; anIndex <= aCount; ++anIndex)
       {
+        checkCancelled();
         aPoints->SetValue(anIndex, aSamples[anIndex - 1]);
         aParameters->SetValue(anIndex, aSamples[anIndex - 1].Y());
       }
       Geom2dAPI_Interpolate aFit(aPoints, aParameters, false, 1e-10);
+      checkCancelled();
       aFit.Perform();
+      checkCancelled();
       if (!aFit.IsDone())
       {
         throw Standard_ConstructionError("Could not fit a stationary endpoint intersection");
@@ -893,9 +916,11 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       double                aWorst = 0.0;
       for (std::size_t anIndex = 1; anIndex < aSamples.size(); ++anIndex)
       {
+        checkCancelled();
         aRefined.push_back(aSamples[anIndex - 1]);
         for (int aSecondIndex = 1; aSecondIndex <= 3; ++aSecondIndex)
         {
+          checkCancelled();
           const double aT =
             aSamples[anIndex - 1].Y()
             + (aSamples[anIndex].Y() - aSamples[anIndex - 1].Y()) * aSecondIndex / 4.0;
@@ -921,10 +946,13 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     throw Standard_ConstructionError("Endpoint intersection missed the fit tolerance");
   }
 
-  TopoDS_Solid checkBackTrim(const TopoDS_Solid& theFrontTrimmed,
-                             double              theTolerance,
-                             const TopoDS_Solid& theBody)
+  TopoDS_Solid checkBackTrim(const TopoDS_Solid&          theFrontTrimmed,
+                             double                       theTolerance,
+                             const TopoDS_Solid&          theBody,
+                             const Message_ProgressRange& theRange)
   {
+    Message_ProgressScope aProgress(theRange, "Sew back screw trim", 4);
+    checkCancelled();
     if (backJoins.size() != 1)
     {
       throw Standard_ConstructionError("Expected one exposed lateral join near the back cap");
@@ -962,6 +990,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     TopoDS_Face           aFirstStrip, aSecondStrip;
     for (TopExp_Explorer aFaces(theFrontTrimmed, TopAbs_FACE); aFaces.More(); aFaces.Next())
     {
+      checkCancelled();
       const auto& aFace    = TopoDS::Face(aFaces.Current());
       const auto  aSupport = BRep_Tool::Surface(aFace);
       if (aSupport == aBuried)
@@ -1006,11 +1035,12 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           {
             for (const auto& aFixed : inputPatches)
             {
+              checkCancelled();
               const bool aSameEndpoint = (aFixed.side != 0) == (theTrace.fixedTime != 0.0);
               const std::string_view aKind(aFixed.kind);
-              const bool             aSameFace = anOwner >= 0
-                                                                ? aKind == "endpoint band" && aFixed.part == anOwner
-                                                                : aKind == (anOwner == -1 ? "back cap" : "front cap");
+              const bool aSameFace = anOwner >= 0
+                                       ? aKind == "endpoint band" && aFixed.part == anOwner
+                                       : aKind == (anOwner == -1 ? "back cap" : "front cap");
               if (aSameEndpoint && aSameFace)
               {
                 aTrimSurface = BRep_Tool::Surface(aFixed.face);
@@ -1027,11 +1057,12 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           }
           for (const auto& aFixed : inputPatches)
           {
+            checkCancelled();
             const std::string_view aKind = aFixed.kind;
-            const bool aSameEndpoint = (aFixed.side != 0) == (theTrace.fixedTime != 0.0);
-            const bool aSameFace = anOwner >= 0
-                                                  ? aKind == "endpoint band" && aFixed.part == anOwner
-                                                  : aKind == (anOwner == -1 ? "back cap" : "front cap");
+            const bool aSameEndpoint     = (aFixed.side != 0) == (theTrace.fixedTime != 0.0);
+            const bool aSameFace         = anOwner >= 0
+                                             ? aKind == "endpoint band" && aFixed.part == anOwner
+                                             : aKind == (anOwner == -1 ? "back cap" : "front cap");
             if (!aSameEndpoint || !aSameFace)
             {
               continue;
@@ -1040,11 +1071,11 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             double     aFrom, aTo;
             const auto aCurve               = BRep_Tool::Curve(anEdge, aFrom, aTo);
             double     aProjectionTolerance = 0.0;
-            const auto aPlane = occ::handle<Geom_Plane>::DownCast(aStationary);
+            const auto aPlane               = occ::handle<Geom_Plane>::DownCast(aStationary);
             auto       aPcurve =
               aPlane.IsNull()
-                                   ? GeomProjLib::Curve2d(aCurve, aFrom, aTo, aStationary, aProjectionTolerance)
-                                   : GeomAPI::To2d(aCurve, aPlane->Pln());
+                ? GeomProjLib::Curve2d(aCurve, aFrom, aTo, aStationary, aProjectionTolerance)
+                : GeomAPI::To2d(aCurve, aPlane->Pln());
             const auto aCheckProjection = [&](const occ::handle<Geom2d_Curve>& theProjected) {
               if (theProjected.IsNull())
               {
@@ -1053,6 +1084,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
               double aResidual = 0.0;
               for (int anIndex = 0; anIndex <= 64; ++anIndex)
               {
+                checkCancelled();
                 const double   aT = aFrom + (aTo - aFrom) * anIndex / 64.0;
                 const gp_Pnt2d aP = theProjected->Value(aT);
                 aResidual =
@@ -1072,6 +1104,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
               bool aComplete = true;
               for (int anIndex = 1; anIndex <= aCount; ++anIndex)
               {
+                checkCancelled();
                 const double aT = aFrom + (aTo - aFrom) * (anIndex - 1) / (aCount - 1.0);
                 GeomAPI_ProjectPointOnSurf aProject(aCurve->Value(aT), aStationary, 1e-9);
                 if (!aProject.IsDone() || aProject.NbPoints() == 0)
@@ -1092,7 +1125,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
               if (aComplete)
               {
                 Geom2dAPI_Interpolate aFit(aPoints, aParameters, false, 1e-10);
+                checkCancelled();
                 aFit.Perform();
+                checkCancelled();
                 if (aFit.IsDone())
                 {
                   const double aFittedResidual = aCheckProjection(aFit.Curve());
@@ -1120,6 +1155,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         int aFirst = 0;
         for (const int aLast : theTrace.seamVertices)
         {
+          checkCancelled();
           anAddTrimEdge(aFirst, aLast);
           aFirst = aLast;
         }
@@ -1159,15 +1195,19 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     {
       throw Standard_ConstructionError("Back trim support faces could not be recovered");
     }
-    aSewing.Perform();
+    checkCancelled();
+    aSewing.Perform(aProgress.Next());
+    checkCancelled();
     const auto& anA = aSewing.IsModified(aFirstStrip) ? aSewing.Modified(aFirstStrip) : aFirstStrip;
     const auto& aB =
       aSewing.IsModified(aSecondStrip) ? aSewing.Modified(aSecondStrip) : aSecondStrip;
     int aShared = 0;
     for (TopExp_Explorer anEa(anA, TopAbs_EDGE); anEa.More(); anEa.Next())
     {
+      checkCancelled();
       for (TopExp_Explorer anEb(aB, TopAbs_EDGE); anEb.More(); anEb.Next())
       {
+        checkCancelled();
         aShared += anEa.Current().IsSame(anEb.Current());
       }
     }
@@ -1192,6 +1232,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       for (TopExp_Explorer anExplorer(anOriginal, TopAbs_FACE); anExplorer.More();
            anExplorer.Next())
       {
+        checkCancelled();
         const auto aFace = TopoDS::Face(anExplorer.Current());
         double     aU0, aU1, aV0, aV1;
         BRepTools::UVBounds(aFace, aU0, aU1, aV0, aV1);
@@ -1201,6 +1242,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         bool anAllSamplesCovered = true;
         for (int aStepIndex = 0; aStepIndex < 49; ++aStepIndex)
         {
+          checkCancelled();
           const gp_Pnt2d aUv(aU0 + (aU1 - aU0) * (aStepIndex % 7 + .5) / 7.,
                              aV0 + (aV1 - aV0) * (aStepIndex / 7 + .5) / 7.);
           if (BRepClass_FaceClassifier(aFace, aUv, 1e-8).State() != TopAbs_IN)
@@ -1231,10 +1273,13 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           anExterior.Add(aFace);
         }
       }
-      anExterior.Perform();
+      checkCancelled();
+      anExterior.Perform(aProgress.Next());
+      checkCancelled();
       aShell = anExterior.SewedShape();
       for (int anIndex = 1; anIndex <= anExterior.NbFreeEdges(); ++anIndex)
       {
+        checkCancelled();
         aFreeEdges.push_back(anExterior.FreeEdge(anIndex));
       }
     }
@@ -1242,6 +1287,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     {
       for (int anIndex = 1; anIndex <= aSewing.NbFreeEdges(); ++anIndex)
       {
+        checkCancelled();
         aFreeEdges.push_back(aSewing.FreeEdge(anIndex));
       }
     }
@@ -1256,11 +1302,14 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     std::vector<Gap> aGaps;
     for (const auto& anEdge : aFreeEdges)
     {
+      checkCancelled();
       for (TopExp_Explorer aF(aShell, TopAbs_FACE); aF.More(); aF.Next())
       {
+        checkCancelled();
         const auto aSf = BRep_Tool::Surface(TopoDS::Face(aF.Current()));
         for (TopExp_Explorer anE(aF.Current(), TopAbs_EDGE); anE.More(); anE.Next())
         {
+          checkCancelled();
           if (!anE.Current().IsSame(anEdge))
           {
             continue;
@@ -1294,6 +1343,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     BRepBuilderAPI_Sewing* aTarget = &aCompleted;
     for (TopExp_Explorer aF(aShell, TopAbs_FACE); aF.More(); aF.Next())
     {
+      checkCancelled();
       aCompleted.Add(aF.Current());
     }
     const auto anAdd = [&](const InputPatch& theOwner, const std::vector<TopoDS_Edge>& theEdges) {
@@ -1306,6 +1356,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       std::vector<std::pair<gp_Pnt, gp_Pnt2d>> anAnchors;
       for (const auto& anEdge : theEdges)
       {
+        checkCancelled();
         double                    aFrom, aTo;
         const auto                aCurve = BRep_Tool::Curve(anEdge, aFrom, aTo);
         double                    aUvFrom, aUvTo;
@@ -1335,6 +1386,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
               aFit = 0;
               for (int anIndex = 1; anIndex <= aCount; ++anIndex)
               {
+                checkCancelled();
                 const double aT = aFrom + (aTo - aFrom) * (anIndex - 1) / (aCount - 1.0);
                 GeomAPI_ProjectPointOnSurf aProjection(aCurve->Value(aT), aSurface, 1e-9);
                 if (!aProjection.IsDone() || aProjection.NbPoints() == 0)
@@ -1357,15 +1409,16 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
                 {
                   for (const auto& anAnchor : anAnchors)
                   {
+                    checkCancelled();
                     if (anAnchor.first.Distance(aCurve->Value(aT)) < 0.5 * theTolerance)
                     {
                       const double aPeriod = aSurface->IsUPeriodic() ? aSurface->UPeriod() : 0.0;
-                      aU                   = anAnchor.second.X()
+                      aU = anAnchor.second.X()
                            + (aPeriod == 0.0
                                 ? 0.0
                                 : aPeriod * std::round((aU - anAnchor.second.X()) / aPeriod));
                       const double aVPeriod = aSurface->IsVPeriodic() ? aSurface->VPeriod() : 0.0;
-                      aV                    = anAnchor.second.Y()
+                      aV = anAnchor.second.Y()
                            + (aVPeriod == 0.0
                                 ? 0.0
                                 : aVPeriod * std::round((aV - anAnchor.second.Y()) / aVPeriod));
@@ -1383,7 +1436,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
                   "Could not project a closure edge to its endpoint face");
               }
               Geom2dAPI_Interpolate aFitCurve(aPoints, aParameters, false, 1e-10);
+              checkCancelled();
               aFitCurve.Perform();
+              checkCancelled();
               aUv = aFitCurve.Curve();
             }
           }
@@ -1405,6 +1460,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           double aResidual = 0.0;
           for (int anIndex = 0; anIndex <= 64; ++anIndex)
           {
+            checkCancelled();
             const double aT  = aFrom + (aTo - aFrom) * anIndex / 64.0;
             const auto   aXy = aUv->Value(aT);
             aResidual =
@@ -1437,7 +1493,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       {
         throw Standard_ConstructionError("Endpoint closure face builder failed");
       }
+      checkCancelled();
       BRepLib::SameParameter(aFace.Face(), 0.1 * theTolerance, true);
+      checkCancelled();
       if (!BRepCheck_Analyzer(aFace.Face()).IsValid())
       {
         throw Standard_ConstructionError("Endpoint closure patch invalid");
@@ -1460,6 +1518,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         }
         for (const auto& anArc : anArcs)
         {
+          checkCancelled();
           if ((anArc.first.Distance(theP) < 0.25 * theTolerance
                && anArc.last.Distance(theQ) < 0.25 * theTolerance)
               || (anArc.first.Distance(theQ) < 0.25 * theTolerance
@@ -1486,6 +1545,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       };
       for (const auto& aFixed : aGaps)
       {
+        checkCancelled();
         if (!aFixed.owner || std::string_view(aFixed.owner->kind) != "endpoint band")
         {
           continue;
@@ -1493,6 +1553,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         const auto aSf = BRep_Tool::Surface(aFixed.owner->face);
         for (const auto& aMoving : aGaps)
         {
+          checkCancelled();
           if (!aMoving.owner || std::string_view(aMoving.owner->kind) != "lateral contact")
           {
             continue;
@@ -1550,12 +1611,14 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     {
       for (const auto& aCap : aGaps)
       {
+        checkCancelled();
         if (!aCap.owner || std::string_view(aCap.owner->kind) != "back cap")
         {
           continue;
         }
         for (const auto& aRim : aGaps)
         {
+          checkCancelled();
           if (!aRim.owner || std::string_view(aRim.owner->kind) != "endpoint band"
               || aRim.owner->side != aCap.owner->side)
           {
@@ -1568,12 +1631,14 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           }
           for (const auto& aCapCurve : aGaps)
           {
+            checkCancelled();
             if (&aCapCurve == &aCap || &aCapCurve == &aRim || !aConnection(aCap, aCapCurve))
             {
               continue;
             }
             for (const auto& aRimCurve : aGaps)
             {
+              checkCancelled();
               if (&aRimCurve == &aCap || &aRimCurve == &aRim || &aRimCurve == &aCapCurve
                   || !aConnection(aRim, aRimCurve))
               {
@@ -1602,7 +1667,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         }
       }
     }
-    aCompleted.Perform();
+    checkCancelled();
+    aCompleted.Perform(aProgress.Next());
+    checkCancelled();
     BRepBuilderAPI_Sewing aCapClosure(0.8 * theTolerance);
     if (aMultiband)
     {
@@ -1610,28 +1677,33 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       for (TopExp_Explorer anExplorer(aCompleted.SewedShape(), TopAbs_FACE); anExplorer.More();
            anExplorer.Next())
       {
+        checkCancelled();
         aCapClosure.Add(anExplorer.Current());
       }
       auto anEdges =
         occ::handle<NCollection_HSequence<TopoDS_Shape>>(new NCollection_HSequence<TopoDS_Shape>);
       for (int anIndex = 1; anIndex <= aCompleted.NbFreeEdges(); ++anIndex)
       {
+        checkCancelled();
         anEdges->Append(aCompleted.FreeEdge(anIndex));
       }
       const auto aWires =
         ShapeAnalysis_FreeBounds::ConnectEdgesToWires(anEdges, 0.5 * theTolerance, false);
       for (const auto& aWire : *aWires)
       {
+        checkCancelled();
         std::vector<TopoDS_Edge> aLoop;
         for (BRepTools_WireExplorer anExplorer(TopoDS::Wire(aWire)); anExplorer.More();
              anExplorer.Next())
         {
+          checkCancelled();
           aLoop.push_back(anExplorer.Current());
         }
         const InputPatch* anOwner = nullptr;
         double            aBest   = RealLast();
         for (const auto& aFixed : inputPatches)
         {
+          checkCancelled();
           if (std::string_view(aFixed.kind) != "back cap")
           {
             continue;
@@ -1644,6 +1716,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           double anError = 0.0;
           for (const auto& anEdge : aLoop)
           {
+            checkCancelled();
             double     aFirstParameter, aLastParameter;
             const auto aCurve = BRep_Tool::Curve(anEdge, aFirstParameter, aLastParameter);
             for (int anIndex = 0; anIndex <= 8; ++anIndex)
@@ -1665,7 +1738,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           anAdd(*anOwner, aLoop);
         }
       }
-      aCapClosure.Perform();
+      checkCancelled();
+      aCapClosure.Perform(aProgress.Next());
+      checkCancelled();
     }
     const auto& aFinalSewing = aMultiband ? aCapClosure : aCompleted;
     if (aFinalSewing.NbFreeEdges() != 0 || aFinalSewing.NbMultipleEdges() != 0)
@@ -1676,11 +1751,15 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     for (TopExp_Explorer anExplorer(aFinalSewing.SewedShape(), TopAbs_SHELL); anExplorer.More();
          anExplorer.Next())
     {
-      auto         aSolid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(anExplorer.Current())).Solid();
-      const bool   anOriented = BRepLib::OrientClosedSolid(aSolid);
-      const bool   aValid     = BRepCheck_Analyzer(aSolid).IsValid();
+      checkCancelled();
+      auto       aSolid     = BRepBuilderAPI_MakeSolid(TopoDS::Shell(anExplorer.Current())).Solid();
+      const bool anOriented = BRepLib::OrientClosedSolid(aSolid);
+      const bool aValid     = BRepCheck_Analyzer(aSolid).IsValid();
+      checkCancelled();
       GProp_GProps aProps;
+      checkCancelled();
       BRepGProp::VolumeProperties(aSolid, aProps);
+      checkCancelled();
       if (!anOriented || !aValid)
       {
         throw Standard_ConstructionError("Endpoint closure produced an invalid shell");
@@ -1691,6 +1770,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         occ::handle<Geom_Plane> aPlane;
         for (TopExp_Explorer aFace(aSolid, TopAbs_FACE); aFace.More(); aFace.Next())
         {
+          checkCancelled();
           ++aFaces;
           const auto aCurrent =
             occ::handle<Geom_Plane>::DownCast(BRep_Tool::Surface(TopoDS::Face(aFace.Current())));
@@ -1735,8 +1815,10 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     theSewing.Add(theFace);
   }
 
-  TopoDS_Solid sewFrontTrim(double theTolerance)
+  TopoDS_Solid sewFrontTrim(double theTolerance, const Message_ProgressRange& theRange)
   {
+    Message_ProgressScope aProgress(theRange, "Trim front screw envelope", 2);
+    checkCancelled();
     if (capJoins.size() != 1 || capJoins.front().lag <= 0.0)
     {
       throw Standard_ConstructionError("Expected one front cap/lateral join with positive lag");
@@ -1752,6 +1834,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     double                                           aLateralU = 0.0;
     for (const auto& aPatch : inputPatches)
     {
+      checkCancelled();
       const bool aCap     = std::string_view(aPatch.kind) == "front chord";
       const bool aLateral = std::string_view(aPatch.kind) == "lateral contact"
                             && aPatch.part == aJoin.part && aPatch.side == aJoin.branch
@@ -1787,10 +1870,13 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             new NCollection_HArray1<gp_Pnt2d>(1, theB - theA + 1));
           for (int anIndex = theA; anIndex <= theB; ++anIndex)
           {
+            checkCancelled();
             aPoints->SetValue(anIndex - theA + 1, theBoundary[anIndex]);
           }
           Geom2dAPI_Interpolate aFit(aPoints, false, 1e-10);
+          checkCancelled();
           aFit.Perform();
+          checkCancelled();
           aWire.Add(BRepBuilderAPI_MakeEdge(aFit.Curve(), aSupport).Edge());
         };
         const auto anAddSegment = [&](const gp_Pnt2d& theA, const gp_Pnt2d& theB) {
@@ -1858,6 +1944,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         auto aBoundary = aJoin.finalBoundary;
         for (auto& aSample : aBoundary)
         {
+          checkCancelled();
           const double aProfileStation = 0.5 * (1.0 - std::cos(THE_PI * aSample.X()));
           const double anInterval = (aProfileStation - aPatch.first) / (aPatch.last - aPatch.first);
           if (anInterval < 0.0 || anInterval > 1.0)
@@ -1875,12 +1962,19 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     }
     for (int anIndex = 0; anIndex <= 128; ++anIndex)
     {
+      checkCancelled();
       const double aT = (angle - aJoin.lag) * anIndex / 128.0;
       aMaxGap         = std::max(aMaxGap,
-                         aCapSupport->Value(aJoin.capU, aJoin.lag + aT)
-                           .Distance(aLateralSupport->Value(aLateralU, aT)));
+                                 aCapSupport->Value(aJoin.capU, aJoin.lag + aT)
+                                   .Distance(aLateralSupport->Value(aLateralU, aT)));
     }
-    aTrimmed.Perform();
+    {
+      Message_ProgressScope aSewProgress(aProgress.Next(), "Sew front screw trim", 1);
+      checkCancelled();
+      aTrimmed.Perform(aSewProgress.Next());
+      checkCancelled();
+    }
+    checkCancelled();
     const auto& aCapImage =
       aTrimmed.IsModified(aCapStrip) ? aTrimmed.Modified(aCapStrip) : aCapStrip;
     const auto& aLateralImage =
@@ -1888,8 +1982,10 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     int aShared = 0;
     for (TopExp_Explorer aFirst(aCapImage, TopAbs_EDGE); aFirst.More(); aFirst.Next())
     {
+      checkCancelled();
       for (TopExp_Explorer aLast(aLateralImage, TopAbs_EDGE); aLast.More(); aLast.Next())
       {
+        checkCancelled();
         if (aFirst.Current().IsSame(aLast.Current()))
         {
           ++aShared;
@@ -1901,13 +1997,15 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       throw Standard_ConstructionError(
         "Front cap and lateral faces did not share the helical trim edge");
     }
-    const auto&                             aShell = aTrimmed.SewedShape();
+    Message_ProgressScope anEndpointProgress(aProgress.Next(), "Trim screw endpoint caps", 4);
+    const auto&           aShell = aTrimmed.SewedShape();
     std::array<std::vector<TopoDS_Edge>, 2> anEndpointLoops;
     TopoDS_Edge  anOldStartCap, anOldStartBand, aNewStartCap, aNewStartBand;
     TopoDS_Face  aStartCap, aStartBand;
     TopoDS_Shape anEndCapResult, anOldEndCap;
     for (int anIndex = 1; anIndex <= aTrimmed.NbFreeEdges(); ++anIndex)
     {
+      checkCancelled();
       const auto& aFree = aTrimmed.FreeEdge(anIndex);
       double      aFrom, aTo;
       const auto  aCurve = BRep_Tool::Curve(aFree, aFrom, aTo);
@@ -1916,6 +2014,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         double aStartPlane = 0.0, anEndPlane = 0.0;
         for (int aStepIndex = 0; aStepIndex <= 64; ++aStepIndex)
         {
+          checkCancelled();
           const auto aPoint = aCurve->Value(aFrom + (aTo - aFrom) * aStepIndex / 64.0);
           aStartPlane = std::max(aStartPlane, std::abs(gp_Vec(base, aPoint).Dot(axis) - width));
           anEndPlane =
@@ -1932,12 +2031,15 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       }
       for (const auto& [aFace, aLabel] : aTrimInputs)
       {
+        checkCancelled();
         const auto& anImage = aTrimmed.IsModified(aFace) ? aTrimmed.Modified(aFace) : aFace;
         for (TopExp_Explorer aFaces(anImage, TopAbs_FACE); aFaces.More(); aFaces.Next())
         {
+          checkCancelled();
           const auto& aSupport = TopoDS::Face(aFaces.Current());
           for (TopExp_Explorer anEdges(aSupport, TopAbs_EDGE); anEdges.More(); anEdges.Next())
           {
+            checkCancelled();
             if (!anEdges.Current().IsSame(aFree))
             {
               continue;
@@ -1992,6 +2094,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       std::vector<gp_Pnt> aCorners;
       for (const auto& anEdge : aLoop)
       {
+        checkCancelled();
         double     aFirst, aLast;
         const auto aCurve = BRep_Tool::Curve(anEdge, aFirst, aLast);
         aCorners.push_back(aCurve->Value(aFirst));
@@ -2001,8 +2104,10 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       double aDiameter = 0.0;
       for (const auto& aFirst : aCorners)
       {
+        checkCancelled();
         for (const auto& aLast : aCorners)
         {
+          checkCancelled();
           if (aFirst.SquareDistance(aLast) > aDiameter)
           {
             anA       = aFirst;
@@ -2015,6 +2120,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       std::vector<gp_Pnt> aCrossings;
       for (const auto& anEdge : aLoop)
       {
+        checkCancelled();
         double     aLo, aHi;
         const auto aCurve = BRep_Tool::Curve(anEdge, aLo, aHi);
         const auto aValue = [&](double theT) {
@@ -2027,6 +2133,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         }
         for (int aStepIndex = 0; aStepIndex < 40; ++aStepIndex)
         {
+          checkCancelled();
           const double aMid = (aLo + aHi) / 2.0;
           if ((aValue(aMid) < 0.0) == aSign)
           {
@@ -2049,6 +2156,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           BRepBuilderAPI_MakeWire aWire;
           for (const auto& anEdge : aLoop)
           {
+            checkCancelled();
             double     aFirst, aLast;
             const auto aCurve = BRep_Tool::Curve(anEdge, aFirst, aLast);
             const auto aProjected =
@@ -2070,7 +2178,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           }
           const auto& anOldEnd =
             aTrimmed.IsModified(aCap->face) ? aTrimmed.Modified(aCap->face) : aCap->face;
-          BRepAlgoAPI_Cut aSubtract(anOldEnd, aRegion.Face());
+          checkCancelled();
+          BRepAlgoAPI_Cut aSubtract(anOldEnd, aRegion.Face(), anEndpointProgress.Next());
+          checkCancelled();
           if (aSubtract.HasErrors() || aSubtract.Shape().IsNull())
           {
             throw Standard_ConstructionError("Final cap trim subtraction failed");
@@ -2127,11 +2237,12 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       BRepBuilderAPI_MakeWire aWire;
       for (const auto& anEdge : {theOldEdge, theNewEdge, aRim})
       {
+        checkCancelled();
         double     aFirst, aLast, aFitTolerance = 1e-6;
-        const auto aCurve     = BRep_Tool::Curve(anEdge, aFirst, aLast);
-        auto       aProjected = anEdge.IsSame(theOldEdge)
-                                  ? BRep_Tool::CurveOnSurface(anEdge, theFace, aFirst, aLast)
-                                  : GeomProjLib::Curve2d(aCurve, aFirst, aLast, aSupport, aFitTolerance);
+        const auto aCurve = BRep_Tool::Curve(anEdge, aFirst, aLast);
+        auto aProjected = anEdge.IsSame(theOldEdge)
+                            ? BRep_Tool::CurveOnSurface(anEdge, theFace, aFirst, aLast)
+                            : GeomProjLib::Curve2d(aCurve, aFirst, aLast, aSupport, aFitTolerance);
         if (aProjected.IsNull())
         {
           constexpr int aSamples = 25;
@@ -2144,6 +2255,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
           aFitTolerance = 0.0;
           for (int anIndex = 1; anIndex <= aSamples; ++anIndex)
           {
+            checkCancelled();
             const double aT = aFirst + (aLast - aFirst) * (anIndex - 1.0) / (aSamples - 1.0);
             GeomAPI_ProjectPointOnSurf aProject(aCurve->Value(aT),
                                                 aSupport,
@@ -2163,7 +2275,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             aFitTolerance = std::max(aFitTolerance, aProject.LowerDistance());
           }
           Geom2dAPI_Interpolate anInterpolate(aPoints, aParameters, false, 1e-10);
+          checkCancelled();
           anInterpolate.Perform();
+          checkCancelled();
           aProjected = anInterpolate.Curve();
         }
         if (aFitTolerance > 1e-5)
@@ -2176,6 +2290,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         for (TopExp_Explorer aVertices(aProjectedEdge, TopAbs_VERTEX); aVertices.More();
              aVertices.Next())
         {
+          checkCancelled();
           aBuilder.UpdateVertex(TopoDS::Vertex(aVertices.Current()), theTolerance * 0.1);
         }
         aWire.Add(aProjectedEdge);
@@ -2198,7 +2313,9 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       {
         throw Standard_ConstructionError("Start cap or rounded-band cutter is invalid");
       }
-      BRepAlgoAPI_Cut aCut(theFace, aRegion.Face());
+      checkCancelled();
+      BRepAlgoAPI_Cut aCut(theFace, aRegion.Face(), anEndpointProgress.Next());
+      checkCancelled();
       if (aCut.HasErrors() || aCut.Shape().IsNull())
       {
         throw Standard_ConstructionError("Start cap or rounded-band subtraction failed");
@@ -2210,6 +2327,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     BRepBuilderAPI_Sewing aClosed(0.8 * theTolerance);
     for (TopExp_Explorer aFaces(aShell, TopAbs_FACE); aFaces.More(); aFaces.Next())
     {
+      checkCancelled();
       if (!aFaces.Current().IsSame(aStartCap) && !aFaces.Current().IsSame(aStartBand)
           && !aFaces.Current().IsSame(anOldEndCap))
       {
@@ -2218,12 +2336,16 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     }
     for (const auto& aReplacement : {aCapResult, aBandResult, anEndCapResult})
     {
+      checkCancelled();
       for (TopExp_Explorer aFaces(aReplacement, TopAbs_FACE); aFaces.More(); aFaces.Next())
       {
+        checkCancelled();
         aClosed.Add(aFaces.Current());
       }
     }
-    aClosed.Perform();
+    checkCancelled();
+    aClosed.Perform(anEndpointProgress.Next());
+    checkCancelled();
     const auto& aResult = aClosed.SewedShape();
     if (!aResult.IsNull() && aResult.ShapeType() == TopAbs_SHELL && aClosed.NbFreeEdges() == 0
         && aClosed.NbMultipleEdges() == 0)
@@ -2231,6 +2353,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       auto       aSolid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(aResult)).Solid();
       const bool aValid =
         BRepLib::OrientClosedSolid(aSolid) && BRepCheck_Analyzer(aSolid).IsValid();
+      checkCancelled();
       if (aValid)
       {
         return aSolid;
@@ -2267,10 +2390,12 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       {
         throw Standard_ConstructionError("Could not build a valid wheel envelope patch");
       }
+      checkCancelled();
       addPatch(theSewing, aFace.Face(), "lateral contact", thePart, theA, theB, aBranch);
       ++theCount;
       for (int anIndex = 0; anIndex < 3 * THE_PROFILE_INTERVALS; ++anIndex)
       {
+        checkCancelled();
         const double aU = (anIndex + 0.5) / (3.0 * THE_PROFILE_INTERVALS);
         for (int aSecondIndex = 0; aSecondIndex < timeIntervals; ++aSecondIndex)
         {
@@ -2297,6 +2422,7 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
     addEndpointBand(aCollector, thePart, theA, theB, theLast, theHasContact);
     for (int anIndex = 1; anIndex <= aCollector.Count(); ++anIndex)
     {
+      checkCancelled();
       addPatch(theSewing,
                TopoDS::Face(aCollector.Input(anIndex)),
                "endpoint band",
@@ -2310,20 +2436,27 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
   TopoDS_Solid buildTrimmed(const TopoDS_Solid&          theBody,
                             double                       theTolerance,
                             const Message_ProgressRange& theRange)
+  try
   {
+    CancellationGuard     aCancellation(*this, theRange);
     Message_ProgressScope aProgress(theRange, "Trim screw envelope", int(bands.size()) + 3);
     BRepBuilderAPI_Sewing aSewing(0.8 * theTolerance);
     int                   aCount = 0;
     double                aWorst = 0.0;
     for (int aPart = 0; aPart < static_cast<int>(bands.size()); ++aPart)
     {
+      checkCancelled();
       if (!aProgress.More())
       {
         return {};
       }
       const std::vector<double> aBoundaries = ContactBoundaries(aPart);
+      Message_ProgressScope     aFitProgress(aProgress.Next(),
+                                             "Fit screw contact ribbons",
+                                             int(aBoundaries.size()));
       for (std::size_t anIndex = 1; anIndex < aBoundaries.size(); ++anIndex)
       {
+        checkCancelled();
         const double anA = aBoundaries[anIndex - 1], aB = aBoundaries[anIndex],
                      aMid = 0.5 * (anA + aB);
         if (discriminant(aPart, aMid) > 0.0)
@@ -2336,8 +2469,8 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
         {
           addEndpointPatch(aSewing, aPart, anA, aB, equation(profile(aPart, aMid)).c > 0.0, false);
         }
+        aFitProgress.Next();
       }
-      aProgress.Next();
     }
     if (!aProgress.More())
     {
@@ -2348,21 +2481,39 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
       throw Standard_ConstructionError("Screw envelope missed the sampled fit tolerance");
     }
 
-    addCap(aSewing, false);
-    addCap(aSewing, true);
-    findBackTrimJoins(theBody);
-    aProgress.Next();
+    {
+      Message_ProgressScope aJoinProgress(aProgress.Next(), "Find screw cap trim joins", 3);
+      addCap(aSewing, false);
+      aJoinProgress.Next();
+      checkCancelled();
+      addCap(aSewing, true);
+      aJoinProgress.Next();
+      checkCancelled();
+      findBackTrimJoins(theBody);
+    }
     if (!aProgress.More())
     {
       return {};
     }
-    const TopoDS_Solid aFrontTrimmed = sewFrontTrim(theTolerance);
-    aProgress.Next();
+    const TopoDS_Solid aFrontTrimmed = sewFrontTrim(theTolerance, aProgress.Next());
     if (!aProgress.More())
     {
       return {};
     }
-    const TopoDS_Solid aResult = checkBackTrim(aFrontTrimmed, theTolerance, theBody);
+    const TopoDS_Solid aResult =
+      checkBackTrim(aFrontTrimmed, theTolerance, theBody, aProgress.Next());
     return aProgress.More() ? aResult : TopoDS_Solid();
+  }
+  catch (const ScrewSweepCancelled&)
+  {
+    return {};
+  }
+  catch (const Standard_Failure&)
+  {
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
+    throw;
   }
 };

@@ -36,6 +36,8 @@ namespace
 #include "BRepSolidSweep_ScrewTrim.pxx"
 } // namespace
 
+void BRepSolidSweep_CheckSolid(const TopoDS_Solid& theSolid);
+
 TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(const TopoDS_Solid&                      theSolid,
                                                  const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
                                                  const Message_ProgressRange&             theRange);
@@ -116,7 +118,11 @@ TopoDS_Solid buildBuriedBranchEnvelope(ScrewEnvelope&                           
     theMotion.Angle,
     anAdvance,
     aTolerance};
-  const auto aBody = readBody(aWorkingSource, aWorkingMotion);
+  const auto aBody = readBody(aWorkingSource, aWorkingMotion, theRange);
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
   if (!aBody)
   {
     return aTrim(theEnvelope, theSource, theMotion);
@@ -130,7 +136,12 @@ TopoDS_Solid buildBuriedBranchEnvelope(ScrewEnvelope&                           
   }
   const TopoDS_Solid aResult =
     TopoDS::Solid(BRepBuilderAPI_Transform(aWorkingResult, aToWorking.Inverted()).Shape());
-  if (!BRepCheck_Analyzer(aResult).IsValid())
+  const bool isValid = BRepCheck_Analyzer(aResult).IsValid();
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  if (!isValid)
   {
     throw Standard_ConstructionError("Scaled screw envelope did not produce a valid solid");
   }
@@ -165,21 +176,31 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
   {
     throw Standard_ConstructionError("Invalid screw motion or surface tolerance");
   }
-  if (theSolid.IsNull() || !BRepCheck_Analyzer(theSolid).IsValid())
+  BRepSolidSweep_CheckSolid(theSolid);
+  if (theRange.UserBreak())
   {
-    throw Standard_ConstructionError("Expected a valid solid for screw sweep");
+    return {};
   }
   if (theMotion.Angle <= Precision::Angular())
   {
     return theRange.More() ? theSolid : TopoDS_Solid();
   }
-  const auto aBody = readBody(theSolid, theMotion);
+  const auto aBody = readBody(theSolid, theMotion, theRange);
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
   if (!aBody)
   {
     return BRepSolidSweep_BuildContactEnvelope(theSolid, theMotion, theRange);
   }
   ScrewEnvelope anEnvelope(*aBody, theMotion);
-  if (!anEnvelope.HasTangentMeridian())
+  const bool    hasTangentMeridian = anEnvelope.HasTangentMeridian();
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  if (!hasTangentMeridian)
   {
     return BRepSolidSweep_BuildContactEnvelope(theSolid, theMotion, theRange);
   }
@@ -199,9 +220,17 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
   bool                                       hasHiddenBranches = false;
   for (int aPart = 0; aPart < int(anEnvelope.bands.size()); ++aPart)
   {
-    const auto aBranches = anEnvelope.HiddenCylinderBranches(aPart);
+    const auto aBranches = anEnvelope.HiddenCylinderBranches(aPart, theRange);
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
     aHidden.push_back(aBranches);
     hasHiddenBranches = hasHiddenBranches || aBranches[0] || aBranches[1];
+  }
+  if (theRange.UserBreak())
+  {
+    return {};
   }
   if (hasHiddenBranches)
   {

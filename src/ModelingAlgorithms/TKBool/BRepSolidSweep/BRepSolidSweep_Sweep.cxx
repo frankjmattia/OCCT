@@ -60,15 +60,7 @@
 #include <cmath>
 #include <vector>
 
-namespace
-{
-bool IsFinite(const gp_XYZ& theCoordinates)
-{
-  return std::isfinite(theCoordinates.X()) && std::isfinite(theCoordinates.Y())
-         && std::isfinite(theCoordinates.Z());
-}
-
-void CheckSolid(const TopoDS_Solid& theSolid)
+void BRepSolidSweep_CheckSolid(const TopoDS_Solid& theSolid)
 {
   if (theSolid.IsNull() || !TopExp_Explorer(theSolid, TopAbs_FACE).More()
       || !BRepCheck_Analyzer(theSolid).IsValid())
@@ -82,6 +74,14 @@ void CheckSolid(const TopoDS_Solid& theSolid)
       throw Standard_ConstructionError("Expected a solid bounded by closed shells");
     }
   }
+}
+
+namespace
+{
+bool IsFinite(const gp_XYZ& theCoordinates)
+{
+  return std::isfinite(theCoordinates.X()) && std::isfinite(theCoordinates.Y())
+         && std::isfinite(theCoordinates.Z());
 }
 
 TopoDS_Solid FuseSweep(const TopoDS_Solid&                   theStart,
@@ -137,7 +137,7 @@ TopoDS_Solid FuseSweep(const TopoDS_Solid&                   theStart,
   {
     throw Standard_ConstructionError("The sweep did not produce a single solid");
   }
-  CheckSolid(TopoDS::Solid(aResult));
+  BRepSolidSweep_CheckSolid(TopoDS::Solid(aResult));
   return theRange.More() ? TopoDS::Solid(aResult) : TopoDS_Solid();
 }
 
@@ -222,7 +222,7 @@ TopoDS_Solid SweepTranslation(const TopoDS_Solid&          theSolid,
       }
       const TopoDS_Solid aResult =
         BRepPrimAPI_MakeCylinder(gp_Ax2(aBase, aCylinder.Axis), aCylinder.Radius, aHeight).Solid();
-      CheckSolid(aResult);
+      BRepSolidSweep_CheckSolid(aResult);
       return theRange.More() ? aResult : TopoDS_Solid();
     }
     if (aSurface.GetType() != GeomAbs_Plane)
@@ -260,7 +260,7 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
   {
     return {};
   }
-  CheckSolid(theSolid);
+  BRepSolidSweep_CheckSolid(theSolid);
   return SweepTranslation(theSolid, theTranslation, theRange);
 }
 
@@ -614,7 +614,7 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
     throw Standard_ConstructionError("Expected finite helix parameters and positive fit tolerance");
   }
 
-  CheckSolid(theSolid);
+  BRepSolidSweep_CheckSolid(theSolid);
   const CylinderGeometry aCylinder = ReadCylinder(theSolid);
   const double           anAngle   = std::abs(theMotion.Angle);
   if (anAngle <= Precision::Angular())
@@ -847,7 +847,7 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&                 the
   {
     throw Standard_ConstructionError("Expected at least one offset");
   }
-  CheckSolid(theSolid);
+  BRepSolidSweep_CheckSolid(theSolid);
   for (const gp_Vec& anOffset : theOffsets)
   {
     if (theRange.UserBreak())
@@ -1013,7 +1013,7 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
   {
     throw Standard_ConstructionError("Expected an arc angle within [-pi, pi]");
   }
-  CheckSolid(theSolid);
+  BRepSolidSweep_CheckSolid(theSolid);
   const CylinderGeometry aCylinder      = ReadCylinder(theSolid);
   const gp_Dir&          aPathDirection = aPathAxis.Direction();
   if (!aCylinder.Axis.IsParallel(aPathDirection, Precision::Angular()))

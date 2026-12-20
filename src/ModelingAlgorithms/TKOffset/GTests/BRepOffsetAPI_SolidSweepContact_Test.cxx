@@ -28,6 +28,7 @@
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <GProp_GProps.hxx>
 #include <Message_ProgressIndicator.hxx>
+#include <Message_ProgressScope.hxx>
 #include <NCollection_List.hxx>
 #include <Standard_ConstructionError.hxx>
 #include <TopExp_Explorer.hxx>
@@ -47,6 +48,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 namespace
 {
@@ -490,5 +492,142 @@ TEST(BRepOffsetAPI_SolidSweepContactTest, GeneralScrewBuildCanBeCancelledAndRetr
   aBuilder.Build();
   ASSERT_TRUE(aBuilder.IsDone());
   EXPECT_TRUE(BRepCheck_Analyzer(aBuilder.Solid()).IsValid());
+  EXPECT_TRUE(BRepCheck_Analyzer(aBody).IsValid());
+}
+
+namespace
+{
+struct CancellationStage
+{
+  const char* Name;
+  const char* Ancestor;
+};
+
+class CancelInSweepStage : public Message_ProgressIndicator
+{
+public:
+  explicit CancelInSweepStage(const CancellationStage& theStage)
+      : myStage(theStage)
+  {
+  }
+
+  bool WasReached() const { return myCancel.load(); }
+
+protected:
+  bool UserBreak() override { return myCancel.load(); }
+
+  void Show(const Message_ProgressScope& theScope, bool) override
+  {
+    // Only arm cancellation after work has advanced inside the requested stage.
+    // A scope's closing report alone would not exercise cancellation in that stage.
+    for (const Message_ProgressScope* aScope = &theScope; aScope != nullptr;
+         aScope                              = aScope->Parent())
+    {
+      if (aScope->Name() == nullptr || std::string_view(aScope->Name()) != myStage.Name
+          || aScope->Value() <= 0.0 || aScope->Value() >= aScope->MaxValue())
+      {
+        continue;
+      }
+
+      for (const Message_ProgressScope* aParent = aScope->Parent(); aParent != nullptr;
+           aParent                              = aParent->Parent())
+      {
+        if (aParent->Name() != nullptr && std::string_view(aParent->Name()) == myStage.Ancestor)
+        {
+          myCancel.store(true);
+          return;
+        }
+      }
+    }
+  }
+
+private:
+  CancellationStage myStage;
+  std::atomic_bool  myCancel{false};
+};
+
+template <std::size_t N>
+void checkSpecializedCancellation(const TopoDS_Solid&                              theBody,
+                                  const BRepOffsetAPI_MakeSolidSweep::ScrewMotion& theMotion,
+                                  const std::array<CancellationStage, N>&          theStages)
+{
+  ASSERT_FALSE(theBody.IsNull());
+  ASSERT_TRUE(BRepCheck_Analyzer(theBody).IsValid());
+  BRepOffsetAPI_MakeSolidSweep aBuilder(theBody, theMotion);
+  aBuilder.Build();
+  ASSERT_TRUE(aBuilder.IsDone());
+  const TopoDS_Solid  aReference    = aBuilder.Solid();
+  const TopoDS_Shape& aStoredResult = aBuilder.Shape();
+  ASSERT_TRUE(BRepCheck_Analyzer(aReference).IsValid());
+
+  for (const CancellationStage& aStage : theStages)
+  {
+    SCOPED_TRACE(aStage.Name);
+    const occ::handle<CancelInSweepStage> aProgress = new CancelInSweepStage(aStage);
+    ASSERT_NO_THROW(aBuilder.Build(aProgress->Start()));
+    ASSERT_TRUE(aProgress->WasReached());
+    EXPECT_FALSE(aBuilder.IsDone());
+    EXPECT_TRUE(aStoredResult.IsNull());
+
+    ASSERT_NO_THROW(aBuilder.Build());
+    ASSERT_TRUE(aBuilder.IsDone());
+    ASSERT_TRUE(BRepCheck_Analyzer(aBuilder.Solid()).IsValid());
+    EXPECT_NEAR(solidVolume(aBuilder.Solid()), solidVolume(aReference), 1.0e-7);
+    EXPECT_TRUE(BRepCheck_Analyzer(theBody).IsValid());
+  }
+}
+} // namespace
+
+TEST(BRepOffsetAPI_SolidSweepContactTest, SpecializedScrewFitAndSewCanBeCancelledAndRetried)
+{
+  const gp_Ax2       aFrame(gp_Pnt(0.0, 1.0, 0.0), gp::DZ(), gp::DX());
+  const TopoDS_Solid aBody = makeRoundedCylinder(aFrame, 0.5, 0.4, 0.05);
+  // A larger advance retains both branches of the cylindrical contact band.
+  const BRepOffsetAPI_MakeSolidSweep::ScrewMotion aMotion{gp::OX(),
+                                                          std::acos(-1.0) / 6.0,
+                                                          8.0,
+                                                          1.0e-4};
+  checkSpecializedCancellation(
+    aBody,
+    aMotion,
+    std::array<CancellationStage, 2>{
+      {{"Fit screw contact ribbons", "Build screw envelope"}, {"Sewing", "Sew screw envelope"}}});
+}
+
+TEST(BRepOffsetAPI_SolidSweepContactTest, BuriedScrewTrimCanBeCancelledAndRetried)
+{
+  const gp_Ax2       aFrame(gp_Pnt(0.0, 1.0, 0.0), gp::DZ(), gp::DX());
+  const TopoDS_Solid aBody = makeRoundedCylinder(aFrame, 0.5, 0.4, 0.05);
+  // The same motion as RoundedScrewCut enters the buried-branch trim path.
+  const BRepOffsetAPI_MakeSolidSweep::ScrewMotion aMotion{gp::OX(),
+                                                          std::acos(-1.0) / 6.0,
+                                                          4.0,
+                                                          1.0e-4};
+  checkSpecializedCancellation(aBody,
+                               aMotion,
+                               std::array<CancellationStage, 2>{
+                                 {{"Fit screw contact ribbons", "Build and trim screw envelope"},
+                                  {"Trim sweep envelope", "Build and trim screw envelope"}}});
+}
+
+TEST(BRepOffsetAPI_SolidSweepContactTest, SpecializedScrewCapJoinCanBeCancelled)
+{
+  // Move the screw axis close enough to the cylinder that the axial
+  // velocity changes sign across its caps, selecting the cap-trim path.
+  const gp_Ax2       aFrame(gp_Pnt(0.0, 0.3, 0.0), gp::DZ(), gp::DX());
+  const TopoDS_Solid aBody = makeRoundedCylinder(aFrame, 0.5, 0.4, 0.05);
+  ASSERT_FALSE(aBody.IsNull());
+  ASSERT_TRUE(BRepCheck_Analyzer(aBody).IsValid());
+
+  const BRepOffsetAPI_MakeSolidSweep::ScrewMotion aMotion{gp::OX(),
+                                                          std::acos(-1.0) / 6.0,
+                                                          4.0,
+                                                          1.0e-4};
+  BRepOffsetAPI_MakeSolidSweep                    aBuilder(aBody, aMotion);
+  const occ::handle<CancelInSweepStage>           aProgress =
+    new CancelInSweepStage({"Find screw cap trim joins", "Trim screw envelope"});
+  ASSERT_NO_THROW(aBuilder.Build(aProgress->Start()));
+  ASSERT_TRUE(aProgress->WasReached());
+  EXPECT_FALSE(aBuilder.IsDone());
   EXPECT_TRUE(BRepCheck_Analyzer(aBody).IsValid());
 }

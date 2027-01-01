@@ -18,6 +18,12 @@
 #include <Adaptor3d_CurveOnSurface.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <BRep_Builder.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <ElSLib.hxx>
+#include <Geom2d_BSplineCurve.hxx>
+#include <Message_ProgressScope.hxx>
+#include <NCollection_Array1.hxx>
 #include <BRep_Tool.hxx>
 #include <Geom2d_Curve.hxx>
 #include <BRepAlgoAPI_Section.hxx>
@@ -25,6 +31,7 @@
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Trsf.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
@@ -950,6 +957,277 @@ inline std::optional<OrbitInterval> ExposedPlanarChord(const gp_Pnt& theFirst,
   }
   const double aRoot = aFirst / (aFirst - aLast);
   return aFirst > 0.0 ? OrbitInterval{0.0, aRoot} : OrbitInterval{aRoot, 1.0};
+}
+
+//! Fraction on a planar screw contact chord whose point returns to the same
+//! infinite plane after the signed lag. The chord endpoints satisfy zero normal
+//! velocity. Zero lag denotes the limiting fold; cap bounds must be checked by
+//! the caller. Nonisolated planar branches require a different construction.
+inline std::optional<double> PlanarRecontactFraction(const gp_Pnt& theFirst,
+                                                     const gp_Pnt& theLast,
+                                                     const gp_Dir& theOutward,
+                                                     const gp_Ax1& theAxis,
+                                                     double        theRise,
+                                                     double        theLag)
+{
+  if (!std::isfinite(theRise) || !std::isfinite(theLag))
+  {
+    throw Standard_ConstructionError("Invalid planar screw recontact motion");
+  }
+  const gp_Vec anOmega(theAxis.Direction());
+  const gp_Vec aNormal(theOutward);
+  const auto   aRadialDistance = [&](const gp_Pnt& thePoint) {
+    const gp_Vec anOffset(theAxis.Location(), thePoint);
+    return aNormal.Dot(anOffset - anOffset.Dot(anOmega) * anOmega);
+  };
+  const double aFirst    = aRadialDistance(theFirst);
+  const double aLast     = aRadialDistance(theLast);
+  const double aDelta    = aLast - aFirst;
+  const double anAdvance = theRise * aNormal.Dot(anOmega);
+  if (!std::isfinite(aDelta) || !std::isfinite(anAdvance) || aDelta == 0.0 || anAdvance == 0.0)
+  {
+    throw Standard_ConstructionError("Planar screw recontact is not isolated");
+  }
+
+  // Signed plane distance is A*(cos(lag)-1) + advance*(lag-sin(lag)).
+  // Preserve the unwrapped lag in the numerator and avoid cancellation at zero.
+  double aRatio;
+  if (std::abs(theLag) < 0.01)
+  {
+    const double aSquare = theLag * theLag;
+    aRatio               = theLag * (1.0 / 3.0 + aSquare * (1.0 / 90.0 + aSquare / 2520.0));
+  }
+  else
+  {
+    const double aReduced = std::remainder(theLag, 2.0 * std::acos(-1.0));
+    if (aReduced == 0.0)
+    {
+      return std::nullopt;
+    }
+    const double aSinHalf = std::sin(0.5 * aReduced);
+    aRatio                = (theLag - std::sin(aReduced)) / (2.0 * aSinHalf * aSinHalf);
+  }
+  const double aFraction = (anAdvance * aRatio - aFirst) / aDelta;
+  if (!std::isfinite(aFraction))
+  {
+    throw Standard_ConstructionError("Could not resolve planar screw recontact");
+  }
+  return aFraction >= 0.0 && aFraction <= 1.0 ? std::optional<double>(aFraction) : std::nullopt;
+}
+
+//! Build a shared edge on a verified short planar recontact branch. The ribbon
+//! must be the affine-generator surface from FitScrewContactRibbon; its fitted
+//! motion-angle knots supply the existing Hermite error bound. The endpoint is
+//! the placed planar face at theFixedAngle. Visibility and support switches
+//! belong to the caller; this function constructs only the specified branch.
+inline TopoDS_Edge MakePlanarRecontactEdge(const TopoDS_Edge&           theChord,
+                                           const TopoDS_Face&           theRibbon,
+                                           const TopoDS_Face&           theEndpoint,
+                                           const gp_Ax1&                theAxis,
+                                           double                       theRise,
+                                           double                       theFixedAngle,
+                                           const OrbitInterval&         theLag,
+                                           double                       theTolerance,
+                                           const Message_ProgressRange& theRange = {})
+{
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  const double aMaxLag = std::max(std::abs(theLag.First), std::abs(theLag.Last));
+  if (!(theLag.First < theLag.Last) || !std::isfinite(aMaxLag) || aMaxLag >= 0.5 * std::acos(-1.0)
+      || !std::isfinite(theTolerance) || theTolerance < Precision::Confusion()
+      || !std::isfinite(theFixedAngle) || !std::isfinite(theRise))
+  {
+    throw Standard_ConstructionError("Invalid short planar recontact branch");
+  }
+  const BRepAdaptor_Curve   aChord(theChord);
+  const BRepAdaptor_Surface anEndpoint(theEndpoint);
+  const auto aRibbon = occ::down_cast<Geom_BSplineSurface>(BRep_Tool::Surface(theRibbon));
+  if (aChord.GetType() != GeomAbs_Line || anEndpoint.GetType() != GeomAbs_Plane || aRibbon.IsNull()
+      || aRibbon->UDegree() != 1 || aRibbon->NbUPoles() != 2 || aRibbon->VDegree() != 3
+      || aRibbon->NbUKnots() != 2 || aRibbon->IsURational() || aRibbon->IsVRational()
+      || aRibbon->IsUPeriodic() || aRibbon->IsVPeriodic()
+      || aRibbon->NbVPoles() != 3 * (aRibbon->NbVKnots() - 1) + 1)
+  {
+    throw Standard_ConstructionError("Planar recontact requires an affine contact ribbon");
+  }
+  const double aFirst = aChord.FirstParameter();
+  const double aLast  = aChord.LastParameter();
+  const gp_Pnt aP0    = aChord.Value(aFirst);
+  const gp_Pnt aP1    = aChord.Value(aLast);
+  const double aV0    = aRibbon->VKnot(1);
+  const double aV1    = aRibbon->VKnot(aRibbon->NbVKnots());
+  if (aRibbon->UKnot(1) != aFirst || aRibbon->UKnot(aRibbon->NbUKnots()) != aLast || aV0 != 0.0
+      || (theFixedAngle != aV0 && theFixedAngle != aV1) || aRibbon->UMultiplicity(1) != 2
+      || aRibbon->UMultiplicity(2) != 2
+      || aRibbon->Value(aFirst, aV0).Distance(aP0) > Precision::Confusion()
+      || aRibbon->Value(aLast, aV0).Distance(aP1) > Precision::Confusion()
+      || theFixedAngle + theLag.First < aV0 || theFixedAngle + theLag.Last > aV1)
+  {
+    throw Standard_ConstructionError("Planar recontact parameters do not match the ribbon");
+  }
+  const gp_Pln aPlane  = anEndpoint.Plane();
+  const gp_Dir aNormal = aPlane.Axis().Direction().Rotated(theAxis, -theFixedAngle);
+  const gp_Vec anOmega(theAxis.Direction());
+  const auto   aRadial = [&](const gp_Pnt& thePoint) {
+    const gp_Vec aOffset(theAxis.Location(), thePoint);
+    return aOffset - aOffset.Dot(anOmega) * anOmega;
+  };
+  const double aRadius   = std::max(aRadial(aP0).Magnitude(), aRadial(aP1).Magnitude());
+  const double aDelta    = gp_Vec(aNormal).Dot(aRadial(aP1) - aRadial(aP0));
+  const double anAdvance = theRise * gp_Vec(aNormal).Dot(anOmega);
+  if (aDelta == 0.0 || anAdvance == 0.0)
+  {
+    throw Standard_ConstructionError("Planar screw recontact is not isolated");
+  }
+  double     aMaxStep      = 0.0;
+  double     aControlError = 0.0;
+  const auto aPose         = [&](const gp_Pnt& thePoint, double theAngle) {
+    return thePoint.Rotated(theAxis, theAngle).Translated((theRise * theAngle) * anOmega);
+  };
+  const auto aVelocity = [&](const gp_Pnt& thePoint) {
+    return anOmega.Crossed(gp_Vec(theAxis.Location(), thePoint)) + theRise * anOmega;
+  };
+  const int aNbVKnots = aRibbon->NbVKnots();
+  if (aRibbon->VMultiplicity(1) != 4 || aRibbon->VMultiplicity(aNbVKnots) != 4)
+  {
+    throw Standard_ConstructionError("Screw contact ribbon is not clamped cubic");
+  }
+  for (int anIndex = 2; anIndex <= aNbVKnots; ++anIndex)
+  {
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
+    if (anIndex < aNbVKnots && aRibbon->VMultiplicity(anIndex) != 3)
+    {
+      throw Standard_ConstructionError("Screw contact ribbon does not have Hermite spans");
+    }
+    const double aT0 = aRibbon->VKnot(anIndex - 1);
+    const double aT1 = aRibbon->VKnot(anIndex);
+    const double aH  = aT1 - aT0;
+    aMaxStep         = std::max(aMaxStep, aH);
+    for (int aRow = 1; aRow <= 2; ++aRow)
+    {
+      const gp_Pnt&               aSource = aRow == 1 ? aP0 : aP1;
+      const gp_Pnt                aStart  = aPose(aSource, aT0);
+      const gp_Pnt                anEnd   = aPose(aSource, aT1);
+      const std::array<gp_Pnt, 4> aExpected{aStart,
+                                            aStart.Translated((aH / 3.0) * aVelocity(aStart)),
+                                            anEnd.Translated((-aH / 3.0) * aVelocity(anEnd)),
+                                            anEnd};
+      for (int aPole = 0; aPole <= 3; ++aPole)
+      {
+        aControlError =
+          std::max(aControlError,
+                   aExpected[aPole].Distance(aRibbon->Pole(aRow, 3 * (anIndex - 2) + aPole + 1)));
+      }
+    }
+  }
+  const double aRibbonError = aRadius * std::pow(aMaxStep, 4) / 384.0 + aControlError;
+  // Reserve the checked projection allowance as well as the ribbon fit error.
+  const double aRemainingError = theTolerance - aRibbonError - Precision::Confusion();
+  if (!(aRemainingError > 0.0))
+  {
+    throw Standard_ConstructionError("Screw ribbon exceeds the planar trim tolerance budget");
+  }
+
+  // The recontact ratio is N/D, where N and D are integrals of
+  // (1-r)*sin(r*lag) and (1-r)*cos(r*lag), respectively, over [0,1].
+  // Their derivative bounds through order two are 1/2, 1/6, 1/12.
+  // On this short interval D is bounded below by cos(maxLag)/2.
+  const double aDMin    = 0.5 * std::cos(aMaxLag);
+  const double aF0      = 0.5 / aDMin;
+  const double aF1      = (1.0 + aF0) / (6.0 * aDMin);
+  const double aF2      = ((1.0 + aF0) / 12.0 + aF1 / 3.0) / aDMin;
+  const double aScale   = aP0.Distance(aP1) * std::abs(anAdvance / aDelta);
+  const double aP1Bound = aScale * aF1;
+  const double aP2Bound = aScale * aF2;
+  // Linear interpolation of the exact spatial path and the affine contact
+  // parameter contributes h^2/8*(2*|p''|+2*|p'|+radius) to surface mismatch.
+  const double aErrorFactor = 2.0 * aP2Bound + 2.0 * aP1Bound + aRadius;
+  const double aStep        = std::sqrt(8.0 * aRemainingError / aErrorFactor);
+  const double aRequired    = std::ceil((theLag.Last - theLag.First) / aStep);
+  if (!std::isfinite(aRequired) || aRequired > 4096.0)
+  {
+    throw Standard_ConstructionError("Planar recontact exceeded fitting capacity");
+  }
+  const int                    aCount = std::max(1, int(aRequired)) + 1;
+  NCollection_Array1<gp_Pnt>   aPoints(1, aCount);
+  NCollection_Array1<gp_Pnt2d> aRibbonPoints(1, aCount), anEndpointPoints(1, aCount);
+  NCollection_Array1<double>   aKnots(1, aCount);
+  NCollection_Array1<int>      aMults(1, aCount);
+  Message_ProgressScope        aProgress(theRange, "Fit planar screw recontact", aCount);
+  for (int anIndex = 1; anIndex <= aCount; ++anIndex)
+  {
+    if (!aProgress.More())
+    {
+      return {};
+    }
+    const double aLag =
+      anIndex == aCount
+        ? theLag.Last
+        : theLag.First + (theLag.Last - theLag.First) * (anIndex - 1) / (aCount - 1);
+    const auto aFraction = PlanarRecontactFraction(aP0, aP1, aNormal, theAxis, theRise, aLag);
+    if (!aFraction)
+    {
+      throw Standard_ConstructionError("Planar recontact left the contact chord");
+    }
+    const double aTime  = theFixedAngle + aLag;
+    const gp_Pnt aPoint = aP0.Translated(*aFraction * gp_Vec(aP0, aP1))
+                            .Rotated(theAxis, aTime)
+                            .Translated((theRise * aTime) * anOmega);
+    double       aU, aV;
+    ElSLib::Parameters(aPlane, aPoint, aU, aV);
+    const gp_Pnt2d     anEndpointUV(aU, aV);
+    const TopAbs_State aState =
+      BRepClass_FaceClassifier(theEndpoint, anEndpointUV, Precision::Confusion()).State();
+    if (anEndpoint.Value(aU, aV).Distance(aPoint) > Precision::Confusion()
+        || (aState != TopAbs_IN && aState != TopAbs_ON))
+    {
+      throw Standard_ConstructionError("Planar recontact left the endpoint face");
+    }
+    aPoints(anIndex)          = anEndpoint.Value(aU, aV);
+    anEndpointPoints(anIndex) = anEndpointUV;
+    aRibbonPoints(anIndex)    = gp_Pnt2d(aFirst + *aFraction * (aLast - aFirst), aTime);
+    aKnots(anIndex)           = aLag;
+    aMults(anIndex)           = anIndex == 1 || anIndex == aCount ? 2 : 1;
+    aProgress.Next();
+  }
+  if (!aProgress.More())
+  {
+    return {};
+  }
+  const occ::handle<Geom_BSplineCurve>   aCurve = new Geom_BSplineCurve(aPoints, aKnots, aMults, 1);
+  const occ::handle<Geom2d_BSplineCurve> aRibbonCurve =
+    new Geom2d_BSplineCurve(aRibbonPoints, aKnots, aMults, 1);
+  const occ::handle<Geom2d_BSplineCurve> anEndpointCurve =
+    new Geom2d_BSplineCurve(anEndpointPoints, aKnots, aMults, 1);
+  BRepBuilderAPI_MakeEdge anEdgeBuilder(aCurve);
+  if (!anEdgeBuilder.IsDone())
+  {
+    throw Standard_ConstructionError("Could not build planar screw recontact edge");
+  }
+  TopoDS_Edge  anEdge = anEdgeBuilder.Edge();
+  BRep_Builder aBuilder;
+  aBuilder.UpdateEdge(anEdge, aRibbonCurve, theRibbon, theTolerance);
+  aBuilder.UpdateEdge(anEdge, anEndpointCurve, theEndpoint, theTolerance);
+  aBuilder.Range(anEdge, theRibbon, theLag.First, theLag.Last);
+  aBuilder.Range(anEdge, theEndpoint, theLag.First, theLag.Last);
+  aBuilder.SameRange(anEdge, true);
+  aBuilder.SameParameter(anEdge, true);
+  const double anEdgeTolerance = BRep_Tool::Tolerance(anEdge);
+  for (TopExp_Explorer anIt(anEdge, TopAbs_VERTEX); anIt.More(); anIt.Next())
+  {
+    const TopoDS_Vertex aVertex = TopoDS::Vertex(anIt.Current());
+    aBuilder.UpdateVertex(aVertex, anEdgeTolerance);
+  }
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  return anEdge;
 }
 
 //! Boundary of the swept occupancy and the stationary interval that supplied it.

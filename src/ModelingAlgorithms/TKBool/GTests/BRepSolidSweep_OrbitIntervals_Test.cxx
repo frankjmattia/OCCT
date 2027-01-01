@@ -18,11 +18,16 @@
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <BRep_Tool.hxx>
+#include <Geom2d_Curve.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <ElSLib.hxx>
+#include <gp_Pnt2d.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <GC_MakeArcOfCircle.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
@@ -39,6 +44,7 @@
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
 #include <TopoDS_Solid.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <gp.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Dir.hxx>
@@ -262,6 +268,180 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       EXPECT_NEAR(aLocalFold.X(), 0.5, 1.0e-7);
       EXPECT_NEAR(aLocalFold.Y(), 2.5408640292950944, 1.0e-7);
       EXPECT_NEAR(aLocalFold.Z(), 0.750518185351345, 1.0e-7);
+      const auto aFoldFraction =
+        BRepSolidSweep::PlanarRecontactFraction(aFirst, aLast, aSpindle, anAxis, aRise, 0.0);
+      ASSERT_TRUE(aFoldFraction.has_value());
+      EXPECT_NEAR(*aFoldFraction, aFold, 1.0e-12);
+      const auto aNearFold =
+        BRepSolidSweep::PlanarRecontactFraction(aFirst, aLast, aSpindle, anAxis, aRise, 1.0e-7);
+      ASSERT_TRUE(aNearFold.has_value());
+      EXPECT_NEAR(*aNearFold, aFold, 1.0e-6);
+      EXPECT_FALSE(
+        BRepSolidSweep::PlanarRecontactFraction(aFirst, aLast, aSpindle, anAxis, aRise, 2.0 * aPi));
+      EXPECT_FALSE(BRepSolidSweep::PlanarRecontactFraction(aFirst,
+                                                           aLast,
+                                                           aSpindle,
+                                                           anAxis,
+                                                           aRise,
+                                                           2.0 * aPi + 0.3));
+      const gp_Ax1 aReverseAxis(anAxis.Location(), anAxis.Direction().Reversed());
+      for (double aLag : {0.3, 0.4850390072217181, 0.5})
+      {
+        const auto aFraction =
+          BRepSolidSweep::PlanarRecontactFraction(aFirst, aLast, aSpindle, anAxis, aRise, aLag);
+        ASSERT_TRUE(aFraction.has_value());
+        const auto aReversed = BRepSolidSweep::PlanarRecontactFraction(aFirst,
+                                                                       aLast,
+                                                                       aSpindle,
+                                                                       aReverseAxis,
+                                                                       aRise,
+                                                                       -aLag);
+        ASSERT_TRUE(aReversed.has_value());
+        EXPECT_NEAR(*aFraction, *aReversed, 1.0e-12);
+        const gp_Pnt aPoint = aFirst.Translated(*aFraction * gp_Vec(aFirst, aLast));
+        const gp_Pnt aRecontact =
+          aPoint.Rotated(anAxis, aLag).Translated((aRise * aLag) * gp_Vec(anAxis.Direction()));
+        double aU, aV;
+        ElSLib::Parameters(aSurface.Plane(), aRecontact, aU, aV);
+        EXPECT_LT(aSurface.Value(aU, aV).Distance(aRecontact), 1.0e-9);
+        const BRepClass_FaceClassifier aFaceClassifier(aFace, gp_Pnt2d(aU, aV), 1.0e-7);
+        const gp_Pnt                   aLocal = aRecontact.Transformed(aPlacement.Inverted());
+        if (aLag == 0.3)
+        {
+          EXPECT_LT(aPoint.Distance(aContact), 1.0e-9);
+          EXPECT_EQ(aFaceClassifier.State(), TopAbs_IN);
+          EXPECT_NEAR(aBand->Last, aLag, 1.0e-6);
+        }
+        else if (aLag < 0.5)
+        {
+          EXPECT_NEAR(std::hypot(aLocal.Y(), aLocal.Z()), aFront, 1.0e-9);
+          EXPECT_EQ(aFaceClassifier.State(), TopAbs_ON);
+        }
+        else
+        {
+          EXPECT_GT(std::hypot(aLocal.Y(), aLocal.Z()), aFront);
+          EXPECT_EQ(aFaceClassifier.State(), TopAbs_OUT);
+        }
+      }
+      for (int anIndex = 1; anIndex <= 7; ++anIndex)
+      {
+        const double aLag = 0.1 + 0.3 * (anIndex - 1) / 6.0;
+        const auto   aFraction =
+          BRepSolidSweep::PlanarRecontactFraction(aFirst, aLast, aSpindle, anAxis, aRise, aLag);
+        ASSERT_TRUE(aFraction.has_value());
+        const gp_Pnt aPoint   = aFirst.Translated(*aFraction * gp_Vec(aFirst, aLast));
+        const auto   aVisible = BRepSolidSweep::FiniteContactBand(
+          anOracle.Occupied(aPoint, anAxis, aRise, -anAngle, anAngle, true),
+          anAngle);
+        ASSERT_TRUE(aVisible.has_value()) << aLag;
+        EXPECT_NEAR(aVisible->First, 0.0, 1.0e-7) << aLag;
+        EXPECT_NEAR(aVisible->Last, aLag, 1.0e-6) << aLag;
+        // The common edge is exterior on both support sides and has occupied
+        // material on the inward side of their normal bisector.
+        const gp_Pnt aSharedPoint =
+          aPoint.Rotated(anAxis, aLag).Translated((aRise * aLag) * gp_Vec(anAxis.Direction()));
+        const gp_Vec aBisector =
+          (gp_Vec(aSpindle) + gp_Vec(aSpindle.Rotated(anAxis, aLag))).Normalized();
+        const gp_Pnt anOutside = aSharedPoint.Translated(2.5e-6 * aBisector);
+        const gp_Pnt anInside  = aSharedPoint.Translated(-2.5e-6 * aBisector);
+        EXPECT_TRUE(anOracle.Occupied(anOutside, anAxis, aRise, -anAngle, 0.0, true).empty())
+          << aLag;
+        EXPECT_FALSE(anOracle.Occupied(anInside, anAxis, aRise, -anAngle, 0.0, true).empty())
+          << aLag;
+      }
+      constexpr double aTolerance = 1.0e-4;
+      double           aCurveFirst, aCurveLast;
+      const auto       aGeometry = BRep_Tool::Curve(anEdge, aCurveFirst, aCurveLast);
+      const occ::handle<Geom_TrimmedCurve> aGenerator =
+        new Geom_TrimmedCurve(aGeometry, aCurveFirst, aCurveLast);
+      const auto        aRibbon = BRepSolidSweep::FitScrewContactRibbon(aGenerator,
+                                                                        anAxis,
+                                                                        aRise,
+                                                                        anAngle,
+                                                                        0.25 * aTolerance);
+      const TopoDS_Face aRibbonFace =
+        BRepBuilderAPI_MakeFace(aRibbon, Precision::Confusion()).Face();
+      const TopoDS_Edge aShared = BRepSolidSweep::MakePlanarRecontactEdge(anEdge,
+                                                                          aRibbonFace,
+                                                                          aFace,
+                                                                          anAxis,
+                                                                          aRise,
+                                                                          0.0,
+                                                                          {0.1, 0.4},
+                                                                          aTolerance);
+      ASSERT_FALSE(aShared.IsNull());
+      EXPECT_TRUE(BRepCheck_Analyzer(aShared).IsValid());
+      EXPECT_TRUE(BRep_Tool::SameParameter(aShared));
+      EXPECT_TRUE(BRep_Tool::SameRange(aShared));
+      for (TopExp_Explorer aVertices(aShared, TopAbs_VERTEX); aVertices.More(); aVertices.Next())
+      {
+        EXPECT_GE(BRep_Tool::Tolerance(TopoDS::Vertex(aVertices.Current())),
+                  BRep_Tool::Tolerance(aShared));
+      }
+      const auto        aWrongRibbon = BRepSolidSweep::FitScrewContactRibbon(aGenerator,
+                                                                             anAxis,
+                                                                             aRise + 0.1,
+                                                                             anAngle,
+                                                                             0.25 * aTolerance);
+      const TopoDS_Face aWrongFace =
+        BRepBuilderAPI_MakeFace(aWrongRibbon, Precision::Confusion()).Face();
+      EXPECT_THROW(BRepSolidSweep::MakePlanarRecontactEdge(anEdge,
+                                                           aWrongFace,
+                                                           aFace,
+                                                           anAxis,
+                                                           aRise,
+                                                           0.0,
+                                                           {0.1, 0.4},
+                                                           aTolerance),
+                   Standard_ConstructionError);
+      EXPECT_THROW(BRepSolidSweep::MakePlanarRecontactEdge(anEdge,
+                                                           aRibbonFace,
+                                                           aFace,
+                                                           anAxis,
+                                                           aRise,
+                                                           0.2,
+                                                           {0.1, 0.4},
+                                                           aTolerance),
+                   Standard_ConstructionError);
+      EXPECT_THROW(BRepSolidSweep::MakePlanarRecontactEdge(anEdge,
+                                                           aRibbonFace,
+                                                           aFace,
+                                                           anAxis,
+                                                           std::numeric_limits<double>::infinity(),
+                                                           0.0,
+                                                           {0.1, 0.4},
+                                                           aTolerance),
+                   Standard_ConstructionError);
+      double     a3dFirst, a3dLast, aRibbonFirst, aRibbonLast, aCapFirst, aCapLast;
+      const auto aSharedCurve = BRep_Tool::Curve(aShared, a3dFirst, a3dLast);
+      const auto aRibbonCurve =
+        BRep_Tool::CurveOnSurface(aShared, aRibbonFace, aRibbonFirst, aRibbonLast);
+      const auto aCapCurve = BRep_Tool::CurveOnSurface(aShared, aFace, aCapFirst, aCapLast);
+      ASSERT_FALSE(aSharedCurve.IsNull());
+      ASSERT_FALSE(aRibbonCurve.IsNull());
+      ASSERT_FALSE(aCapCurve.IsNull());
+      EXPECT_DOUBLE_EQ(a3dFirst, 0.1);
+      EXPECT_DOUBLE_EQ(a3dLast, 0.4);
+      EXPECT_DOUBLE_EQ(aRibbonFirst, a3dFirst);
+      EXPECT_DOUBLE_EQ(aRibbonLast, a3dLast);
+      EXPECT_DOUBLE_EQ(aCapFirst, a3dFirst);
+      EXPECT_DOUBLE_EQ(aCapLast, a3dLast);
+      for (int anIndex = 0; anIndex <= 101; ++anIndex)
+      {
+        const double aLag = 0.1 + 0.3 * anIndex / 101.0;
+        const auto   aFraction =
+          BRepSolidSweep::PlanarRecontactFraction(aFirst, aLast, aSpindle, anAxis, aRise, aLag);
+        ASSERT_TRUE(aFraction.has_value());
+        const gp_Pnt   aExact    = aFirst.Translated(*aFraction * gp_Vec(aFirst, aLast))
+                                     .Rotated(anAxis, aLag)
+                                     .Translated((aRise * aLag) * gp_Vec(anAxis.Direction()));
+        const gp_Pnt   aPoint    = aSharedCurve->Value(aLag);
+        const gp_Pnt2d aRibbonUV = aRibbonCurve->Value(aLag);
+        const gp_Pnt2d aCapUV    = aCapCurve->Value(aLag);
+        EXPECT_LT(aPoint.Distance(aExact), aTolerance);
+        EXPECT_LT(aPoint.Distance(aRibbon->Value(aRibbonUV.X(), aRibbonUV.Y())), aTolerance);
+        EXPECT_LT(aPoint.Distance(aSurface.Value(aCapUV.X(), aCapUV.Y())), 1.0e-9);
+      }
       isFoldFound = true;
     }
   }

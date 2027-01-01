@@ -4620,6 +4620,8 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ScrewRibbonRetainsRationalGeneratorAndMo
   constexpr double                     aRise = -0.4, anAngle = 5.8, aTolerance = 1e-6;
   const auto                           aRibbon =
     BRepSolidSweep::FitScrewContactRibbon(aGenerator, anAxis, aRise, anAngle, aTolerance);
+  ASSERT_FALSE(aRibbon.IsNull());
+  EXPECT_EQ(aRibbon->VDegree(), 5);
   double aU0, aU1, aV0, aV1;
   aRibbon->Bounds(aU0, aU1, aV0, aV1);
   EXPECT_DOUBLE_EQ(aV0, 0.0);
@@ -4635,6 +4637,127 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ScrewRibbonRetainsRationalGeneratorAndMo
       const double aT         = anAngle * aStationIndex / 201.0;
       const auto   anExpected = aStart.Rotated(anAxis, aT).Translated((aRise * aT) * aDirection);
       EXPECT_LE(aRibbon->Value(aU, aT).Distance(anExpected), aTolerance);
+    }
+  }
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, QuinticScrewRibbonPreservesMotionDerivatives)
+{
+  const occ::handle<Geom_Circle>       aCircle    = new Geom_Circle(gp_Ax2(), 2.0);
+  const occ::handle<Geom_TrimmedCurve> aGenerator = new Geom_TrimmedCurve(aCircle, 0.1, 2.2);
+  const gp_Ax1                         anAxis(gp_Pnt(1.1, -0.3, 0.7), gp_Dir(1.0, 2.0, 4.0));
+  const gp_Vec                         anOmega(anAxis.Direction());
+  constexpr double                     aRise = -0.4, anAngle = 5.8, aTolerance = 1.0e-6;
+  const auto                           aCubic =
+    BRepSolidSweep::FitScrewContactRibbon(aGenerator, anAxis, aRise, anAngle, aTolerance, {}, 3);
+  const auto aQuintic =
+    BRepSolidSweep::FitScrewContactRibbon(aGenerator, anAxis, aRise, anAngle, aTolerance, {}, 5);
+  ASSERT_FALSE(aCubic.IsNull());
+  ASSERT_FALSE(aQuintic.IsNull());
+  ASSERT_EQ(aQuintic->VDegree(), 5);
+  EXPECT_LT(aQuintic->NbVPoles(), aCubic->NbVPoles());
+  EXPECT_EQ(aQuintic->NbUPoles(), aCubic->NbUPoles());
+  EXPECT_EQ(aQuintic->UDegree(), aCubic->UDegree());
+  EXPECT_EQ(aQuintic->NbUKnots(), aCubic->NbUKnots());
+  for (int i = 1; i <= aCubic->NbUPoles(); ++i)
+  {
+    EXPECT_DOUBLE_EQ(aQuintic->Weight(i, 1), aCubic->Weight(i, 1));
+    EXPECT_DOUBLE_EQ(aQuintic->Pole(i, 1).Distance(aCubic->Pole(i, 1)), 0.0);
+  }
+  for (int i = 1; i <= aCubic->NbUKnots(); ++i)
+  {
+    EXPECT_DOUBLE_EQ(aQuintic->UKnot(i), aCubic->UKnot(i));
+    EXPECT_EQ(aQuintic->UMultiplicity(i), aCubic->UMultiplicity(i));
+  }
+  ASSERT_TRUE(BRepCheck_Analyzer(BRepBuilderAPI_MakeFace(aQuintic, 1e-7).Face()).IsValid());
+  double aU0, aU1, aV0, aV1;
+  aQuintic->Bounds(aU0, aU1, aV0, aV1);
+  EXPECT_DOUBLE_EQ(aV0, 0.0);
+  EXPECT_DOUBLE_EQ(aV1, anAngle);
+  for (double aFraction : {0.173, 0.531, 0.827})
+  {
+    const double aU     = aU0 + (aU1 - aU0) * aFraction;
+    const gp_Pnt aStart = aCubic->Value(aU, 0.0);
+    gp_Pnt       aReference;
+    gp_Vec       aSourceTangent, aUnused;
+    aCubic->D1(aU, 0.0, aReference, aSourceTangent, aUnused);
+    const auto aCheck = [&](const occ::handle<Geom_BSplineSurface>& theRibbon) {
+      const auto aCurve = occ::down_cast<Geom_BSplineCurve>(theRibbon->UIso(aU));
+      if (aCurve.IsNull())
+      {
+        ADD_FAILURE() << "Missing motion isocurve";
+        return std::array<double, 4>{};
+      }
+      const auto aBound = BRepSolidSweep::ScrewTrajectoryError(aCurve, aStart, anAxis, aRise);
+      EXPECT_TRUE(aBound.has_value());
+      double aWorst = 0., aWorstTangent = 0., aWorstAcceleration = 0., aWorstNormal = 0.;
+      for (int i = 0; i < 401; ++i)
+      {
+        const double aV        = anAngle * (i + 0.371) / 401.;
+        const gp_Pnt aPosition = aStart.Rotated(anAxis, aV).Translated((aRise * aV) * anOmega);
+        const gp_Vec aVelocity =
+          anOmega.Crossed(gp_Vec(anAxis.Location(), aPosition)) + aRise * anOmega;
+        const gp_Vec anAcceleration =
+          anOmega.Crossed(anOmega.Crossed(gp_Vec(anAxis.Location(), aPosition)));
+        gp_Pnt aPoint;
+        gp_Vec aD1, aD2, aDU, aDV;
+        aCurve->D2(aV, aPoint, aD1, aD2);
+        aWorst             = std::max(aWorst, aPoint.Distance(aPosition));
+        aWorstTangent      = std::max(aWorstTangent, (aD1 - aVelocity).Magnitude());
+        aWorstAcceleration = std::max(aWorstAcceleration, (aD2 - anAcceleration).Magnitude());
+        theRibbon->D1(aU, aV, aPoint, aDU, aDV);
+        const gp_Vec aNormal = aSourceTangent.Rotated(anAxis, aV).Crossed(aVelocity);
+        if (aNormal.Magnitude() > 1e-10)
+        {
+          EXPECT_GT(aDU.Crossed(aDV).Magnitude(), 1e-10);
+        }
+        if (aNormal.Magnitude() > 1e-10 && aDU.Crossed(aDV).Magnitude() > 1e-10)
+        {
+          aWorstNormal = std::max(aWorstNormal, aDU.Crossed(aDV).Angle(aNormal));
+        }
+      }
+      EXPECT_LE(aWorst, aTolerance);
+      if (aBound)
+      {
+        EXPECT_LE(aWorst, *aBound);
+      }
+      const auto aDamaged = occ::down_cast<Geom_BSplineCurve>(aCurve->Copy());
+      aDamaged->SetPole(2, aDamaged->Pole(2).Translated(gp_Vec(0.0001, 0.0, 0.0)));
+      const auto aDamagedBound =
+        BRepSolidSweep::ScrewTrajectoryError(aDamaged, aStart, anAxis, aRise);
+      EXPECT_TRUE(aDamagedBound.has_value());
+      if (aDamagedBound)
+      {
+        EXPECT_GT(*aDamagedBound, aTolerance);
+      }
+      const auto anUnsupported = occ::down_cast<Geom_BSplineCurve>(aCurve->Copy());
+      anUnsupported->IncreaseDegree(6);
+      EXPECT_THROW(BRepSolidSweep::ScrewTrajectoryError(anUnsupported, aStart, anAxis, aRise),
+                   Standard_ConstructionError);
+      return std::array<double, 4>{aWorst, aWorstTangent, aWorstAcceleration, aWorstNormal};
+    };
+    const auto aCubicErrors = aCheck(aCubic), aQuinticErrors = aCheck(aQuintic);
+    EXPECT_LT(aQuinticErrors[1], aCubicErrors[1]);
+    EXPECT_LT(aQuinticErrors[2], aCubicErrors[2]);
+    EXPECT_LT(aQuinticErrors[3], aCubicErrors[3]);
+    const auto aCurve = occ::down_cast<Geom_BSplineCurve>(aQuintic->UIso(aU));
+    for (int i = 1; i < aCurve->NbKnots(); ++i)
+    {
+      for (int j : {i, i + 1})
+      {
+        const double aV = aCurve->Knot(j);
+        gp_Pnt       aPoint;
+        gp_Vec       aD1, aD2;
+        aCurve->LocalD2(aV, i, i + 1, aPoint, aD1, aD2);
+        const gp_Pnt aExpected = aStart.Rotated(anAxis, aV).Translated((aRise * aV) * anOmega);
+        EXPECT_LE(aPoint.Distance(aExpected), 1e-12);
+        EXPECT_LE((aD1 - (anOmega.Crossed(gp_Vec(anAxis.Location(), aExpected)) + aRise * anOmega))
+                    .Magnitude(),
+                  1e-10);
+        EXPECT_LE((aD2 - anOmega.Crossed(anOmega.Crossed(gp_Vec(anAxis.Location(), aExpected))))
+                    .Magnitude(),
+                  1e-9);
+      }
     }
   }
 }

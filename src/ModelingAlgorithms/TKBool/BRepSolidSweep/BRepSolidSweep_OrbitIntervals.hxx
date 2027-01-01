@@ -1765,24 +1765,72 @@ inline std::vector<std::pair<double, double>> SharpScrewContactSpans(
                            ContactVelocity::Screw(theAxis, theRise));
 }
 
+//! Cubic or quintic endpoint Hermite controls of a constant screw trajectory.
+//! The motion parameter is angle in radians; the second derivative has no
+//! contribution from the constant axial advance.
+inline std::array<gp_Pnt, 6> ScrewHermiteControls(const gp_Pnt& theStart,
+                                                  const gp_Pnt& theEnd,
+                                                  const gp_Ax1& theAxis,
+                                                  double        theRise,
+                                                  double        theStep,
+                                                  int           theDegree)
+{
+  const gp_Vec anOmega(theAxis.Direction());
+  const auto   aVelocity = [&](const gp_Pnt& thePoint) {
+    return anOmega.Crossed(gp_Vec(theAxis.Location(), thePoint)) + theRise * anOmega;
+  };
+  if (theDegree == 3)
+  {
+    return {theStart,
+            theStart.Translated((theStep / 3.0) * aVelocity(theStart)),
+            theEnd.Translated((-theStep / 3.0) * aVelocity(theEnd)),
+            theEnd,
+            gp_Pnt(),
+            gp_Pnt()};
+  }
+  const auto anAcceleration = [&](const gp_Pnt& thePoint) {
+    return anOmega.Crossed(anOmega.Crossed(gp_Vec(theAxis.Location(), thePoint)));
+  };
+  const double aStep2 = theStep * theStep;
+  return {theStart,
+          theStart.Translated((theStep / 5.0) * aVelocity(theStart)),
+          theStart.Translated((2.0 * theStep / 5.0) * aVelocity(theStart)
+                              + (aStep2 / 20.0) * anAcceleration(theStart)),
+          theEnd.Translated((-2.0 * theStep / 5.0) * aVelocity(theEnd)
+                            + (aStep2 / 20.0) * anAcceleration(theEnd)),
+          theEnd.Translated((-theStep / 5.0) * aVelocity(theEnd)),
+          theEnd};
+}
+
+//! Projection of the Hermite remainder onto any unit direction gives the
+//! same spatial bound. For a constant screw all even derivatives of order
+//! at least two have magnitude equal to the orbital radius.
+inline double ScrewHermiteError(double theRadius, double theStep, int theDegree)
+{
+  return theDegree == 3 ? theRadius * std::pow(theStep, 4) / 384.0
+                        : theRadius * std::pow(theStep, 6) / 46080.0;
+}
+
 //! Sweep a contact generator continuously along a screw motion. The
 //! generator's rational control polygon and weights are retained exactly.
-//! A cubic Hermite fit in the motion parameter bounds the approximation by
-//! radius * angularStep^4 / 384, using the largest control-point radius.
+//! Cubic or quintic Hermite motion fits bound the approximation by
+//! radius * step^4 / 384 or radius * step^6 / 46080 respectively, using the maximum pole radius.
 inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
   const occ::handle<Geom_Curve>& theGenerator,
   const gp_Ax1&                  theAxis,
   double                         theRise,
   double                         theAngle,
   double                         theTolerance,
-  const Message_ProgressRange&   theRange = {})
+  const Message_ProgressRange&   theRange        = {},
+  int                            theMotionDegree = 5)
 {
   if (theRange.UserBreak())
   {
     return {};
   }
   if (theGenerator.IsNull() || !std::isfinite(theRise) || !std::isfinite(theAngle)
-      || theAngle <= Precision::Angular() || !std::isfinite(theTolerance) || theTolerance <= 0.0)
+      || theAngle <= Precision::Angular() || !std::isfinite(theTolerance) || theTolerance <= 0.0
+      || (theMotionDegree != 3 && theMotionDegree != 5))
   {
     throw Standard_ConstructionError("Invalid screw contact ribbon input");
   }
@@ -1806,26 +1854,50 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
 
   const double aPi = std::acos(-1.0);
   const double aStepLimit =
-    aRadius == 0.0 ? aPi / 4.0
-                   : std::min(aPi / 4.0, std::sqrt(std::sqrt((384.0 * theTolerance) / aRadius)));
+    aRadius == 0.0
+      ? aPi / 4.0
+      : std::min(aPi / 4.0,
+                 theMotionDegree == 3 ? std::sqrt(std::sqrt((384.0 * theTolerance) / aRadius))
+                                      : std::sqrt(std::cbrt((46080.0 * theTolerance) / aRadius)));
   const double aRequired = std::ceil(theAngle / aStepLimit);
   if (!(aRequired <= 4096.0))
   {
     throw Standard_ConstructionError("Screw contact ribbon exceeded fitting capacity");
   }
-  const int    aCount = std::max(1, int(aRequired));
-  const double aStep  = theAngle / aCount;
+  int aCount = std::max(1, int(aRequired));
+  // The last and intermediate stored angular knots can differ from the
+  // nominal step by roundoff. Reserve that margin before placing controls.
+  const double aStepMargin = 2.0 * std::numeric_limits<double>::epsilon() * theAngle;
+  if (theMotionDegree == 5
+      && ScrewHermiteError(aRadius, theAngle / aCount + aStepMargin, theMotionDegree)
+           > theTolerance)
+  {
+    if (++aCount > 4096)
+    {
+      throw Standard_ConstructionError("Screw contact ribbon exceeded fitting capacity");
+    }
+  }
+  const double aStep = theAngle / aCount;
 
   NCollection_Array1<double> aKnots(1, aCount + 1);
   NCollection_Array1<int>    aMults(1, aCount + 1);
   for (int aSecondIndex = 0; aSecondIndex <= aCount; ++aSecondIndex)
   {
     aKnots(aSecondIndex + 1) = aSecondIndex == aCount ? theAngle : aSecondIndex * aStep;
-    aMults(aSecondIndex + 1) = aSecondIndex == 0 || aSecondIndex == aCount ? 4 : 3;
+    if (theMotionDegree == 5 && aSecondIndex > 0
+        && ScrewHermiteError(aRadius,
+                             aKnots(aSecondIndex + 1) - aKnots(aSecondIndex),
+                             theMotionDegree)
+             > theTolerance)
+    {
+      throw Standard_ConstructionError("Screw contact ribbon missed the fit tolerance");
+    }
+    aMults(aSecondIndex + 1) =
+      aSecondIndex == 0 || aSecondIndex == aCount ? theMotionDegree + 1 : theMotionDegree;
   }
 
-  NCollection_Array2<gp_Pnt> aPoles(1, aGenerator->NbPoles(), 1, 3 * aCount + 1);
-  NCollection_Array2<double> aWeights(1, aGenerator->NbPoles(), 1, 3 * aCount + 1);
+  NCollection_Array2<gp_Pnt> aPoles(1, aGenerator->NbPoles(), 1, theMotionDegree * aCount + 1);
+  NCollection_Array2<double> aWeights(1, aGenerator->NbPoles(), 1, theMotionDegree * aCount + 1);
   for (int anIndex = 1; anIndex <= aGenerator->NbPoles(); ++anIndex)
   {
     if (theRange.UserBreak())
@@ -1834,23 +1906,20 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
     }
     const gp_Pnt aPole     = aGenerator->Pole(anIndex);
     gp_Pnt       aPrevious = aPole;
-    const auto   aVelocity = [&](const gp_Pnt& thePoint) {
-      return anOmega.Crossed(gp_Vec(theAxis.Location(), thePoint)) + theRise * anOmega;
-    };
-    aPoles(anIndex, 1)   = aPole;
-    aWeights(anIndex, 1) = aGenerator->Weight(anIndex);
+    aPoles(anIndex, 1)     = aPole;
+    aWeights(anIndex, 1)   = aGenerator->Weight(anIndex);
     for (int aSecondIndex = 1; aSecondIndex <= aCount; ++aSecondIndex)
     {
       const double aT        = aKnots(aSecondIndex + 1);
       const gp_Pnt aPosition = aPole.Rotated(theAxis, aT).Translated((theRise * aT) * anOmega);
-      aPoles(anIndex, 3 * aSecondIndex - 1) =
-        aPrevious.Translated((aStep / 3.0) * aVelocity(aPrevious));
-      aPoles(anIndex, 3 * aSecondIndex) =
-        aPosition.Translated((-aStep / 3.0) * aVelocity(aPosition));
-      aPoles(anIndex, 3 * aSecondIndex + 1) = aPosition;
-      for (int aStepIndex = 3 * aSecondIndex - 1; aStepIndex <= 3 * aSecondIndex + 1; ++aStepIndex)
+      const double aH        = theMotionDegree == 3 ? aStep : aT - aKnots(aSecondIndex);
+      const auto   aControls =
+        ScrewHermiteControls(aPrevious, aPosition, theAxis, theRise, aH, theMotionDegree);
+      for (int aControl = 1; aControl <= theMotionDegree; ++aControl)
       {
-        aWeights(anIndex, aStepIndex) = aGenerator->Weight(anIndex);
+        const int aPoleIndex          = theMotionDegree * (aSecondIndex - 1) + aControl + 1;
+        aPoles(anIndex, aPoleIndex)   = aControls[aControl];
+        aWeights(anIndex, aPoleIndex) = aGenerator->Weight(anIndex);
       }
       aPrevious = aPosition;
     }
@@ -1863,7 +1932,7 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
                                  aGenerator->Multiplicities(),
                                  aMults,
                                  aGenerator->Degree(),
-                                 3);
+                                 theMotionDegree);
 }
 
 //! Retain the part of a planar contact chord without a strict local fold.
@@ -2510,8 +2579,8 @@ inline std::optional<TorusChordSpanCertificate> CertifyTorusChordSpan(const gp_T
                                    theRootTolerance + anAcceleration * aH * aH / 8.0 + aRoundoff};
 }
 
-//! Bound the error of a fitted cubic Hermite screw trajectory by its maximum
-//! control-net deviation and the analytic fourth derivative bound. The exact
+//! Bound the error of a fitted Hermite screw trajectory by its maximum
+//! control-net deviation and the analytic motion derivative bound. The exact
 //! source point can differ from the fitted generator, and that difference is
 //! accounted for by the control net.
 inline std::optional<double> ScrewTrajectoryError(const occ::handle<Geom_BSplineCurve>& theCurve,
@@ -2524,10 +2593,12 @@ inline std::optional<double> ScrewTrajectoryError(const occ::handle<Geom_BSpline
   {
     return std::nullopt;
   }
-  if (theCurve.IsNull() || theCurve->Degree() != 3 || theCurve->IsPeriodic()
-      || theCurve->IsRational() || theCurve->Knot(1) != 0.0 || theCurve->Multiplicity(1) != 4
-      || theCurve->Multiplicity(theCurve->NbKnots()) != 4
-      || theCurve->NbPoles() != 3 * (theCurve->NbKnots() - 1) + 1 || !std::isfinite(theRise))
+  const int aDegree = theCurve.IsNull() ? 0 : theCurve->Degree();
+  if (theCurve.IsNull() || (aDegree != 3 && aDegree != 5) || theCurve->IsPeriodic()
+      || theCurve->IsRational() || theCurve->Knot(1) != 0.0
+      || theCurve->Multiplicity(1) != aDegree + 1
+      || theCurve->Multiplicity(theCurve->NbKnots()) != aDegree + 1
+      || theCurve->NbPoles() != aDegree * (theCurve->NbKnots() - 1) + 1 || !std::isfinite(theRise))
   {
     throw Standard_ConstructionError("Expected a clamped Hermite screw trajectory");
   }
@@ -2536,9 +2607,6 @@ inline std::optional<double> ScrewTrajectoryError(const occ::handle<Geom_BSpline
   const auto   aPose   = [&](double theAngle) {
     return theSource.Rotated(theAxis, theAngle).Translated((theRise * theAngle) * anOmega);
   };
-  const auto aVelocity = [&](const gp_Pnt& thePoint) {
-    return anOmega.Crossed(gp_Vec(theAxis.Location(), thePoint)) + theRise * anOmega;
-  };
   double aError = 0.0, aMaxStep = 0.0;
   for (int anIndex = 2; anIndex <= theCurve->NbKnots(); ++anIndex)
   {
@@ -2546,24 +2614,21 @@ inline std::optional<double> ScrewTrajectoryError(const occ::handle<Geom_BSpline
     {
       return std::nullopt;
     }
-    if (anIndex < theCurve->NbKnots() && theCurve->Multiplicity(anIndex) != 3)
+    if (anIndex < theCurve->NbKnots() && theCurve->Multiplicity(anIndex) != aDegree)
     {
       throw Standard_ConstructionError("Screw trajectory does not have Hermite spans");
     }
-    const double aT0                   = theCurve->Knot(anIndex - 1);
-    const double aT1                   = theCurve->Knot(anIndex);
-    const double aH                    = aT1 - aT0;
-    aMaxStep                           = std::max(aMaxStep, aH);
-    const gp_Pnt                aStart = aPose(aT0);
-    const gp_Pnt                anEnd  = aPose(aT1);
-    const std::array<gp_Pnt, 4> aExpected{aStart,
-                                          aStart.Translated((aH / 3.0) * aVelocity(aStart)),
-                                          anEnd.Translated((-aH / 3.0) * aVelocity(anEnd)),
-                                          anEnd};
-    for (int aPole = 0; aPole <= 3; ++aPole)
+    const double aT0       = theCurve->Knot(anIndex - 1);
+    const double aT1       = theCurve->Knot(anIndex);
+    const double aH        = aT1 - aT0;
+    aMaxStep               = std::max(aMaxStep, aH);
+    const gp_Pnt aStart    = aPose(aT0);
+    const gp_Pnt anEnd     = aPose(aT1);
+    const auto   aExpected = ScrewHermiteControls(aStart, anEnd, theAxis, theRise, aH, aDegree);
+    for (int aPole = 0; aPole <= aDegree; ++aPole)
     {
       const double aDeviation =
-        aExpected[aPole].Distance(theCurve->Pole(3 * (anIndex - 2) + aPole + 1));
+        aExpected[aPole].Distance(theCurve->Pole(aDegree * (anIndex - 2) + aPole + 1));
       if (!std::isfinite(aDeviation))
       {
         throw Standard_ConstructionError("Invalid screw trajectory control point");
@@ -2571,7 +2636,7 @@ inline std::optional<double> ScrewTrajectoryError(const occ::handle<Geom_BSpline
       aError = std::max(aError, aDeviation);
     }
   }
-  return aError + aRadius * std::pow(aMaxStep, 4) / 384.0;
+  return aError + ScrewHermiteError(aRadius, aMaxStep, aDegree);
 }
 
 //! Share a constant-generator seam over two verified contact time bands.
@@ -3186,10 +3251,11 @@ inline TopoDS_Edge MakePlanarRecontactEdge(const TopoDS_Edge&           theChord
   const BRepAdaptor_Surface anEndpoint(theEndpoint);
   const auto aRibbon = occ::down_cast<Geom_BSplineSurface>(BRep_Tool::Surface(theRibbon));
   if (aChord.GetType() != GeomAbs_Line || anEndpoint.GetType() != GeomAbs_Plane || aRibbon.IsNull()
-      || aRibbon->UDegree() != 1 || aRibbon->NbUPoles() != 2 || aRibbon->VDegree() != 3
-      || aRibbon->NbUKnots() != 2 || aRibbon->IsURational() || aRibbon->IsVRational()
-      || aRibbon->IsUPeriodic() || aRibbon->IsVPeriodic()
-      || aRibbon->NbVPoles() != 3 * (aRibbon->NbVKnots() - 1) + 1)
+      || aRibbon->UDegree() != 1 || aRibbon->NbUPoles() != 2
+      || (aRibbon->VDegree() != 3 && aRibbon->VDegree() != 5) || aRibbon->NbUKnots() != 2
+      || aRibbon->IsURational() || aRibbon->IsVRational() || aRibbon->IsUPeriodic()
+      || aRibbon->IsVPeriodic()
+      || aRibbon->NbVPoles() != aRibbon->VDegree() * (aRibbon->NbVKnots() - 1) + 1)
   {
     throw Standard_ConstructionError("Planar recontact requires an affine contact ribbon");
   }

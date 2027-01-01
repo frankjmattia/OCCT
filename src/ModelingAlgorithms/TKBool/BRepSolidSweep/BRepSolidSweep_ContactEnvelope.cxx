@@ -731,7 +731,9 @@ TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(const TopoDS_Solid&            
                                                       theMotion.Axis,
                                                       aRise,
                                                       theMotion.Angle,
-                                                      0.8 * aTolerance));
+                                                      0.8 * aTolerance,
+                                                      {},
+                                                      3));
       aRibbons.Next();
     }
   }

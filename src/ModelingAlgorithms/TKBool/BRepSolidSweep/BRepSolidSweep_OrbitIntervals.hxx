@@ -42,6 +42,11 @@
 #include <GeomConvert.hxx>
 #include <NCollection_Array2.hxx>
 #include <IntCurvesFace_ShapeIntersector.hxx>
+#include <IntCurveSurface_TransitionOnCurve.hxx>
+#include <NCollection_LinearVector.hxx>
+#include <TopAbs_State.hxx>
+#include <TopoDS_Face.hxx>
+#include <gp_Pnt2d.hxx>
 #include <Precision.hxx>
 #include <Standard_ConstructionError.hxx>
 #include <TopoDS_Solid.hxx>
@@ -579,8 +584,8 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
           return aSurface.Value(aU, 0.5 * (aLo + aHi));
         }
         const double aV = theU <= 0.0   ? anA
-                              : theU >= 1.0 ? aB
-                                            : anA + (aB - anA) * (0.5 * (1.0 - std::cos(aPi * theU)));
+                          : theU >= 1.0 ? aB
+                                        : anA + (aB - anA) * (0.5 * (1.0 - std::cos(aPi * theU)));
         const auto   aU = aRoot(aV);
         if (!aU)
         {
@@ -1001,6 +1006,50 @@ inline std::vector<SweptOrbitInterval> SweepOrbitIntervals(
   return aResult;
 }
 
+//! Return the positive-length time band of a contact generator that has no strict
+//! interior visit during the finite motion. Lag intervals must contain interior
+//! points; isolated boundary contacts do not occlude the ribbon.
+inline std::optional<OrbitInterval> FiniteContactBand(const std::vector<OrbitInterval>& theInterior,
+                                                      double                            theAngle)
+{
+  if (!std::isfinite(theAngle) || theAngle == 0.0)
+  {
+    throw Standard_ConstructionError("Invalid finite screw angle");
+  }
+  const double  aStart = std::min(0.0, theAngle);
+  const double  anEnd  = std::max(0.0, theAngle);
+  OrbitInterval aBand{aStart, anEnd};
+  for (const OrbitInterval& anInterval : theInterior)
+  {
+    if (!std::isfinite(anInterval.First) || !std::isfinite(anInterval.Last)
+        || anInterval.First > anInterval.Last)
+    {
+      throw Standard_ConstructionError("Invalid screw orbit interval");
+    }
+    if (anInterval.First == anInterval.Last)
+    {
+      continue;
+    }
+    const double aHiddenStart = anInterval.First + aStart;
+    const double aHiddenEnd   = anInterval.Last + anEnd;
+    if (aHiddenEnd <= aStart || aHiddenStart >= anEnd)
+    {
+      continue;
+    }
+    if (aHiddenStart <= aStart)
+    {
+      aBand.First = std::max(aBand.First, aHiddenEnd);
+    }
+    else
+    {
+      // A dilated open interval is longer than the complete motion interval.
+      // If it starts in the motion, it hides the rest of that motion.
+      aBand.Last = std::min(aBand.Last, aHiddenStart);
+    }
+  }
+  return aBand.First < aBand.Last ? std::optional<OrbitInterval>(aBand) : std::nullopt;
+}
+
 //! Coordinates for nonzero-rise screw motion. The planar key stays constant
 //! along each orbit. The axial coordinate lifts a point on that orbit back
 //! into three-dimensional space without wrapping turns.
@@ -1059,6 +1108,30 @@ private:
   double myRise;
 };
 
+//! Unmerged intersection event in the source face parameterization.
+struct OrbitHit
+{
+  double                            Lag;
+  gp_Pnt2d                          UV;
+  TopoDS_Face                       Face;
+  TopAbs_State                      State;
+  IntCurveSurface_TransitionOnCurve Transition;
+};
+
+//! Open interval between consecutive intersection events and its solid classification.
+struct OrbitSpan
+{
+  OrbitInterval Limits;
+  TopAbs_State  State;
+};
+
+//! Retain face provenance, singleton contacts and tied events before interval merging.
+struct OrbitTrace
+{
+  NCollection_LinearVector<OrbitHit>  Hits;
+  NCollection_LinearVector<OrbitSpan> Spans;
+};
+
 //! Intersect the stationary solid with an exact screw orbit in an angular window.
 class OrbitIntersector
 {
@@ -1074,12 +1147,20 @@ public:
                                       const gp_Ax1& theAxis,
                                       double        theRise,
                                       double        theFirst,
-                                      double        theLast)
+                                      double        theLast,
+                                      bool          theStrictInterior = false,
+                                      OrbitTrace*   theTrace          = nullptr)
   {
     if (!(theFirst < theLast) || !std::isfinite(theFirst) || !std::isfinite(theLast)
         || !std::isfinite(theRise))
     {
       throw Standard_ConstructionError("Invalid screw orbit range");
+    }
+
+    if (theTrace != nullptr)
+    {
+      theTrace->Hits.Clear();
+      theTrace->Spans.Clear();
     }
 
     const gp_Vec aDirection(theAxis.Direction());
@@ -1089,8 +1170,19 @@ public:
     if (aRadius <= Precision::Confusion() && std::abs(theRise) <= Precision::Confusion())
     {
       myClassifier.Perform(thePoint, myTolerance);
-      return myClassifier.State() == TopAbs_OUT ? std::vector<OrbitInterval>{}
-                                                : std::vector<OrbitInterval>{{theFirst, theLast}};
+      const TopAbs_State aState = myClassifier.State();
+      if (theStrictInterior && aState == TopAbs_UNKNOWN)
+      {
+        throw Standard_ConstructionError("Could not classify stationary screw orbit");
+      }
+      if (theTrace != nullptr)
+      {
+        theTrace->Spans.Append(OrbitSpan{{theFirst, theLast}, aState});
+      }
+      return (myClassifier.State() == TopAbs_OUT
+              || (theStrictInterior && myClassifier.State() != TopAbs_IN))
+               ? std::vector<OrbitInterval>{}
+               : std::vector<OrbitInterval>{{theFirst, theLast}};
     }
 
     // On a coaxial cylinder the screw orbit is a straight line in (angle, height).
@@ -1138,7 +1230,19 @@ public:
       {
         const double aHit = std::clamp(myIntersector.WParameter(anIndex) / aScale, aStart, anEnd);
         aBreaks.push_back(aHit);
-        anOccupied.push_back({aHit, aHit});
+        if (theTrace != nullptr)
+        {
+          theTrace->Hits.Append(
+            OrbitHit{aHit,
+                     gp_Pnt2d(myIntersector.UParameter(anIndex), myIntersector.VParameter(anIndex)),
+                     myIntersector.Face(anIndex),
+                     myIntersector.State(anIndex),
+                     myIntersector.Transition(anIndex)});
+        }
+        if (!theStrictInterior)
+        {
+          anOccupied.push_back({aHit, aHit});
+        }
       }
       aStart = anEnd;
     }
@@ -1147,12 +1251,27 @@ public:
     for (std::size_t anIndex = 1; anIndex < aBreaks.size(); ++anIndex)
     {
       const double anA = aBreaks[anIndex - 1], aB = aBreaks[anIndex];
-      if (aB - anA <= aParamTolerance)
+      if (anA == aB || (!theStrictInterior && aB - anA <= aParamTolerance))
       {
         continue;
       }
-      myClassifier.Perform(aCurve->Value(aScale * (anA + (aB - anA) / 2.0)), myTolerance);
-      if (myClassifier.State() == TopAbs_IN || myClassifier.State() == TopAbs_ON)
+      const double aMiddle = anA + (aB - anA) / 2.0;
+      if (theStrictInterior && !(anA < aMiddle && aMiddle < aB))
+      {
+        throw Standard_ConstructionError("Screw orbit interval exceeds parameter precision");
+      }
+      myClassifier.Perform(aCurve->Value(aScale * aMiddle), myTolerance);
+      const TopAbs_State aState = myClassifier.State();
+      if (theStrictInterior && aState == TopAbs_UNKNOWN)
+      {
+        throw Standard_ConstructionError("Could not classify screw orbit interval");
+      }
+      if (theTrace != nullptr)
+      {
+        theTrace->Spans.Append(OrbitSpan{{anA, aB}, aState});
+      }
+      if (myClassifier.State() == TopAbs_IN
+          || (!theStrictInterior && myClassifier.State() == TopAbs_ON))
       {
         anOccupied.push_back({anA, aB});
       }

@@ -17,7 +17,14 @@
 #include "../BRepSolidSweep/BRepSolidSweep_RevolvingMotion.hxx"
 
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepBuilderAPI_MakeWire.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
+#include <BRepClass3d_SolidClassifier.hxx>
+#include <BRepPrimAPI_MakeRevol.hxx>
+#include <GC_MakeArcOfCircle.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <gp_Torus.hxx>
@@ -28,9 +35,22 @@
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Edge.hxx>
+#include <TopoDS_Face.hxx>
+#include <TopoDS_Shape.hxx>
+#include <TopoDS_Solid.hxx>
+#include <gp.hxx>
+#include <gp_Ax1.hxx>
+#include <gp_Dir.hxx>
+#include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
+#include <Standard_ConstructionError.hxx>
+#include <TopAbs_State.hxx>
 #include <TopExp_Explorer.hxx>
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
 
 TEST(BRepSolidSweep_OrbitIntervalsTest, OverlapRetainsExteriorSources)
@@ -67,16 +87,207 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, PointContactCanBeExposedOrBuried)
   EXPECT_EQ(aResult[1].LastSource, 2u);
 }
 
+TEST(BRepSolidSweep_OrbitIntervalsTest, FiniteContactBandUsesNearestInteriorVisits)
+{
+  const auto aBand = BRepSolidSweep::FiniteContactBand(
+    {{-5.0, -4.0}, {-2.0, -1.5}, {-0.8, -0.8}, {0.7, 0.9}, {0.9, 0.9}, {2.0, 3.0}},
+    2.0);
+  ASSERT_TRUE(aBand.has_value());
+  EXPECT_DOUBLE_EQ(aBand->First, 0.5);
+  EXPECT_DOUBLE_EQ(aBand->Last, 0.7);
+  const auto aReverse = BRepSolidSweep::FiniteContactBand(
+    {{-3.0, -2.0}, {-0.9, -0.7}, {0.8, 0.8}, {1.5, 2.0}, {4.0, 5.0}},
+    -2.0);
+  ASSERT_TRUE(aReverse.has_value());
+  EXPECT_DOUBLE_EQ(aReverse->First, -0.7);
+  EXPECT_DOUBLE_EQ(aReverse->Last, -0.5);
+  EXPECT_FALSE(BRepSolidSweep::FiniteContactBand({{-1.0, 0.1}}, 2.0));
+  EXPECT_FALSE(BRepSolidSweep::FiniteContactBand({{-1.0, -0.5}, {0.6, 1.0}}, 2.0));
+  EXPECT_FALSE(BRepSolidSweep::FiniteContactBand({{0.0, 1.0}}, 2.0));
+  const auto aContactOnly =
+    BRepSolidSweep::FiniteContactBand({{-2.0, -2.0}, {0.0, 0.0}, {2.0, 2.0}}, 2.0);
+  ASSERT_TRUE(aContactOnly.has_value());
+  EXPECT_DOUBLE_EQ(aContactOnly->First, 0.0);
+  EXPECT_DOUBLE_EQ(aContactOnly->Last, 2.0);
+  const auto aShortVisit = BRepSolidSweep::FiniteContactBand({{0.4, 0.40000000000001}}, 2.0);
+  ASSERT_TRUE(aShortVisit.has_value());
+  EXPECT_DOUBLE_EQ(aShortVisit->Last, 0.4);
+  EXPECT_THROW(BRepSolidSweep::FiniteContactBand({}, 0.0), Standard_ConstructionError);
+  EXPECT_THROW(BRepSolidSweep::FiniteContactBand({{2.0, 1.0}}, 2.0), Standard_ConstructionError);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, StrictInteriorExcludesStationaryBoundary)
+{
+  const TopoDS_Solid aBox = BRepPrimAPI_MakeBox(gp_Pnt(0.0, -1.0, -1.0), 2.0, 2.0, 2.0).Solid();
+  BRepSolidSweep::OrbitIntersector anIntersector(aBox, 1.0e-7);
+  const gp_Ax1                     anAxis(gp::Origin(), gp::DZ());
+  const auto aBoundary = anIntersector.Occupied(gp::Origin(), anAxis, 0.0, -1.0, 1.0);
+  ASSERT_EQ(aBoundary.size(), 1u);
+  EXPECT_TRUE(anIntersector.Occupied(gp::Origin(), anAxis, 0.0, -1.0, 1.0, true).empty());
+  const auto anInterior =
+    anIntersector.Occupied(gp_Pnt(0.5, 0.0, 0.0), anAxis, 0.0, -1.0, 1.0, true);
+  ASSERT_EQ(anInterior.size(), 1u);
+  EXPECT_DOUBLE_EQ(anInterior[0].First, -1.0);
+  EXPECT_DOUBLE_EQ(anInterior[0].Last, 1.0);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
+{
+  // Rounded frustum sector and exact screw placement of a folded planar cap.
+  const double aPi    = std::acos(-1.0);
+  const double aBack  = 2.996;
+  const double aFront = 2.7096342664819448;
+  const auto   aRim   = [](double theX, double theR, double theCorner, double theAngle) {
+    return gp_Pnt(theX + theCorner * std::cos(theAngle),
+                  theR + theCorner * std::sin(theAngle),
+                  0.0);
+  };
+  const gp_Pnt            aBackPlane(0.0, aBack, 0.0);
+  const gp_Pnt            aBackJoin  = aRim(0.004, aBack, 0.004, aPi / 3.0);
+  const gp_Pnt            aFrontJoin = aRim(0.492, aFront, 0.008, aPi / 3.0);
+  const gp_Pnt            aFrontPlane(0.5, aFront, 0.0);
+  BRepBuilderAPI_MakeWire aWire;
+  aWire.Add(BRepBuilderAPI_MakeEdge(gp::Origin(), aBackPlane).Edge());
+  aWire.Add(
+    BRepBuilderAPI_MakeEdge(
+      GC_MakeArcOfCircle(aBackPlane, aRim(0.004, aBack, 0.004, 2.0 * aPi / 3.0), aBackJoin).Value())
+      .Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(aBackJoin, aFrontJoin).Edge());
+  aWire.Add(
+    BRepBuilderAPI_MakeEdge(
+      GC_MakeArcOfCircle(aFrontJoin, aRim(0.492, aFront, 0.008, aPi / 6.0), aFrontPlane).Value())
+      .Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(aFrontPlane, gp_Pnt(0.5, 0.0, 0.0)).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0.5, 0.0, 0.0), gp::Origin()).Edge());
+  ASSERT_TRUE(aWire.IsDone());
+  BRepPrimAPI_MakeRevol aSector(BRepBuilderAPI_MakeFace(aWire.Wire(), true).Face(),
+                                gp_Ax1(gp::Origin(), gp::DX()),
+                                0.5560373448622036,
+                                true);
+  ASSERT_TRUE(aSector.IsDone());
+  gp_Trsf aStart;
+  aStart.SetRotation(gp_Ax1(gp::Origin(), gp::DX()), 0.07652811280175946);
+  const gp_Pnt aBase(-0.60255619697036633, 2.0356984177067137, -2.0895493800196627);
+  const gp_Dir aSpindle(-0.51503807491005427, 0.42238133763397023, 0.74587518192488711);
+  const gp_Dir aRadial(0.0, -0.87016289738763375, 0.49276417484427426);
+  const gp_Dir aThird = aSpindle.Crossed(aRadial);
+  gp_Trsf      aPlacement;
+  aPlacement.SetValues(aSpindle.X(),
+                       aRadial.X(),
+                       aThird.X(),
+                       aBase.X(),
+                       aSpindle.Y(),
+                       aRadial.Y(),
+                       aThird.Y(),
+                       aBase.Y(),
+                       aSpindle.Z(),
+                       aRadial.Z(),
+                       aThird.Z(),
+                       aBase.Z());
+  const TopoDS_Shape aPlaced =
+    BRepBuilderAPI_Transform(aSector.Shape(), aPlacement * aStart, true).Shape();
+  TopExp_Explorer anIt(aPlaced, TopAbs_SOLID);
+  ASSERT_TRUE(anIt.More());
+  const TopoDS_Solid aSource = TopoDS::Solid(anIt.Current());
+  ASSERT_TRUE(BRepCheck_Analyzer(aSource).IsValid());
+  const gp_Ax1 anAxis(gp::Origin(), gp::DX());
+  const double anAngle = 3.1869734859267345;
+  const double aRise   = 1.38 / anAngle;
+  const gp_Pnt aContact =
+    gp_Pnt(0.5, 2.5408640292950944, 0.6998494386919827).Transformed(aPlacement);
+  BRepClass3d_SolidClassifier aClassifier(aSource);
+  const auto                  aMoved = [&](double theLag) {
+    return aContact.Rotated(anAxis, theLag)
+      .Translated((theLag * aRise) * gp_Vec(anAxis.Direction()));
+  };
+  aClassifier.Perform(aMoved(0.29), 1.0e-7);
+  ASSERT_EQ(aClassifier.State(), TopAbs_OUT);
+  aClassifier.Perform(aMoved(0.31), 1.0e-7);
+  ASSERT_EQ(aClassifier.State(), TopAbs_IN);
+  BRepSolidSweep::OrbitIntersector anOracle(aSource, 1.0e-7);
+  BRepSolidSweep::OrbitTrace       aTrace;
+  const auto                       anInterior =
+    anOracle.Occupied(aContact, anAxis, aRise, -anAngle, anAngle, true, &aTrace);
+  const auto aBand = BRepSolidSweep::FiniteContactBand(anInterior, anAngle);
+  ASSERT_TRUE(aBand.has_value());
+  EXPECT_NEAR(aBand->First, 0.0, 1.0e-7);
+  EXPECT_NEAR(aBand->Last, 0.3, 1.0e-6);
+  bool isEntryFound = false;
+  for (const BRepSolidSweep::OrbitHit& aHit : aTrace.Hits)
+  {
+    if (std::abs(aHit.Lag - 0.3) > 1.0e-6)
+    {
+      continue;
+    }
+    const BRepAdaptor_Surface aSupport(aHit.Face);
+    EXPECT_EQ(aSupport.GetType(), GeomAbs_Plane);
+    EXPECT_LT(aSupport.Value(aHit.UV.X(), aHit.UV.Y()).Distance(aMoved(0.3)), 1.0e-6);
+    isEntryFound = true;
+  }
+  EXPECT_TRUE(isEntryFound);
+  bool isInteriorFound = false;
+  for (const BRepSolidSweep::OrbitSpan& aSpan : aTrace.Spans)
+  {
+    if (aSpan.Limits.First < 0.31 && 0.31 < aSpan.Limits.Last)
+    {
+      EXPECT_EQ(aSpan.State, TopAbs_IN);
+      isInteriorFound = true;
+    }
+  }
+  EXPECT_TRUE(isInteriorFound);
+  const auto   aVelocity   = BRepSolidSweep::ContactVelocity::Screw(anAxis, aRise);
+  const gp_Pnt aCapCenter  = gp_Pnt(0.5, 0.0, 0.0).Transformed(aPlacement);
+  bool         isFoldFound = false;
+  for (TopExp_Explorer aFaces(aSource, TopAbs_FACE); aFaces.More(); aFaces.Next())
+  {
+    const TopoDS_Face         aFace = TopoDS::Face(aFaces.Current());
+    const BRepAdaptor_Surface aSurface(aFace);
+    if (aSurface.GetType() != GeomAbs_Plane || aSurface.Plane().Distance(aCapCenter) > 1.0e-7
+        || std::abs(aSurface.Plane().Axis().Direction().Dot(aSpindle)) < 1.0 - 1.0e-12)
+    {
+      continue;
+    }
+    for (const TopoDS_Edge& anEdge : BRepSolidSweep::PlanarContact(aFace, aVelocity))
+    {
+      const BRepAdaptor_Curve aCurve(anEdge);
+      const gp_Pnt            aFirst = aCurve.Value(aCurve.FirstParameter());
+      const gp_Pnt            aLast  = aCurve.Value(aCurve.LastParameter());
+      const auto aLocalBand = BRepSolidSweep::ExposedPlanarChord(aFirst, aLast, aSpindle, anAxis);
+      ASSERT_TRUE(aLocalBand.has_value());
+      const double aFold = aLocalBand->First > 0.0 ? aLocalBand->First : aLocalBand->Last;
+      ASSERT_GT(aFold, 0.0);
+      ASSERT_LT(aFold, 1.0);
+      const gp_Pnt aLocalFold =
+        aFirst.Translated(aFold * gp_Vec(aFirst, aLast)).Transformed(aPlacement.Inverted());
+      EXPECT_NEAR(aLocalFold.X(), 0.5, 1.0e-7);
+      EXPECT_NEAR(aLocalFold.Y(), 2.5408640292950944, 1.0e-7);
+      EXPECT_NEAR(aLocalFold.Z(), 0.750518185351345, 1.0e-7);
+      isFoldFound = true;
+    }
+  }
+  ASSERT_TRUE(isFoldFound);
+
+  // At this contact generator the plane recontact moves onto the rounded rim.
+  const gp_Pnt aRimContact =
+    gp_Pnt(0.5, 2.5408640292950944, 0.6681970099118104).Transformed(aPlacement);
+  const double aRimLag   = 0.4850390072217181;
+  const gp_Pnt aRimPoint = aRimContact.Rotated(anAxis, aRimLag)
+                             .Translated((aRise * aRimLag) * gp_Vec(anAxis.Direction()))
+                             .Transformed(aPlacement.Inverted());
+  EXPECT_NEAR(aRimPoint.X(), 0.5, 1.0e-9);
+  EXPECT_NEAR(std::hypot(aRimPoint.Y(), aRimPoint.Z()), aFront, 1.0e-9);
+}
+
 TEST(BRepSolidSweep_OrbitIntervalsTest, ExactHelixIntersectsBox)
 {
   const auto aBox = BRepPrimAPI_MakeBox(gp_Pnt(-2.0, 0.5, -4.0), 4.0, 1.0, 8.0).Solid();
   BRepSolidSweep::OrbitIntersector anIntersector(aBox, 1.0e-7);
-  const double                     aPi     = std::acos(-1.0);
-  const auto                       aResult = anIntersector.Occupied(gp_Pnt(1.0, 0.0, 0.0),
-                                              gp_Ax1(gp_Pnt(), gp_Dir(0, 0, 1)),
-                                              0.25,
-                                              0.0,
-                                              4.0 * aPi);
+  const double                     aPi = std::acos(-1.0);
+  const auto aResult                   = anIntersector.Occupied(gp_Pnt(1.0, 0.0, 0.0),
+                                                                gp_Ax1(gp_Pnt(), gp_Dir(0, 0, 1)),
+                                                                0.25,
+                                                                0.0,
+                                                                4.0 * aPi);
   ASSERT_EQ(aResult.size(), 2u);
   EXPECT_NEAR(aResult[0].First, aPi / 6.0, 1.0e-7);
   EXPECT_NEAR(aResult[0].Last, 5.0 * aPi / 6.0, 1.0e-7);
@@ -286,9 +497,9 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RevolvedContactSatisfiesNormalVelocityOn
   BRepAdaptor_Surface aSurface(aFace);
   for (const double aFraction : {0.35, 0.5, 0.67})
   {
-    const double aV = aSurface.FirstVParameter()
-                      + aFraction * (aSurface.LastVParameter() - aSurface.FirstVParameter());
-    const auto aRoots = BRepSolidSweep::RevolvedScrewContactAngles(aFace, anAxis, aRise, aV);
+    const double aV     = aSurface.FirstVParameter()
+                          + aFraction * (aSurface.LastVParameter() - aSurface.FirstVParameter());
+    const auto   aRoots = BRepSolidSweep::RevolvedScrewContactAngles(aFace, anAxis, aRise, aV);
     ASSERT_EQ(aRoots.size(), 2u);
     for (const double aU : aRoots)
     {

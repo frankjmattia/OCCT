@@ -14,6 +14,7 @@
 #include <GeomAdaptor_Surface.hxx>
 #include <Adaptor3d_TopolTool.hxx>
 #include <GeomAdaptor_Curve.hxx>
+#include <Geom_BSplineCurve.hxx>
 #include <Geom_BSplineSurface.hxx>
 #include <Geom_Line.hxx>
 #include <Geom_Plane.hxx>
@@ -282,4 +283,45 @@ TEST(IntCurveSurface_ThePolyhedronOfHInter,
   anOutsideIntersection.Perform(anOutsideCurve, aSurface);
   ASSERT_TRUE(anOutsideIntersection.IsDone());
   EXPECT_EQ(anOutsideIntersection.NbPoints(), 0);
+}
+
+//==================================================================================================
+
+TEST(IntCurveSurface_ThePolyhedronOfHInter, MultiIntervalCurveRetainsAllCrossings)
+{
+  NCollection_Array1<gp_Pnt> aPoles(1, 6);
+  NCollection_Array1<double> aKnots(1, 6);
+  NCollection_Array1<int>    aMults(1, 6);
+  aMults.Init(1);
+  aMults(1) = aMults(6) = 2;
+  for (int anIndex = 1; anIndex <= 6; ++anIndex)
+  {
+    aPoles(anIndex) = gp_Pnt(0.1 + 0.16 * (anIndex - 1), 0.5, anIndex % 2 == 0 ? 1.0 : -1.0);
+    aKnots(anIndex) = anIndex - 1;
+  }
+  const occ::handle<GeomAdaptor_Curve> aCurve =
+    new GeomAdaptor_Curve(new Geom_BSplineCurve(aPoles, aKnots, aMults, 1));
+  ASSERT_EQ(aCurve->NbIntervals(GeomAbs_C2), 5);
+  const occ::handle<Geom_BSplineSurface> aPatch = makeSamplingPatch(1.0);
+  IntCurveSurface_HInter                 anIntersection;
+  for (const double aLastU : {1.0, 0.49, 0.05, 1.0})
+  {
+    const occ::handle<GeomAdaptor_Surface> aSurface =
+      new GeomAdaptor_Surface(aPatch, 0.0, aLastU, 0.0, 1.0);
+    anIntersection.Perform(aCurve, aSurface);
+    ASSERT_TRUE(anIntersection.IsDone());
+    const int anExpectedCount = aLastU == 1.0 ? 5 : (aLastU == 0.49 ? 2 : 0);
+    ASSERT_EQ(anIntersection.NbPoints(), anExpectedCount);
+    EXPECT_EQ(anIntersection.NbSegments(), 0);
+    for (int anIndex = 1; anIndex <= anExpectedCount; ++anIndex)
+    {
+      const IntCurveSurface_IntersectionPoint& aPoint      = anIntersection.Point(anIndex);
+      const double                             anExpectedU = 0.18 + 0.16 * (anIndex - 1);
+      EXPECT_NEAR(aPoint.W(), anIndex - 0.5, Precision::Confusion());
+      EXPECT_NEAR(aPoint.U(), anExpectedU, Precision::Confusion());
+      EXPECT_NEAR(aPoint.V(), 0.5, Precision::Confusion());
+      EXPECT_LE(aPoint.Pnt().Distance(gp_Pnt(anExpectedU, 0.5, 0.0)), Precision::Confusion());
+      EXPECT_EQ(aPoint.Transition(), anIndex % 2 == 0 ? IntCurveSurface_In : IntCurveSurface_Out);
+    }
+  }
 }

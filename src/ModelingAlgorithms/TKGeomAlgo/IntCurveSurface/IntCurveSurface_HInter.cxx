@@ -133,6 +133,7 @@ void IntCurveSurface_HInter::Perform(const TheCurve&   curve,
                                      const double      U2,
                                      const double      V2)
 {
+  std::optional<ThePolyhedron> aPolyhedron;
   IntCurveSurface_InterImpl::
     PerformBounds<TheCurve, TheCurveTool, TheSurface, TheSurfaceTool, ThePolygon>(
       curve,
@@ -148,13 +149,33 @@ void IntCurveSurface_HInter::Perform(const TheCurve&   curve,
              double            v1,
              double            u2,
              double            v2) { this->PerformConicSurf(conic, c, s, u1, v1, u2, v2); },
-      [this](const TheCurve&   c,
-             const ThePolygon& p,
-             const TheSurface& s,
-             double            u1,
-             double            v1,
-             double            u2,
-             double            v2) { this->InternalPerform(c, p, s, u1, v1, u2, v2); },
+      [this, &aPolyhedron](const TheCurve&   c,
+                           const ThePolygon& p,
+                           const TheSurface& s,
+                           double            u1,
+                           double            v1,
+                           double            u2,
+                           double            v2) {
+        if (TheSurfaceTool::GetType(s) == GeomAbs_BSplineSurface)
+        {
+          // All curve C2 intervals in this call share the same clamped UV bounds.
+          if (!aPolyhedron)
+          {
+            IntCurveSurface_InterImpl::BuildBSplinePolyhedron<TheSurface, TheSurfaceTool>(
+              s,
+              u1,
+              v1,
+              u2,
+              v2,
+              aPolyhedron);
+          }
+          this->InternalPerform(c, p, s, *aPolyhedron, u1, v1, u2, v2);
+        }
+        else
+        {
+          this->InternalPerform(c, p, s, u1, v1, u2, v2);
+        }
+      },
       [this](const TheCurve& c, const TheSurface& s) { this->InternalPerformCurveQuadric(c, s); });
 }
 

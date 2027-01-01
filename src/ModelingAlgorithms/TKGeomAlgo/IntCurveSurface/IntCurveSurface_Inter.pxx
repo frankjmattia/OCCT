@@ -41,6 +41,8 @@
 #include <NCollection_Array1.hxx>
 #include <NCollection_HArray1.hxx>
 
+#include <optional>
+
 #include "IntCurveSurface_InterUtils.pxx"
 
 namespace IntCurveSurface_InterImpl
@@ -438,6 +440,26 @@ void InternalPerformCurveQuadric(const CurveType&   theCurve,
   }
 }
 
+//! Build the surface-only discretization used by bounded B-spline intersections.
+template <typename SurfaceType, typename SurfaceTool, typename PolyhedronType>
+void BuildBSplinePolyhedron(const SurfaceType&             theSurface,
+                            const double                   theU1,
+                            const double                   theV1,
+                            const double                   theU2,
+                            const double                   theV2,
+                            std::optional<PolyhedronType>& thePolyhedron)
+{
+  occ::handle<Adaptor3d_Surface> aS         = SurfaceTool::UTrim(theSurface, theU1, theU2, 1.e-9);
+  aS                                        = aS->VTrim(theV1, theV2, 1.e-9);
+  occ::handle<Adaptor3d_TopolTool> aTopTool = new Adaptor3d_TopolTool(aS);
+  aTopTool->SamplePnts(0.1, 10, 10);
+
+  NCollection_Array1<double> Upars(1, aTopTool->NbSamplesU()), Vpars(1, aTopTool->NbSamplesV());
+  aTopTool->UParameters(Upars);
+  aTopTool->VParameters(Vpars);
+  thePolyhedron.emplace(theSurface, Upars, Vpars);
+}
+
 //! Internal perform with polygon and UV bounds, creating polyhedron as needed.
 template <typename CurveType,
           typename CurveTool,
@@ -486,23 +508,17 @@ void InternalPerformPolygonBounds(const CurveType&        theCurve,
     }
     else
     {
-      occ::handle<Adaptor3d_Surface> aS = SurfaceTool::UTrim(theSurface, theU1, theU2, 1.e-9);
-      aS                                = aS->VTrim(theV1, theV2, 1.e-9);
-      occ::handle<Adaptor3d_TopolTool> aTopTool = new Adaptor3d_TopolTool(aS);
-      double                           defl     = 0.1;
-      aTopTool->SamplePnts(defl, 10, 10);
-
-      int                        nbpu = aTopTool->NbSamplesU();
-      int                        nbpv = aTopTool->NbSamplesV();
-      NCollection_Array1<double> Upars(1, nbpu), Vpars(1, nbpv);
-      aTopTool->UParameters(Upars);
-      aTopTool->VParameters(Vpars);
-
-      PolyhedronType polyhedron(theSurface, Upars, Vpars);
+      std::optional<PolyhedronType> aPolyhedron;
+      BuildBSplinePolyhedron<SurfaceType, SurfaceTool>(theSurface,
+                                                       theU1,
+                                                       theV1,
+                                                       theU2,
+                                                       theV2,
+                                                       aPolyhedron);
       theInternalPerformPoly(theCurve,
                              thePolygon,
                              theSurface,
-                             polyhedron,
+                             *aPolyhedron,
                              theU1,
                              theV1,
                              theU2,

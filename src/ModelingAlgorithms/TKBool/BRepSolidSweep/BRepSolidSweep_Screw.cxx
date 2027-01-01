@@ -452,12 +452,56 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
   }
   if (!aBody)
   {
-    const auto aCylinder     = readRoundedCylinderMotion(theSolid, theMotion, theRange);
-    const auto aRounded      = aCylinder ? std::optional<RoundedSectorMotion>()
-                                         : readRoundedSectorMotion(theSolid, theMotion, theRange);
-    const auto aSharpRounded = aCylinder || aRounded
-                                 ? std::optional<SharpRoundedSectorMotion>()
-                                 : readSharpRoundedSectorMotion(theSolid, theMotion, theRange);
+    const auto aCylinder = readRoundedCylinderMotion(theSolid, theMotion, theRange);
+    const auto aRounded  = aCylinder ? std::optional<RoundedSectorMotion>()
+                                     : readRoundedSectorMotion(theSolid, theMotion, theRange);
+    std::optional<SharpRoundedSectorMotion> aSharpRounded;
+    ScrewMotion                             aSharpMotion = theMotion;
+    std::optional<gp_Trsf>                  aRestore;
+    if (!aCylinder && !aRounded && theMotion.AdvancePerTurn < 0.)
+    {
+      // Reflection across the plane normal to the screw axis, followed by
+      // time reversal, preserves the entire finite occupied set. In the
+      // mirrored frame the sharp/rounded contact graph has positive rise.
+      bool isSharp = false;
+      try
+      {
+        BRepSolidSweep::ReadSharpRoundedSector(theSolid);
+        isSharp = true;
+      }
+      catch (const Standard_ConstructionError&)
+      {
+        // Other source families use their usual dispatch.
+      }
+      if (isSharp && !theRange.UserBreak())
+      {
+        gp_Trsf aMirror;
+        aMirror.SetMirror(gp_Ax2(theMotion.Axis.Location(), theMotion.Axis.Direction()));
+        TopoDS_Solid aMirrored =
+          TopoDS::Solid(BRepBuilderAPI_Transform(theSolid, aMirror, true).Shape());
+        aSharpMotion.Axis.Reverse();
+        aSharpMotion.AdvancePerTurn = -theMotion.AdvancePerTurn;
+        if (BRepLib::OrientClosedSolid(aMirrored))
+        {
+          aSharpRounded = readSharpRoundedSectorMotion(aMirrored, aSharpMotion, theRange);
+        }
+        if (aSharpRounded)
+        {
+          gp_Trsf aTerminal;
+          aTerminal.SetRotation(theMotion.Axis, theMotion.Angle);
+          const double aTravel = theMotion.Angle * theMotion.AdvancePerTurn / (2. * THE_PI);
+          aTerminal.SetTranslationPart(gp_Vec(aTerminal.TranslationPart())
+                                       + aTravel * gp_Vec(theMotion.Axis.Direction()));
+          aTerminal.Multiply(aMirror);
+          aRestore = aTerminal;
+        }
+      }
+    }
+    if (!aCylinder && !aRounded && !aSharpRounded)
+    {
+      aSharpMotion  = theMotion;
+      aSharpRounded = readSharpRoundedSectorMotion(theSolid, theMotion, theRange);
+    }
     if (theRange.UserBreak())
     {
       return {};
@@ -467,27 +511,28 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
       Message_ProgressScope aProgress(theRange, "Trim rounded screw sector envelope", 2);
       try
       {
-        const double       aRise = theMotion.AdvancePerTurn / (2.0 * THE_PI);
-        const TopoDS_Solid aResult =
-          aCylinder  ? BRepSolidSweep::BuildRoundedCylinderEnvelope(aCylinder->Sector,
-                                                                    theMotion.Axis,
-                                                                    aRise,
-                                                                    theMotion.Angle,
-                                                                    aCylinder->JoinTolerance,
-                                                                    aProgress.Next())
-          : aRounded ? BRepSolidSweep::BuildRoundedSectorEnvelope(theSolid,
-                                                                  aRounded->Sector,
-                                                                  theMotion.Axis,
-                                                                  aRise,
-                                                                  theMotion.Angle,
-                                                                  aRounded->JoinTolerance,
-                                                                  aProgress.Next())
-                     : BRepSolidSweep::BuildSharpRoundedEnvelope(aSharpRounded->Canonical,
-                                                                 theMotion.Axis,
-                                                                 aRise,
-                                                                 theMotion.Angle,
-                                                                 aSharpRounded->JoinTolerance,
-                                                                 aProgress.Next());
+        const double aRise = theMotion.AdvancePerTurn / (2.0 * THE_PI);
+        TopoDS_Solid aResult =
+          aCylinder ? BRepSolidSweep::BuildRoundedCylinderEnvelope(aCylinder->Sector,
+                                                                   theMotion.Axis,
+                                                                   aRise,
+                                                                   theMotion.Angle,
+                                                                   aCylinder->JoinTolerance,
+                                                                   aProgress.Next())
+          : aRounded
+            ? BRepSolidSweep::BuildRoundedSectorEnvelope(theSolid,
+                                                         aRounded->Sector,
+                                                         theMotion.Axis,
+                                                         aRise,
+                                                         theMotion.Angle,
+                                                         aRounded->JoinTolerance,
+                                                         aProgress.Next())
+            : BRepSolidSweep::BuildSharpRoundedEnvelope(aSharpRounded->Canonical,
+                                                        aSharpMotion.Axis,
+                                                        aSharpMotion.AdvancePerTurn / (2. * THE_PI),
+                                                        theMotion.Angle,
+                                                        aSharpRounded->JoinTolerance,
+                                                        aProgress.Next());
         if (!aProgress.More())
         {
           return {};
@@ -495,6 +540,14 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
         if (aResult.IsNull())
         {
           throw Standard_ConstructionError("Rounded sector did not produce a closed solid");
+        }
+        if (aRestore)
+        {
+          aResult = TopoDS::Solid(BRepBuilderAPI_Transform(aResult, *aRestore, true).Shape());
+          if (!BRepLib::OrientClosedSolid(aResult) || !BRepCheck_Analyzer(aResult).IsValid())
+          {
+            throw Standard_ConstructionError("Restored sharp rounded screw envelope is invalid");
+          }
         }
         BRepAlgoAPI_Check aCheck;
         aCheck.SetData(aResult, false, true);

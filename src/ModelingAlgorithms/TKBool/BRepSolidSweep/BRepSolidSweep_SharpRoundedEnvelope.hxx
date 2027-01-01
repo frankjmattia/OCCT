@@ -102,16 +102,27 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
   ElSLib::Parameters(aCone, aConeEnd, aEndU, aEndV);
   const double aTurn = 2.0 * std::acos(-1.);
   aEndU += aTurn * std::round((aConeDomain.U1 - aEndU) / aTurn);
-  aRequire(std::abs(aEndU - aConeDomain.U1) * aSector.Back.Radius < theTolerance
-             && aEndV > aConeDomain.V0 && aEndV < aConeDomain.V1,
-           "Cone contact does not terminate on the high radial side before the sharp cap");
-  aRequire(aConeEnd.Distance(ElSLib::Value(aConeDomain.U1, aEndV, aCone)) < theTolerance,
-           "Cone contact endpoint misses its exact side");
+  const bool isRimEnd = std::abs(aEndV - aConeDomain.V0) < Precision::Confusion()
+                        && aEndU > aConeDomain.U0 && aEndU < aConeDomain.U1;
+  aRequire(isRimEnd
+             || (std::abs(aEndU - aConeDomain.U1) * aSector.Back.Radius < theTolerance
+                 && aEndV > aConeDomain.V0 && aEndV < aConeDomain.V1),
+           "Cone contact does not terminate on the radial side or sharp rim");
+  if (isRimEnd)
+  {
+    aEndV = aConeDomain.V0;
+  }
+  else
+  {
+    aEndU = aConeDomain.U1;
+  }
+  aRequire(aConeEnd.Distance(ElSLib::Value(aEndU, aEndV, aCone)) < theTolerance,
+           "Cone contact endpoint misses its exact boundary");
   aRequire(aLowRim.Distance(ElSLib::Value(aConeDomain.U0, aConeDomain.V0, aCone)) < theTolerance
              && aHighRim.Distance(ElSLib::Value(aConeDomain.U1, aConeDomain.V0, aCone))
                   < theTolerance,
            "Cone does not meet the sharp cap at its boundary");
-  const gp_Pnt        aConeEndExact = ElSLib::Value(aConeDomain.U1, aEndV, aCone);
+  const gp_Pnt        aConeEndExact = ElSLib::Value(aEndU, aEndV, aCone);
   const TopoDS_Vertex aK0 = aConePatch->FarStart, aKT = aConePatch->FarEnd;
   const TopoDS_Vertex aL0 = BRepBuilderAPI_MakeVertex(aLowRim).Vertex();
   const TopoDS_Vertex aH0 = BRepBuilderAPI_MakeVertex(aHighRim).Vertex();
@@ -145,7 +156,9 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
     }
     aRequire(aCount == 1, "Sharp rounded cone contact changes branch count");
     aCheckFullPoint(aBase.Translated(aFraction * gp_Vec(aBase, aHighRim)));
-    aCheckFullPoint(aHighRim.Translated(aFraction * gp_Vec(aHighRim, aConeEndExact)));
+    aCheckFullPoint(
+      isRimEnd ? ElSLib::Value(aEndU + aFraction * (aConeDomain.U1 - aEndU), aConeDomain.V0, aCone)
+               : aHighRim.Translated(aFraction * gp_Vec(aHighRim, aConeEndExact)));
   }
 
   // The sharp cap chord goes from the low radial root to the circular rim.
@@ -188,12 +201,24 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
   const auto                             aRimCurve    = aConeSupport->VIso(aConeDomain.V0);
   const TopoDS_Edge                      aSharpArc =
     BRepBuilderAPI_MakeEdge(aRimCurve, aL0, aD0, aConeDomain.U0, aDU).Edge();
+  aRequire(!isRimEnd || aDU < aEndU, "Sharp rim contact order is inconsistent");
   const TopoDS_Edge aRemainingArc =
-    BRepBuilderAPI_MakeEdge(aRimCurve, aD0, aH0, aDU, aConeDomain.U1).Edge();
-  const TopoDS_Edge aConeLowInitial        = BRepBuilderAPI_MakeEdge(aFront->LowCone, aL0).Edge();
-  const TopoDS_Edge aConeHighInitial       = BRepBuilderAPI_MakeEdge(aH0, aK0).Edge();
-  const TopoDS_Edge aConeHighTerminal      = BRepBuilderAPI_MakeEdge(aKT, aFront->HighCone).Edge();
-  const TopoDS_Edge aConeHighShortTerminal = BRepBuilderAPI_MakeEdge(aHT, aKT).Edge();
+    BRepBuilderAPI_MakeEdge(aRimCurve, aD0, isRimEnd ? aK0 : aH0, aDU, aEndU).Edge();
+  const TopoDS_Edge aConeLowInitial = BRepBuilderAPI_MakeEdge(aFront->LowCone, aL0).Edge();
+  const occ::handle<Geom_ConicalSurface> aTerminalConeSupport = new Geom_ConicalSurface(aMovedCone);
+  const TopoDS_Edge                      aConeHighInitial =
+    isRimEnd ? BRepBuilderAPI_MakeEdge(aRimCurve, aK0, aH0, aEndU, aConeDomain.U1).Edge()
+             : BRepBuilderAPI_MakeEdge(aH0, aK0).Edge();
+  const TopoDS_Edge aConeHighTerminal =
+    BRepBuilderAPI_MakeEdge(isRimEnd ? aHT : aKT, aFront->HighCone).Edge();
+  const TopoDS_Edge aConeHighShortTerminal =
+    isRimEnd ? BRepBuilderAPI_MakeEdge(aTerminalConeSupport->VIso(aConeDomain.V0),
+                                       aKT,
+                                       aHT,
+                                       aEndU,
+                                       aConeDomain.U1)
+                 .Edge()
+             : BRepBuilderAPI_MakeEdge(aHT, aKT).Edge();
   for (const TopoDS_Edge& anEdge : {aConeLowInitial,
                                     aSharpArc,
                                     aRemainingArc,
@@ -210,17 +235,31 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
     aRequire(TorusPlaneTrim::AttachRevolvedPCurve(anEdge, aConeMoved, theTolerance),
              "Could not attach the terminal cone skin boundary");
   }
+  if (isRimEnd)
+  {
+    aRequire(TorusPlaneTrim::AttachRevolvedPCurve(aConeHighShortTerminal, aConeMoved, theTolerance),
+             "Could not attach the terminal sharp rim boundary");
+  }
   const TopoDS_Wire aInitialConeWire =
-    FiniteTopology::MakeClosedWire({aConeLowInitial,
-                                    aSharpArc,
-                                    aRemainingArc,
-                                    aConeHighInitial,
-                                    TopoDS::Edge(aConePatch->Initial.Reversed()),
-                                    TopoDS::Edge(aFront->InitialConeArc.Reversed())});
+    isRimEnd ? FiniteTopology::MakeClosedWire({aConeLowInitial,
+                                               aSharpArc,
+                                               aRemainingArc,
+                                               TopoDS::Edge(aConePatch->Initial.Reversed()),
+                                               TopoDS::Edge(aFront->InitialConeArc.Reversed())})
+             : FiniteTopology::MakeClosedWire({aConeLowInitial,
+                                               aSharpArc,
+                                               aRemainingArc,
+                                               aConeHighInitial,
+                                               TopoDS::Edge(aConePatch->Initial.Reversed()),
+                                               TopoDS::Edge(aFront->InitialConeArc.Reversed())});
   const TopoDS_Wire aTerminalConeWire =
-    FiniteTopology::MakeClosedWire({aConeHighTerminal,
-                                    TopoDS::Edge(aFront->TerminalConeArc.Reversed()),
-                                    TopoDS::Edge(aConePatch->Terminal.Reversed())});
+    isRimEnd ? FiniteTopology::MakeClosedWire({aConeHighShortTerminal,
+                                               aConeHighTerminal,
+                                               TopoDS::Edge(aFront->TerminalConeArc.Reversed()),
+                                               TopoDS::Edge(aConePatch->Terminal.Reversed())})
+             : FiniteTopology::MakeClosedWire({aConeHighTerminal,
+                                               TopoDS::Edge(aFront->TerminalConeArc.Reversed()),
+                                               TopoDS::Edge(aConePatch->Terminal.Reversed())});
   TopoDS_Face anInitialCone =
     FiniteTopology::MakeSkin(aSector.Cone, aInitialConeWire, theTolerance);
   TopoDS_Face aTerminalCone = FiniteTopology::MakeSkin(aConeMoved, aTerminalConeWire, theTolerance);
@@ -402,13 +441,23 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
   aRequire(aHighRadialFace.IsDone(), "Could not construct high radial face");
   TopoDS_Face anOrientedHighRadial = aHighRadialFace.Face();
 
-  const occ::handle<Geom_TrimmedCurve> aShortSide = GC_MakeSegment(aHighRim, aConeEndExact).Value();
-  const auto                           aShortRibbon = FitScrewContactRibbon(aShortSide,
-                                                                            theAxis,
-                                                                            theRise,
-                                                                            theAngle,
-                                                                            0.05 * theTolerance,
-                                                                            aProgress.Next());
+  occ::handle<Geom_Curve> aShortSide;
+  if (isRimEnd)
+  {
+    const gp_Circ aCircle = BRepAdaptor_Curve(aConeHighInitial).Circle();
+    aShortSide =
+      SharpPlaneTrim::CircleGenerator(aCircle, aEndU, aConeDomain.U1).Fit(0.05 * theTolerance);
+  }
+  else
+  {
+    aShortSide = GC_MakeSegment(aHighRim, aConeEndExact).Value();
+  }
+  const auto aShortRibbon = FitScrewContactRibbon(aShortSide,
+                                                  theAxis,
+                                                  theRise,
+                                                  theAngle,
+                                                  0.05 * theTolerance,
+                                                  aProgress.Next());
   if (!aProgress.More())
   {
     return {};
@@ -417,15 +466,17 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
   const TopoDS_Face aShortSupport =
     BRepBuilderAPI_MakeFace(aShortRibbon, Precision::Confusion()).Face();
   const double aShortFirst = aShortSide->FirstParameter(), aShortLast = aShortSide->LastParameter();
+  const double aShortHigh = isRimEnd ? aShortLast : aShortFirst;
+  const double aShortCone = isRimEnd ? aShortFirst : aShortLast;
   FiniteTopology::AttachIso(aHighCornerHelix,
                             aShortSupport,
-                            gp_Pnt2d(aShortFirst, 0.),
-                            gp_Pnt2d(aShortFirst, theAngle),
+                            gp_Pnt2d(aShortHigh, 0.),
+                            gp_Pnt2d(aShortHigh, theAngle),
                             theTolerance);
   FiniteTopology::AttachIso(aConePatch->FarJoin,
                             aShortSupport,
-                            gp_Pnt2d(aShortLast, 0.),
-                            gp_Pnt2d(aShortLast, theAngle),
+                            gp_Pnt2d(aShortCone, 0.),
+                            gp_Pnt2d(aShortCone, theAngle),
                             theTolerance);
   FiniteTopology::AttachIso(aConeHighInitial,
                             aShortSupport,
@@ -438,10 +489,14 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
                             gp_Pnt2d(aShortLast, theAngle),
                             theTolerance);
   const TopoDS_Wire aShortWire =
-    FiniteTopology::MakeClosedWire({aHighCornerHelix,
-                                    aConeHighShortTerminal,
-                                    TopoDS::Edge(aConePatch->FarJoin.Reversed()),
-                                    TopoDS::Edge(aConeHighInitial.Reversed())});
+    isRimEnd ? FiniteTopology::MakeClosedWire({aHighCornerHelix,
+                                               TopoDS::Edge(aConeHighShortTerminal.Reversed()),
+                                               TopoDS::Edge(aConePatch->FarJoin.Reversed()),
+                                               aConeHighInitial})
+             : FiniteTopology::MakeClosedWire({aHighCornerHelix,
+                                               aConeHighShortTerminal,
+                                               TopoDS::Edge(aConePatch->FarJoin.Reversed()),
+                                               TopoDS::Edge(aConeHighInitial.Reversed())});
   BRepBuilderAPI_MakeFace aShortFace(aShortRibbon, aShortWire, true);
   aRequire(aShortFace.IsDone(), "Could not construct short cone side face");
   TopoDS_Face anOrientedShort = aShortFace.Face();
@@ -449,11 +504,17 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
   // Complete the sharp cap and the two planar sides with the already shared
   // exact edges. Anchor orientation on the source's outward faces.
   const TopoDS_Wire aBackWire =
-    FiniteTopology::MakeClosedWire({aHighInitial,
-                                    TopoDS::Edge(aRemainingArc.Reversed()),
-                                    TopoDS::Edge(anArcEntry.Reversed()),
-                                    TopoDS::Edge(aLineEntry.Reversed()),
-                                    TopoDS::Edge(aBackRadialInitial.Reversed())});
+    isRimEnd ? FiniteTopology::MakeClosedWire({aHighInitial,
+                                               TopoDS::Edge(aConeHighInitial.Reversed()),
+                                               TopoDS::Edge(aRemainingArc.Reversed()),
+                                               TopoDS::Edge(anArcEntry.Reversed()),
+                                               TopoDS::Edge(aLineEntry.Reversed()),
+                                               TopoDS::Edge(aBackRadialInitial.Reversed())})
+             : FiniteTopology::MakeClosedWire({aHighInitial,
+                                               TopoDS::Edge(aRemainingArc.Reversed()),
+                                               TopoDS::Edge(anArcEntry.Reversed()),
+                                               TopoDS::Edge(aLineEntry.Reversed()),
+                                               TopoDS::Edge(aBackRadialInitial.Reversed())});
   BRepBuilderAPI_MakeFace aBackSkin(aBackPlane, aBackWire, true);
   aRequire(aBackSkin.IsDone(), "Could not construct the stationary sharp cap");
   TopoDS_Face anOrientedBack = aBackSkin.Face();
@@ -467,12 +528,17 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
                                     TopoDS::Edge(aFront->InitialRadial.Reversed()),
                                     TopoDS::Edge(aSpindle->RadialInitial.Reversed())});
   const TopoDS_Wire aHighWire =
-    FiniteTopology::MakeClosedWire({TopoDS::Edge(aHighTerminal.Reversed()),
-                                    aSpindle->SpindleTerminal,
-                                    TopoDS::Edge(aFront->TerminalHighRadial.Reversed()),
-                                    TopoDS::Edge(aFront->TerminalSideArc.Reversed()),
-                                    TopoDS::Edge(aConeHighTerminal.Reversed()),
-                                    TopoDS::Edge(aConeHighShortTerminal.Reversed())});
+    isRimEnd ? FiniteTopology::MakeClosedWire({TopoDS::Edge(aHighTerminal.Reversed()),
+                                               aSpindle->SpindleTerminal,
+                                               TopoDS::Edge(aFront->TerminalHighRadial.Reversed()),
+                                               TopoDS::Edge(aFront->TerminalSideArc.Reversed()),
+                                               TopoDS::Edge(aConeHighTerminal.Reversed())})
+             : FiniteTopology::MakeClosedWire({TopoDS::Edge(aHighTerminal.Reversed()),
+                                               aSpindle->SpindleTerminal,
+                                               TopoDS::Edge(aFront->TerminalHighRadial.Reversed()),
+                                               TopoDS::Edge(aFront->TerminalSideArc.Reversed()),
+                                               TopoDS::Edge(aConeHighTerminal.Reversed()),
+                                               TopoDS::Edge(aConeHighShortTerminal.Reversed())});
   const TopoDS_Face aHighSideMoved =
     TopoDS::Face(aSector.HighSide.Moved(TopLoc_Location(aTerminal)));
   BRepBuilderAPI_MakeFace aLowSide(BRepAdaptor_Surface(aSector.LowSide).Plane(), aLowWire, true),

@@ -585,6 +585,159 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RoundedSectorBuildsClosedEnvelope)
   EXPECT_EQ(anExteriorWitnessCount, 116);
 }
 
+TEST(BRepSolidSweep_OrbitIntervalsTest, SharpRoundedSectorBuildsClosedEnvelope)
+{
+  // Exact meridian and placement of the captured six-face sector.
+  const gp_Pnt aBase(-1.0301103282895869, 2.2190794662069799, -2.134020518355991);
+  const gp_Pnt aRoundedCenter(-1.19642210860026, 2.346368016100902, -1.8882361970370876);
+  const gp_Dir aSpindle(gp_Vec(aBase, aRoundedCenter));
+  const gp_Dir aRadial(0.1724727994072498, -0.82216428299902244, 0.54249334118063619);
+  const gp_Dir aThird  = aSpindle.Crossed(aRadial);
+  const double aLength = aBase.Distance(aRoundedCenter);
+  const double aSpan   = 0.27423211935181957;
+  const double aCorner = 0.004, aRoundedRadius = 2.996;
+  const gp_Pnt aSharp(0., 2.8164950911762938, 0.);
+  const gp_Pnt aJoin(aLength - 1.5 * aCorner, aRoundedRadius + std::sqrt(0.75) * aCorner, 0.);
+  const gp_Pnt aRounded(aLength, aRoundedRadius, 0.);
+  BRepBuilderAPI_MakeWire aWire;
+  aWire.Add(BRepBuilderAPI_MakeEdge(gp::Origin(), aSharp).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(aSharp, aJoin).Edge());
+  // The captured source has the opposite circle axis to the canonical chart.
+  const double  aHalfPi = 0.5 * std::acos(-1.);
+  const gp_Circ aSourceCircle(
+    gp_Ax2(gp_Pnt(aLength - aCorner, aRoundedRadius, 0.), gp::DZ(), gp::DY()),
+    aCorner);
+  const occ::handle<Geom_Circle> aCircle = new Geom_Circle(aSourceCircle);
+  BRepBuilderAPI_MakeEdge        anArc(aCircle, -aHalfPi, aHalfPi / 3.);
+  ASSERT_TRUE(anArc.IsDone());
+  aWire.Add(TopoDS::Edge(anArc.Edge().Reversed()));
+  aWire.Add(BRepBuilderAPI_MakeEdge(aRounded, gp_Pnt(aLength, 0., 0.)).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(aLength, 0., 0.), gp::Origin()).Edge());
+  ASSERT_TRUE(aWire.IsDone());
+  BRepPrimAPI_MakeRevol aSector(BRepBuilderAPI_MakeFace(aWire.Wire(), true).Face(),
+                                gp_Ax1(gp::Origin(), gp::DX()),
+                                aSpan,
+                                true);
+  ASSERT_TRUE(aSector.IsDone());
+  gp_Trsf aPlacement;
+  aPlacement.SetValues(aSpindle.X(),
+                       aRadial.X(),
+                       aThird.X(),
+                       aBase.X(),
+                       aSpindle.Y(),
+                       aRadial.Y(),
+                       aThird.Y(),
+                       aBase.Y(),
+                       aSpindle.Z(),
+                       aRadial.Z(),
+                       aThird.Z(),
+                       aBase.Z());
+  const TopoDS_Shape aPlaced = BRepBuilderAPI_Transform(aSector.Shape(), aPlacement, true).Shape();
+  TopExp_Explorer    aSolids(aPlaced, TopAbs_SOLID);
+  ASSERT_TRUE(aSolids.More());
+  const TopoDS_Solid aSource = TopoDS::Solid(aSolids.Current());
+  ASSERT_TRUE(BRepCheck_Analyzer(aSource).IsValid());
+  const gp_Ax1                 anAxis(gp::Origin(), gp::DX());
+  const double                 anAngle = 3.1869734859267345, aRise = 1.38 / anAngle;
+  const double                 aPi = std::acos(-1.0);
+  BRepOffsetAPI_MakeSolidSweep aSweep(
+    aSource,
+    BRepOffsetAPI_MakeSolidSweep::ScrewMotion{anAxis, anAngle, 2.0 * aPi * aRise, 1.e-4});
+  aSweep.Build();
+  ASSERT_TRUE(aSweep.IsDone());
+  const TopoDS_Solid aClosedCutter = aSweep.Solid();
+  ASSERT_FALSE(aClosedCutter.IsNull());
+  EXPECT_TRUE(BRepCheck_Analyzer(aClosedCutter).IsValid());
+  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces, anEdges, aVertices;
+  TopExp::MapShapes(aClosedCutter, TopAbs_FACE, aFaces);
+  TopExp::MapShapes(aClosedCutter, TopAbs_EDGE, anEdges);
+  TopExp::MapShapes(aClosedCutter, TopAbs_VERTEX, aVertices);
+  EXPECT_EQ(aFaces.Extent(), 18);
+  EXPECT_EQ(anEdges.Extent(), 41);
+  EXPECT_EQ(aVertices.Extent(), 25);
+  BRepClass3d_SolidClassifier      aClassifier(aSource);
+  BRepSolidSweep::OrbitIntersector anOracle(aSource, 1.e-7);
+  BRepAlgoAPI_Check                aClosedCheck;
+  aClosedCheck.SetData(aClosedCutter, false, true);
+  aClosedCheck.SetRunParallel(true);
+  aClosedCheck.Perform();
+  ASSERT_TRUE(aClosedCheck.IsValid());
+  GProp_GProps aCutterProperties;
+  BRepGProp::VolumeProperties(aClosedCutter, aCutterProperties);
+  EXPECT_GT(aCutterProperties.Mass(), 0.);
+  BRepClass3d_SolidClassifier aCutterClassifier(aClosedCutter);
+  for (double anAxial : {0.1 * aLength, 0.5 * aLength, 0.9 * aLength})
+  {
+    for (double aRadius : {0.5, 1.5, 2.5, 2.65})
+    {
+      for (double aPhiFraction : {0.1, 0.5, 0.9})
+      {
+        const double aPhi      = aPhiFraction * aSpan;
+        const gp_Pnt aInterior = gp_Pnt(anAxial, aRadius * std::cos(aPhi), aRadius * std::sin(aPhi))
+                                   .Transformed(aPlacement);
+        aClassifier.Perform(aInterior, Precision::Confusion());
+        ASSERT_EQ(aClassifier.State(), TopAbs_IN);
+        for (double aTime : {0., 0.25 * anAngle, 0.5 * anAngle, 0.75 * anAngle, anAngle})
+        {
+          const gp_Pnt aMoved = aInterior.Rotated(anAxis, aTime)
+                                  .Translated((aTime * aRise) * gp_Vec(anAxis.Direction()));
+          aCutterClassifier.Perform(aMoved, Precision::Confusion());
+          EXPECT_EQ(aCutterClassifier.State(), TopAbs_IN);
+        }
+      }
+    }
+  }
+  const TopoDS_Solid aStock =
+    BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-0.01, 0., 0.), gp::DX()), 0.25, 3.).Solid();
+  BRepAlgoAPI_Common             aStockCommon;
+  NCollection_List<TopoDS_Shape> aStockArguments, aCutterTools;
+  aStockArguments.Append(aStock);
+  aCutterTools.Append(aClosedCutter);
+  aStockCommon.SetArguments(aStockArguments);
+  aStockCommon.SetTools(aCutterTools);
+  aStockCommon.SetNonDestructive(true);
+  aStockCommon.SetRunParallel(true);
+  aStockCommon.Build();
+  ASSERT_TRUE(aStockCommon.IsDone());
+  ASSERT_FALSE(aStockCommon.HasErrors());
+  ASSERT_TRUE(BRepCheck_Analyzer(aStockCommon.Shape()).IsValid());
+  GProp_GProps aCommonProperties;
+  BRepGProp::VolumeProperties(aStockCommon.Shape(), aCommonProperties);
+  EXPECT_GT(aCommonProperties.Mass(), 0.);
+  EXPECT_LT(aCommonProperties.Mass(), 3. * aPi * 0.25 * 0.25);
+  BRepClass3d_SolidClassifier aCommonClassifier(aStockCommon.Shape());
+  int                         anOccupiedWitnessCount = 0, anExteriorWitnessCount = 0;
+  for (double anX : {0.1, 0.5, 1., 1.5, 2., 2.5})
+  {
+    for (double aRadius : {0.10, 0.20, 0.24})
+    {
+      for (int anIndex = 0; anIndex < 8; ++anIndex)
+      {
+        const double aPhi = 2. * aPi * anIndex / 8.;
+        const gp_Pnt aPoint(anX, aRadius * std::cos(aPhi), aRadius * std::sin(aPhi));
+        const auto   aVisits    = anOracle.Occupied(aPoint, anAxis, aRise, -anAngle, 0., true);
+        const bool   isOccupied = !aVisits.empty();
+        aCutterClassifier.Perform(aPoint, Precision::Confusion());
+        aCommonClassifier.Perform(aPoint, Precision::Confusion());
+        EXPECT_EQ(aCutterClassifier.State(), isOccupied ? TopAbs_IN : TopAbs_OUT)
+          << anX << ' ' << aRadius << ' ' << aPhi;
+        EXPECT_EQ(aCommonClassifier.State(), isOccupied ? TopAbs_IN : TopAbs_OUT)
+          << anX << ' ' << aRadius << ' ' << aPhi;
+        if (isOccupied)
+        {
+          ++anOccupiedWitnessCount;
+        }
+        else
+        {
+          ++anExteriorWitnessCount;
+        }
+      }
+    }
+  }
+  EXPECT_GT(anOccupiedWitnessCount, 0);
+  EXPECT_GT(anExteriorWitnessCount, 0);
+}
+
 TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
 {
   const double       aPi    = std::acos(-1.0);

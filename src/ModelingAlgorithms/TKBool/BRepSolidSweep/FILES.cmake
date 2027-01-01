@@ -9,6 +9,8 @@ set(OCCT_BRepSolidSweep_FILES
   BRepSolidSweep_FiniteTopology.hxx
   BRepSolidSweep_RoundedSector.hxx
   BRepSolidSweep_RoundedSectorEnvelope.hxx
+  BRepSolidSweep_SharpRoundedSector.hxx
+  BRepSolidSweep_SharpRoundedEnvelope.hxx
   BRepSolidSweep_MovingRibbons.hxx
   BRepSolidSweep_Screw.cxx
   BRepSolidSweep_ScrewEnvelope.pxx

@@ -377,6 +377,21 @@ public:
     return myCenter + Series(aDelta, 0, false) * myRadial + Series(aDelta, 1, true) * myTangent;
   }
 
+  bool IsInPlane(const gp_Pln& thePlane) const
+  {
+    const double aRoundoff = 256. * std::numeric_limits<double>::epsilon()
+                             * std::max({1.,
+                                         myCircle.Location().XYZ().Modulus(),
+                                         thePlane.Location().XYZ().Modulus(),
+                                         myCircle.Radius()});
+    return thePlane.Distance(myCircle.Location()) <= aRoundoff
+           && myCircle.Radius()
+                  * gp_Vec(myCircle.Axis().Direction())
+                      .Crossed(gp_Vec(thePlane.Axis().Direction()))
+                      .Magnitude()
+                <= aRoundoff;
+  }
+
   occ::handle<Geom_BSplineCurve> Fit(double theTolerance) const
   {
     if (!(theTolerance > 0.) || !std::isfinite(theTolerance) || !(myCircle.Radius() > 0.))
@@ -423,6 +438,85 @@ private:
   Vector  myCenter, myRadial, myTangent;
 };
 
+//! Plane recontact of a circular sharp edge contained in that plane. Divide
+//! the signed plane distance by the lag analytically to retain the unique
+//! nonzero visit and its limiting zero-lag normal-velocity root.
+class RimPlaneBranch
+{
+public:
+  RimPlaneBranch(const CircleGenerator& theGenerator,
+                 const gp_Pln&          thePlane,
+                 const gp_Ax1&          theAxis,
+                 double                 theRise,
+                 double                 theLastU,
+                 double                 theLagLimit)
+      : myGenerator(theGenerator),
+        myPlane(thePlane),
+        myAxis(theAxis),
+        myRise(theRise),
+        myLastU(theLastU),
+        myLagLimit(theLagLimit),
+        myOrigin(ToVector(gp_Vec(gp::Origin(), theAxis.Location()))),
+        myNormal(ToVector(gp_Vec(thePlane.Axis().Direction()))),
+        myOmega(ToVector(gp_Vec(theAxis.Direction())))
+  {
+    if (!(theLagLimit > 0. && theLagLimit < 2.) || !std::isfinite(theRise)
+        || !myGenerator.IsInPlane(thePlane))
+    {
+      throw Standard_ConstructionError("Invalid circular rim plane branch");
+    }
+    const Jet aLimit = Evaluate(Jet(myLastU), Jet(0.)).Equation;
+    if (!(aLimit.Value.Low <= 0. && aLimit.Value.High >= 0.))
+    {
+      throw Standard_ConstructionError("Circular rim does not end at zero normal velocity");
+    }
+  }
+
+  struct Evaluation
+  {
+    Jet    Equation;
+    Vector Recontact;
+  };
+
+  Evaluation Evaluate(const Jet& theU, const Jet& theLag) const
+  {
+    const Vector aPoint  = myGenerator.Evaluate(theU) - myOrigin;
+    const Vector aAxial  = Dot(aPoint, myOmega) * myOmega;
+    const Vector aRadial = aPoint - aAxial;
+    const Vector aCross  = Cross(myOmega, aRadial);
+    const Jet anEquation = Dot(myNormal,
+                               Series(theLag, 1, false) * aCross
+                                 - theLag * Series(theLag, 2, false) * aRadial + myRise * myOmega);
+    const Vector aMoved  = myOrigin + aAxial + Series(theLag, 0, false) * aRadial
+                           + Series(theLag, 1, true) * aCross + (myRise * theLag) * myOmega;
+    return {anEquation, aMoved};
+  }
+
+  double Root(double theU) const
+  {
+    if (theU == myLastU)
+    {
+      return 0.;
+    }
+    return SolveBracketedRoot(
+      [&](const Jet& theLag) { return Evaluate(Jet(theU), theLag).Equation; },
+      -0.125 * myLagLimit,
+      myLagLimit);
+  }
+
+  const gp_Pln& Plane() const { return myPlane; }
+
+  const gp_Ax1& Axis() const { return myAxis; }
+
+  double Rise() const { return myRise; }
+
+private:
+  CircleGenerator myGenerator;
+  gp_Pln          myPlane;
+  gp_Ax1          myAxis;
+  double          myRise, myLastU, myLagLimit;
+  Vector          myOrigin, myNormal, myOmega;
+};
 class BackTorusGenerator;
 
 //! An isolated nonzero-lag plane recontact for an analytic generator. The
@@ -798,7 +892,6 @@ TopoDS_Edge MakeMappedPlaneEdge(const Branch&                theBranch,
     aNext = aPrevious;
   }
   aNodes.Append(aStart);
-  constexpr double aRootError = 1.e-7;
   while (!aStack.IsEmpty())
   {
     if (theRange.UserBreak())
@@ -807,10 +900,16 @@ TopoDS_Edge MakeMappedPlaneEdge(const Branch&                theBranch,
     }
     const Span aSpan = aStack.Last();
     aStack.EraseLast();
-    const Node&    aFirst = aSpan.first;
-    const Node&    aLast  = aSpan.second;
-    const Interval aU(aFirst.U, aLast.U), aH = Interval(aLast.U) - Interval(aFirst.U);
-    const Interval aT(std::min(aFirst.Lag, aLast.Lag), std::max(aFirst.Lag, aLast.Lag));
+    const Node&      aFirst = aSpan.first;
+    const Node&      aLast  = aSpan.second;
+    const Interval   aU(aFirst.U, aLast.U), aH = Interval(aLast.U) - Interval(aFirst.U);
+    const Interval   aT(std::min(aFirst.Lag, aLast.Lag), std::max(aFirst.Lag, aLast.Lag));
+    constexpr double aMaxRootError   = 1.e-7;
+    const Interval   anInitialTube   = aT + Interval(-aMaxRootError, aMaxRootError);
+    const auto       anInitialAcross = theBranch.Evaluate(Jet(aU), Jet(anInitialTube, 1.));
+    const double     aSpeed          = TorusPlaneTrim::DerivativeNorm(anInitialAcross.Recontact);
+    const double     aRootError =
+      std::min(aMaxRootError, 0.25 * theTolerance / std::max(aSpeed, Precision::Confusion()));
     const Interval aTT     = aT + Interval(-aRootError, aRootError);
     const Interval aSlope  = (Interval(aLast.Lag) - Interval(aFirst.Lag)) / aH;
     const auto     aAcross = theBranch.Evaluate(Jet(aU), Jet(aTT, 1.));
@@ -1183,7 +1282,6 @@ inline TopoDS_Edge MakeRadialTorusEdge(const RadialTorusBranch&     theBranch,
     aNext = aPrevious;
   }
   aNodes.Append(aStart);
-  constexpr double aRootError = 1.e-7;
   while (!aStack.IsEmpty())
   {
     if (theRange.UserBreak())
@@ -1192,19 +1290,20 @@ inline TopoDS_Edge MakeRadialTorusEdge(const RadialTorusBranch&     theBranch,
     }
     const Span aSpan = aStack.Last();
     aStack.EraseLast();
-    const Node&    aFirst = aSpan.first;
-    const Node&    aLast  = aSpan.second;
-    const Interval aD(aFirst.D, aLast.D), aH = Interval(aLast.D) - Interval(aFirst.D);
-    const Interval aT(std::min(aFirst.Lag, aLast.Lag), std::max(aFirst.Lag, aLast.Lag));
-    const Interval aTT     = aT + Interval(-aRootError, aRootError);
-    const Interval aSlope  = (Interval(aLast.Lag) - Interval(aFirst.Lag)) / aH;
-    const auto     aAcross = theBranch.Evaluate(Jet(aD), Jet(aTT, 1.));
-    const auto     aAlong  = theBranch.Evaluate(Jet(aD, 1., 0.), Jet(aT, aSlope, 0.));
-    const Interval aMiddle = theBranch
-                               .Evaluate(Jet((Interval(aFirst.D) + Interval(aLast.D)) * 0.5),
-                                         Jet((Interval(aFirst.Lag) + Interval(aLast.Lag)) * 0.5))
-                               .Equation.Value;
-    const double   anEndpointResidual =
+    const Node&      aFirst = aSpan.first;
+    const Node&      aLast  = aSpan.second;
+    const Interval   aD(aFirst.D, aLast.D), aH = Interval(aLast.D) - Interval(aFirst.D);
+    const Interval   aT(std::min(aFirst.Lag, aLast.Lag), std::max(aFirst.Lag, aLast.Lag));
+    constexpr double aRootError = 1.e-7;
+    const Interval   aTT        = aT + Interval(-aRootError, aRootError);
+    const Interval   aSlope     = (Interval(aLast.Lag) - Interval(aFirst.Lag)) / aH;
+    const auto       aAcross    = theBranch.Evaluate(Jet(aD), Jet(aTT, 1.));
+    const auto       aAlong     = theBranch.Evaluate(Jet(aD, 1., 0.), Jet(aT, aSlope, 0.));
+    const Interval   aMiddle = theBranch
+                                 .Evaluate(Jet((Interval(aFirst.D) + Interval(aLast.D)) * 0.5),
+                                           Jet((Interval(aFirst.Lag) + Interval(aLast.Lag)) * 0.5))
+                                 .Equation.Value;
+    const double     anEndpointResidual =
       std::max(theBranch.Evaluate(Jet(aFirst.D), Jet(aFirst.Lag)).Equation.Value.AbsMax(),
                theBranch.Evaluate(Jet(aLast.D), Jet(aLast.Lag)).Equation.Value.AbsMax());
     const double aResidualBound = std::min(

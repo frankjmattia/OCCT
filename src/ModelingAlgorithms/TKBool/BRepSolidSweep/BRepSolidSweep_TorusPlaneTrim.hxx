@@ -1129,7 +1129,8 @@ inline TopoDS_Edge MakeComplementEdge(const Branch&                theBranch,
   const BRepAdaptor_Surface aSourceTorus(theSourceTorus);
   const auto                aDomain = RectangularTorusTrim(theSourceTorus);
   if (aSourceTorus.GetType() != GeomAbs_Torus
-      || std::abs(aDomain.V1 - 0.5 * std::acos(-1.0)) > Precision::PConfusion()
+      || std::abs(std::remainder(aDomain.V1 - 0.5 * std::acos(-1.0), 2.0 * std::acos(-1.0)))
+           > Precision::PConfusion()
       || aDomain.U1 - aDomain.U0 >= std::acos(-1.0))
   {
     throw Standard_ConstructionError("Expected upper-rim rectangular torus chart");

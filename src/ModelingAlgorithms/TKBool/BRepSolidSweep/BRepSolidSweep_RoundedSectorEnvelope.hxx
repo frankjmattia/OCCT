@@ -630,33 +630,41 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
                          anOrientedTorusRibbon};
 }
 
-inline TopoDS_Solid BuildRoundedSectorEnvelope(const TopoDS_Solid&          theSource,
-                                               const RoundedSector&         theSector,
-                                               const gp_Ax1&                theAxis,
-                                               double                       theRise,
-                                               double                       theAngle,
-                                               double                       theTolerance,
-                                               const Message_ProgressRange& theRange = {})
+struct RoundedSpindlePatch
 {
-  Message_ProgressScope aProgress(theRange, "Build finite rounded sector envelope", 22);
-  const auto            aRequire = [&](bool theCondition, const char* theMessage) {
+  TopoDS_Face   RadialRibbon, SpindleRibbon;
+  TopoDS_Vertex CenterInitial, BackCenterInitial, BackCenterTerminal;
+  TopoDS_Edge   RadialInitial, SpindleInitial, SpindleBackJoin, SpindleTerminal;
+};
+
+//! Extend the rounded cap patch along the full exposed radial and spindle edges.
+inline std::optional<RoundedSpindlePatch> BuildRoundedSpindlePatch(
+  const TopoDS_Solid&          theSource,
+  const RoundedSector&         theSector,
+  const RoundedCapPatch&       theFront,
+  const gp_Ax1&                theAxis,
+  double                       theRise,
+  double                       theAngle,
+  double                       theTolerance,
+  const Message_ProgressRange& theRange = {})
+{
+  Message_ProgressScope aProgress(theRange, "Build rounded sector radial and spindle ribbons", 2);
+  const auto            aRequire = [](bool theCondition, const char* theMessage) {
     if (!theCondition)
     {
       throw Standard_ConstructionError(theMessage);
     }
   };
-  if (theRange.UserBreak())
-  {
-    return {};
-  }
-  const double                     aPi      = std::acos(-1.);
-  const gp_Pnt                     aBase    = theSector.Back.Center;
-  const double                     aBack    = theSector.Back.Radius;
-  const gp_Dir                     aSpindle = theSector.Spindle.Direction();
   BRepSolidSweep::OrbitIntersector anOracle(theSource, Precision::Confusion());
-  const auto aVelocity = BRepSolidSweep::ContactVelocity::Screw(theAxis, theRise);
-  aRequire(HasRoundedSectorSideSigns(theSector, aVelocity),
-           "Rounded sector side normal velocity changes sign");
+  const gp_Pnt&                    aCenter                = theFront.Center;
+  const gp_Pnt&                    aP                     = theFront.RadialContact;
+  const gp_Pnt&                    aBase                  = theSector.Back.Center;
+  const gp_Trsf&                   aTerminalPlacement     = theFront.TerminalPlacement;
+  const TopoDS_Vertex&             aCenterTerminal        = theFront.CenterTerminal;
+  const TopoDS_Vertex&             aStartCorner           = theFront.StartCorner;
+  const TopoDS_Edge&               anOuterEdge            = theFront.OuterEdge;
+  const TopoDS_Edge&               aTerminalRadial        = theFront.TerminalRadial;
+  const TopoDS_Face&               anOrientedPlanarRibbon = theFront.PlanarRibbon;
   const auto aCheckFullBand = [&](const occ::handle<Geom_Curve>& theGenerator) {
     for (int anIndex = 1; anIndex < 20; ++anIndex)
     {
@@ -675,234 +683,6 @@ inline TopoDS_Solid BuildRoundedSectorEnvelope(const TopoDS_Solid&          theS
                "Rounded sector generator has an additional finite trim");
     }
   };
-  const auto aFront = BuildRoundedCapPatch(theSource,
-                                           theSector,
-                                           theAxis,
-                                           theRise,
-                                           theAngle,
-                                           theTolerance,
-                                           aProgress.Next());
-  if (theRange.UserBreak())
-  {
-    return {};
-  }
-  aRequire(aFront.has_value(), "Could not build folded cap patch");
-  TopoDS_Shell         aPatch = aFront->Shell;
-  BRep_Builder         aPatchBuilder;
-  const gp_Trsf&       aTerminalPlacement     = aFront->TerminalPlacement;
-  const gp_Pnt&        aCenter                = aFront->Center;
-  const gp_Pnt&        aP                     = aFront->RadialContact;
-  const TopoDS_Vertex& aCenterTerminal        = aFront->CenterTerminal;
-  const TopoDS_Vertex& aConeStart             = aFront->ConeStart;
-  const TopoDS_Vertex& aConeEnd               = aFront->ConeEnd;
-  const TopoDS_Vertex& aLowCone               = aFront->LowCone;
-  const TopoDS_Vertex& aHighCone              = aFront->HighCone;
-  const TopoDS_Vertex& aStartCorner           = aFront->StartCorner;
-  const TopoDS_Edge&   aConeJoin              = aFront->ConeJoin;
-  const TopoDS_Edge&   anInitialConeArc       = aFront->InitialConeArc;
-  const TopoDS_Edge&   aTerminalConeArc       = aFront->TerminalConeArc;
-  const TopoDS_Edge&   anInitialSideArc       = aFront->InitialSideArc;
-  const TopoDS_Edge&   aTerminalSideArc       = aFront->TerminalSideArc;
-  const TopoDS_Edge&   anInitialRadial        = aFront->InitialRadial;
-  const TopoDS_Edge&   aTerminalRadial        = aFront->TerminalRadial;
-  const TopoDS_Edge&   aTerminalHighRadial    = aFront->TerminalHighRadial;
-  const TopoDS_Edge&   anOuterEdge            = aFront->OuterEdge;
-  const TopoDS_Face&   anOrientedPlanarRibbon = aFront->PlanarRibbon;
-  const TopoDS_Face&   anOrientedTorusRibbon  = aFront->TorusRibbon;
-  // Extend the patch across the smooth cone and its exact endpoint skins.
-  const TopoDS_Face aConeSource = theSector.Cone;
-  const TopoDS_Face aConeMoved =
-    TopoDS::Face(aConeSource.Moved(TopLoc_Location(aTerminalPlacement)));
-  const auto    aConeDomain       = BRepSolidSweep::RectangularRevolvedTrim(aConeSource);
-  const gp_Cone aConeSupport      = BRepAdaptor_Surface(aConeSource).Cone();
-  const gp_Cone aConeMovedSupport = BRepAdaptor_Surface(aConeMoved).Cone();
-  const auto    aConeGenerators   = BRepSolidSweep::FitRevolvedGenerators(aConeSource,
-                                                                          aVelocity,
-                                                                          0.05 * theTolerance,
-                                                                          513,
-                                                                          aProgress.Next());
-  aRequire((aConeGenerators.size()) == (1u), "Unexpected number of cone generators");
-  const auto aConeGenerator = aConeGenerators.front();
-  for (int anIndex = 1; anIndex < 20; ++anIndex)
-  {
-    if (theRange.UserBreak())
-    {
-      return {};
-    }
-    const double aV         = aConeDomain.V0 + (aConeDomain.V1 - aConeDomain.V0) * anIndex / 20.;
-    int          aRootCount = 0;
-    for (const auto& aRoot : RevolvedScrewContactRoots(aConeSource, theAxis, theRise, aV))
-    {
-      if (!aRoot)
-      {
-        continue;
-      }
-      ++aRootCount;
-      const auto aBand =
-        FiniteContactBand(anOracle.Occupied(ElSLib::Value(*aRoot, aV, aConeSupport),
-                                            theAxis,
-                                            theRise,
-                                            -theAngle,
-                                            theAngle,
-                                            true),
-                          theAngle);
-      aRequire(aBand && std::abs(aBand->First) <= Precision::Confusion()
-                 && std::abs(aBand->Last - theAngle) <= Precision::Confusion(),
-               "Cone contact has an additional finite trim");
-    }
-    aRequire(aRootCount == 1, "Cone contact changes branch count");
-  }
-  const double aConeBackU  = aConeGenerator->FirstParameter(),
-               aConeFrontU = aConeGenerator->LastParameter();
-  aRequire((aConeGenerator->Value(aConeFrontU).Distance(BRep_Tool::Pnt(aConeStart)))
-             < (0.1 * theTolerance),
-           "Rounded sector analytical boundary does not match the shared point");
-  const auto aConeRibbon = BRepSolidSweep::FitScrewContactRibbon(aConeGenerator,
-                                                                 theAxis,
-                                                                 theRise,
-                                                                 theAngle,
-                                                                 0.05 * theTolerance,
-                                                                 aProgress.Next());
-  if (theRange.UserBreak())
-  {
-    return {};
-  }
-  aRequire(!aConeRibbon.IsNull(), "Could not fit finite contact ribbon");
-  const TopoDS_Face aConeRibbonSupport =
-    BRepBuilderAPI_MakeFace(aConeRibbon, Precision::Confusion()).Face();
-  // Synchronize an existing boundary with a second ribbon iso. The two
-  // Hermite fits use the same exact screw trajectory and bounded error.
-  FiniteTopology::AttachIso(aConeJoin,
-                            aConeRibbonSupport,
-                            gp_Pnt2d(aConeFrontU, 0.),
-                            gp_Pnt2d(aConeFrontU, theAngle),
-                            theTolerance);
-  const TopoDS_Vertex aBackGeneratorStart =
-    BRepBuilderAPI_MakeVertex(aConeRibbon->Value(aConeBackU, 0.)).Vertex();
-  const TopoDS_Vertex aBackGeneratorEnd =
-    BRepBuilderAPI_MakeVertex(aConeRibbon->Value(aConeBackU, theAngle)).Vertex();
-  const TopoDS_Edge       aConeInitial  = FiniteTopology::MakeIsoEdge(aConeRibbon,
-                                                                      aConeRibbonSupport,
-                                                                      false,
-                                                                      0.,
-                                                                      aConeFrontU,
-                                                                      aConeBackU,
-                                                                      aConeStart,
-                                                                      aBackGeneratorStart,
-                                                                      theTolerance);
-  const TopoDS_Edge       aConeBackJoin = FiniteTopology::MakeIsoEdge(aConeRibbon,
-                                                                      aConeRibbonSupport,
-                                                                      true,
-                                                                      aConeBackU,
-                                                                      0.,
-                                                                      theAngle,
-                                                                      aBackGeneratorStart,
-                                                                      aBackGeneratorEnd,
-                                                                      theTolerance);
-  const TopoDS_Edge       aConeTerminal = FiniteTopology::MakeIsoEdge(aConeRibbon,
-                                                                      aConeRibbonSupport,
-                                                                      false,
-                                                                      theAngle,
-                                                                      aConeBackU,
-                                                                      aConeFrontU,
-                                                                      aBackGeneratorEnd,
-                                                                      aConeEnd,
-                                                                      theTolerance);
-  BRepBuilderAPI_MakeWire aConeRibbonWire;
-  for (const TopoDS_Edge& aBoundary :
-       {aConeInitial, aConeBackJoin, aConeTerminal, TopoDS::Edge(aConeJoin.Reversed())})
-  {
-    aConeRibbonWire.Add(aBoundary);
-    aRequire(aConeRibbonWire.IsDone(), "Could not construct cone ribbon wire");
-  }
-  aRequire(aConeRibbonWire.Wire().Closed(), "Boundary wire did not close: cone ribbon wire");
-  BRepBuilderAPI_MakeFace aConeFace(aConeRibbon, aConeRibbonWire.Wire(), true);
-  aRequire(aConeFace.IsDone(), "Could not construct cone face");
-  TopoDS_Face anOrientedCone = aConeFace.Face();
-  if (FiniteTopology::EdgeUse(anOrientedCone, aConeJoin)
-      == FiniteTopology::EdgeUse(anOrientedTorusRibbon, aConeJoin))
-  {
-    anOrientedCone.Reverse();
-  }
-  aRequire(BRepCheck_Analyzer(anOrientedCone).IsValid(), "Invalid oriented cone");
-  double aConeBackAzimuth, aConeBackMeridian;
-  ElSLib::Parameters(aConeSupport,
-                     BRep_Tool::Pnt(aBackGeneratorStart),
-                     aConeBackAzimuth,
-                     aConeBackMeridian);
-  aConeBackAzimuth +=
-    2. * aPi
-    * std::round((0.5 * (aConeDomain.U0 + aConeDomain.U1) - aConeBackAzimuth) / (2. * aPi));
-  aRequire((aConeBackAzimuth) > (aConeDomain.U0),
-           "Revolved contact root lies outside the sector sides");
-  aRequire((aConeBackAzimuth) < (aConeDomain.U1),
-           "Revolved contact root lies outside the sector sides");
-  aRequire(std::abs((aConeBackMeridian) - (aConeDomain.V0)) <= (theTolerance),
-           "Revolved contact root does not meet the expected meridian");
-  const TopoDS_Vertex aLowBackCone =
-    BRepBuilderAPI_MakeVertex(ElSLib::Value(aConeDomain.U0, aConeDomain.V0, aConeSupport)).Vertex();
-  const TopoDS_Vertex aHighBackCone =
-    BRepBuilderAPI_MakeVertex(ElSLib::Value(aConeDomain.U1, aConeDomain.V0, aConeMovedSupport))
-      .Vertex();
-  aRequire(
-    (ElSLib::Value(aConeDomain.U0, aConeDomain.V1, aConeSupport).Distance(BRep_Tool::Pnt(aLowCone)))
-      < (theTolerance),
-    "Rounded sector endpoint does not match the shared source boundary");
-  aRequire((ElSLib::Value(aConeDomain.U1, aConeDomain.V1, aConeMovedSupport)
-              .Distance(BRep_Tool::Pnt(aHighCone)))
-             < (theTolerance),
-           "Rounded sector endpoint does not match the shared source boundary");
-  const occ::handle<Geom_ConicalSurface> anInitialConeSupport =
-    new Geom_ConicalSurface(aConeSupport);
-  const occ::handle<Geom_ConicalSurface> aTerminalConeSupport =
-    new Geom_ConicalSurface(aConeMovedSupport);
-  const TopoDS_Edge anInitialBackArc =
-    BRepBuilderAPI_MakeEdge(anInitialConeSupport->VIso(aConeDomain.V0),
-                            aLowBackCone,
-                            aBackGeneratorStart,
-                            aConeDomain.U0,
-                            aConeBackAzimuth)
-      .Edge();
-  const TopoDS_Edge aTerminalBackArc =
-    BRepBuilderAPI_MakeEdge(aTerminalConeSupport->VIso(aConeDomain.V0),
-                            aBackGeneratorEnd,
-                            aHighBackCone,
-                            aConeBackAzimuth,
-                            aConeDomain.U1)
-      .Edge();
-  const TopoDS_Edge anInitialConeSide = BRepBuilderAPI_MakeEdge(aLowCone, aLowBackCone).Edge();
-  const TopoDS_Edge aTerminalConeSide = BRepBuilderAPI_MakeEdge(aHighBackCone, aHighCone).Edge();
-  for (const TopoDS_Edge& anEdge :
-       {anInitialBackArc, aConeInitial, anInitialConeArc, anInitialConeSide})
-  {
-    aRequire(
-      BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge, aConeSource, theTolerance),
-      "Could not attach exact revolved endpoint boundary pcurve");
-  }
-  for (const TopoDS_Edge& anEdge :
-       {aTerminalBackArc, aTerminalConeSide, aTerminalConeArc, aConeTerminal})
-  {
-    aRequire(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge, aConeMoved, theTolerance),
-             "Could not attach exact revolved endpoint boundary pcurve");
-  }
-  const TopoDS_Wire anInitialConeWire =
-    FiniteTopology::MakeClosedWire({anInitialBackArc,
-                                    TopoDS::Edge(aConeInitial.Reversed()),
-                                    TopoDS::Edge(anInitialConeArc.Reversed()),
-                                    anInitialConeSide});
-  const TopoDS_Wire aTerminalConeWire =
-    FiniteTopology::MakeClosedWire({aTerminalBackArc,
-                                    aTerminalConeSide,
-                                    TopoDS::Edge(aTerminalConeArc.Reversed()),
-                                    TopoDS::Edge(aConeTerminal.Reversed())});
-  TopoDS_Face anInitialConeSkin =
-                FiniteTopology::MakeSkin(aConeSource, anInitialConeWire, theTolerance),
-              aTerminalConeSkin =
-                FiniteTopology::MakeSkin(aConeMoved, aTerminalConeWire, theTolerance);
-  anInitialConeSkin.Orientation(aConeSource.Orientation());
-  aTerminalConeSkin.Orientation(aConeMoved.Orientation());
-  aRequire(BRepCheck_Analyzer(anInitialConeSkin).IsValid(), "Invalid initial cone skin");
-  aRequire(BRepCheck_Analyzer(aTerminalConeSkin).IsValid(), "Invalid terminal cone skin");
   // The low front radial edge and the spindle edge are sharp contacts
   // with no finite-motion interruption. Carry the shared helix at P and
   // the exact endpoint radial edge into the adjacent two ribbons.
@@ -1027,6 +807,337 @@ inline TopoDS_Solid BuildRoundedSectorEnvelope(const TopoDS_Solid&          theS
   {
     anOrientedSpindle.Reverse();
   }
+  return RoundedSpindlePatch{anOrientedRadial,
+                             anOrientedSpindle,
+                             aCenterInitial,
+                             aBackCenterInitial,
+                             aBackCenterTerminal,
+                             aRadialInitial,
+                             aSpindleInitial,
+                             aSpindleBackJoin,
+                             aSpindleTerminal};
+}
+
+struct RoundedConePatch
+{
+  TopoDS_Face   Ribbon;
+  TopoDS_Edge   Initial, FarJoin, Terminal;
+  TopoDS_Vertex FarStart, FarEnd;
+};
+
+//! Build the full finite cone ribbon from the rounded cap's shared generator
+//! boundary to the opposite end of the supplied, finite contact generator.
+inline std::optional<RoundedConePatch> BuildRoundedConePatch(
+  const RoundedCapPatch&                theFront,
+  const occ::handle<Geom_BSplineCurve>& theGenerator,
+  const gp_Ax1&                         theAxis,
+  double                                theRise,
+  double                                theAngle,
+  double                                theTolerance,
+  const Message_ProgressRange&          theRange = {})
+{
+  Message_ProgressScope aProgress(theRange, "Build rounded sector cone ribbon", 1);
+  const auto            aRequire = [](bool theCondition, const char* theMessage) {
+    if (!theCondition)
+    {
+      throw Standard_ConstructionError(theMessage);
+    }
+  };
+  const TopoDS_Vertex& aConeStart            = theFront.ConeStart;
+  const TopoDS_Vertex& aConeEnd              = theFront.ConeEnd;
+  const TopoDS_Edge&   aConeJoin             = theFront.ConeJoin;
+  const TopoDS_Face&   anOrientedTorusRibbon = theFront.TorusRibbon;
+  const double         aConeBackU            = theGenerator->FirstParameter(),
+                       aConeFrontU           = theGenerator->LastParameter();
+  aRequire((theGenerator->Value(aConeFrontU).Distance(BRep_Tool::Pnt(aConeStart)))
+             < (0.1 * theTolerance),
+           "Rounded sector analytical boundary does not match the shared point");
+  const auto aConeRibbon = BRepSolidSweep::FitScrewContactRibbon(theGenerator,
+                                                                 theAxis,
+                                                                 theRise,
+                                                                 theAngle,
+                                                                 0.05 * theTolerance,
+                                                                 aProgress.Next());
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  aRequire(!aConeRibbon.IsNull(), "Could not fit finite contact ribbon");
+  const TopoDS_Face aConeRibbonSupport =
+    BRepBuilderAPI_MakeFace(aConeRibbon, Precision::Confusion()).Face();
+  // Synchronize an existing boundary with a second ribbon iso. The two
+  // Hermite fits use the same exact screw trajectory and bounded error.
+  FiniteTopology::AttachIso(aConeJoin,
+                            aConeRibbonSupport,
+                            gp_Pnt2d(aConeFrontU, 0.),
+                            gp_Pnt2d(aConeFrontU, theAngle),
+                            theTolerance);
+  const TopoDS_Vertex aBackGeneratorStart =
+    BRepBuilderAPI_MakeVertex(aConeRibbon->Value(aConeBackU, 0.)).Vertex();
+  const TopoDS_Vertex aBackGeneratorEnd =
+    BRepBuilderAPI_MakeVertex(aConeRibbon->Value(aConeBackU, theAngle)).Vertex();
+  const TopoDS_Edge       aConeInitial  = FiniteTopology::MakeIsoEdge(aConeRibbon,
+                                                                      aConeRibbonSupport,
+                                                                      false,
+                                                                      0.,
+                                                                      aConeFrontU,
+                                                                      aConeBackU,
+                                                                      aConeStart,
+                                                                      aBackGeneratorStart,
+                                                                      theTolerance);
+  const TopoDS_Edge       aConeBackJoin = FiniteTopology::MakeIsoEdge(aConeRibbon,
+                                                                      aConeRibbonSupport,
+                                                                      true,
+                                                                      aConeBackU,
+                                                                      0.,
+                                                                      theAngle,
+                                                                      aBackGeneratorStart,
+                                                                      aBackGeneratorEnd,
+                                                                      theTolerance);
+  const TopoDS_Edge       aConeTerminal = FiniteTopology::MakeIsoEdge(aConeRibbon,
+                                                                      aConeRibbonSupport,
+                                                                      false,
+                                                                      theAngle,
+                                                                      aConeBackU,
+                                                                      aConeFrontU,
+                                                                      aBackGeneratorEnd,
+                                                                      aConeEnd,
+                                                                      theTolerance);
+  BRepBuilderAPI_MakeWire aConeRibbonWire;
+  for (const TopoDS_Edge& aBoundary :
+       {aConeInitial, aConeBackJoin, aConeTerminal, TopoDS::Edge(aConeJoin.Reversed())})
+  {
+    aConeRibbonWire.Add(aBoundary);
+    aRequire(aConeRibbonWire.IsDone(), "Could not construct cone ribbon wire");
+  }
+  aRequire(aConeRibbonWire.Wire().Closed(), "Boundary wire did not close: cone ribbon wire");
+  BRepBuilderAPI_MakeFace aConeFace(aConeRibbon, aConeRibbonWire.Wire(), true);
+  aRequire(aConeFace.IsDone(), "Could not construct cone face");
+  TopoDS_Face anOrientedCone = aConeFace.Face();
+  if (FiniteTopology::EdgeUse(anOrientedCone, aConeJoin)
+      == FiniteTopology::EdgeUse(anOrientedTorusRibbon, aConeJoin))
+  {
+    anOrientedCone.Reverse();
+  }
+  aRequire(BRepCheck_Analyzer(anOrientedCone).IsValid(), "Invalid oriented cone");
+  return RoundedConePatch{anOrientedCone,
+                          aConeInitial,
+                          aConeBackJoin,
+                          aConeTerminal,
+                          aBackGeneratorStart,
+                          aBackGeneratorEnd};
+}
+
+inline TopoDS_Solid BuildRoundedSectorEnvelope(const TopoDS_Solid&          theSource,
+                                               const RoundedSector&         theSector,
+                                               const gp_Ax1&                theAxis,
+                                               double                       theRise,
+                                               double                       theAngle,
+                                               double                       theTolerance,
+                                               const Message_ProgressRange& theRange = {})
+{
+  Message_ProgressScope aProgress(theRange, "Build finite rounded sector envelope", 21);
+  const auto            aRequire = [&](bool theCondition, const char* theMessage) {
+    if (!theCondition)
+    {
+      throw Standard_ConstructionError(theMessage);
+    }
+  };
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  const double                     aPi      = std::acos(-1.);
+  const gp_Pnt                     aBase    = theSector.Back.Center;
+  const double                     aBack    = theSector.Back.Radius;
+  const gp_Dir                     aSpindle = theSector.Spindle.Direction();
+  BRepSolidSweep::OrbitIntersector anOracle(theSource, Precision::Confusion());
+  const auto aVelocity = BRepSolidSweep::ContactVelocity::Screw(theAxis, theRise);
+  aRequire(HasRoundedSectorSideSigns(theSector, aVelocity),
+           "Rounded sector side normal velocity changes sign");
+  const auto aFront = BuildRoundedCapPatch(theSource,
+                                           theSector,
+                                           theAxis,
+                                           theRise,
+                                           theAngle,
+                                           theTolerance,
+                                           aProgress.Next());
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  aRequire(aFront.has_value(), "Could not build folded cap patch");
+  TopoDS_Shell         aPatch = aFront->Shell;
+  BRep_Builder         aPatchBuilder;
+  const gp_Trsf&       aTerminalPlacement  = aFront->TerminalPlacement;
+  const TopoDS_Vertex& aLowCone            = aFront->LowCone;
+  const TopoDS_Vertex& aHighCone           = aFront->HighCone;
+  const TopoDS_Edge&   anInitialConeArc    = aFront->InitialConeArc;
+  const TopoDS_Edge&   aTerminalConeArc    = aFront->TerminalConeArc;
+  const TopoDS_Edge&   anInitialSideArc    = aFront->InitialSideArc;
+  const TopoDS_Edge&   aTerminalSideArc    = aFront->TerminalSideArc;
+  const TopoDS_Edge&   anInitialRadial     = aFront->InitialRadial;
+  const TopoDS_Edge&   aTerminalHighRadial = aFront->TerminalHighRadial;
+  // Extend the patch across the smooth cone and its exact endpoint skins.
+  const TopoDS_Face aConeSource = theSector.Cone;
+  const TopoDS_Face aConeMoved =
+    TopoDS::Face(aConeSource.Moved(TopLoc_Location(aTerminalPlacement)));
+  const auto    aConeDomain       = BRepSolidSweep::RectangularRevolvedTrim(aConeSource);
+  const gp_Cone aConeSupport      = BRepAdaptor_Surface(aConeSource).Cone();
+  const gp_Cone aConeMovedSupport = BRepAdaptor_Surface(aConeMoved).Cone();
+  const auto    aConeGenerators   = BRepSolidSweep::FitRevolvedGenerators(aConeSource,
+                                                                          aVelocity,
+                                                                          0.05 * theTolerance,
+                                                                          513,
+                                                                          aProgress.Next());
+  aRequire((aConeGenerators.size()) == (1u), "Unexpected number of cone generators");
+  const auto aConeGenerator = aConeGenerators.front();
+  for (int anIndex = 1; anIndex < 20; ++anIndex)
+  {
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
+    const double aV         = aConeDomain.V0 + (aConeDomain.V1 - aConeDomain.V0) * anIndex / 20.;
+    int          aRootCount = 0;
+    for (const auto& aRoot : RevolvedScrewContactRoots(aConeSource, theAxis, theRise, aV))
+    {
+      if (!aRoot)
+      {
+        continue;
+      }
+      ++aRootCount;
+      const auto aBand =
+        FiniteContactBand(anOracle.Occupied(ElSLib::Value(*aRoot, aV, aConeSupport),
+                                            theAxis,
+                                            theRise,
+                                            -theAngle,
+                                            theAngle,
+                                            true),
+                          theAngle);
+      aRequire(aBand && std::abs(aBand->First) <= Precision::Confusion()
+                 && std::abs(aBand->Last - theAngle) <= Precision::Confusion(),
+               "Cone contact has an additional finite trim");
+    }
+    aRequire(aRootCount == 1, "Cone contact changes branch count");
+  }
+  const auto aConePatch = BuildRoundedConePatch(*aFront,
+                                                aConeGenerator,
+                                                theAxis,
+                                                theRise,
+                                                theAngle,
+                                                theTolerance,
+                                                aProgress.Next());
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  aRequire(aConePatch.has_value(), "Could not build full cone ribbon");
+  const TopoDS_Face&   anOrientedCone      = aConePatch->Ribbon;
+  const TopoDS_Edge&   aConeInitial        = aConePatch->Initial;
+  const TopoDS_Edge&   aConeBackJoin       = aConePatch->FarJoin;
+  const TopoDS_Edge&   aConeTerminal       = aConePatch->Terminal;
+  const TopoDS_Vertex& aBackGeneratorStart = aConePatch->FarStart;
+  const TopoDS_Vertex& aBackGeneratorEnd   = aConePatch->FarEnd;
+  double               aConeBackAzimuth, aConeBackMeridian;
+  ElSLib::Parameters(aConeSupport,
+                     BRep_Tool::Pnt(aBackGeneratorStart),
+                     aConeBackAzimuth,
+                     aConeBackMeridian);
+  aConeBackAzimuth +=
+    2. * aPi
+    * std::round((0.5 * (aConeDomain.U0 + aConeDomain.U1) - aConeBackAzimuth) / (2. * aPi));
+  aRequire((aConeBackAzimuth) > (aConeDomain.U0),
+           "Revolved contact root lies outside the sector sides");
+  aRequire((aConeBackAzimuth) < (aConeDomain.U1),
+           "Revolved contact root lies outside the sector sides");
+  aRequire(std::abs((aConeBackMeridian) - (aConeDomain.V0)) <= (theTolerance),
+           "Revolved contact root does not meet the expected meridian");
+  const TopoDS_Vertex aLowBackCone =
+    BRepBuilderAPI_MakeVertex(ElSLib::Value(aConeDomain.U0, aConeDomain.V0, aConeSupport)).Vertex();
+  const TopoDS_Vertex aHighBackCone =
+    BRepBuilderAPI_MakeVertex(ElSLib::Value(aConeDomain.U1, aConeDomain.V0, aConeMovedSupport))
+      .Vertex();
+  aRequire(
+    (ElSLib::Value(aConeDomain.U0, aConeDomain.V1, aConeSupport).Distance(BRep_Tool::Pnt(aLowCone)))
+      < (theTolerance),
+    "Rounded sector endpoint does not match the shared source boundary");
+  aRequire((ElSLib::Value(aConeDomain.U1, aConeDomain.V1, aConeMovedSupport)
+              .Distance(BRep_Tool::Pnt(aHighCone)))
+             < (theTolerance),
+           "Rounded sector endpoint does not match the shared source boundary");
+  const occ::handle<Geom_ConicalSurface> anInitialConeSupport =
+    new Geom_ConicalSurface(aConeSupport);
+  const occ::handle<Geom_ConicalSurface> aTerminalConeSupport =
+    new Geom_ConicalSurface(aConeMovedSupport);
+  const TopoDS_Edge anInitialBackArc =
+    BRepBuilderAPI_MakeEdge(anInitialConeSupport->VIso(aConeDomain.V0),
+                            aLowBackCone,
+                            aBackGeneratorStart,
+                            aConeDomain.U0,
+                            aConeBackAzimuth)
+      .Edge();
+  const TopoDS_Edge aTerminalBackArc =
+    BRepBuilderAPI_MakeEdge(aTerminalConeSupport->VIso(aConeDomain.V0),
+                            aBackGeneratorEnd,
+                            aHighBackCone,
+                            aConeBackAzimuth,
+                            aConeDomain.U1)
+      .Edge();
+  const TopoDS_Edge anInitialConeSide = BRepBuilderAPI_MakeEdge(aLowCone, aLowBackCone).Edge();
+  const TopoDS_Edge aTerminalConeSide = BRepBuilderAPI_MakeEdge(aHighBackCone, aHighCone).Edge();
+  for (const TopoDS_Edge& anEdge :
+       {anInitialBackArc, aConeInitial, anInitialConeArc, anInitialConeSide})
+  {
+    aRequire(
+      BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge, aConeSource, theTolerance),
+      "Could not attach exact revolved endpoint boundary pcurve");
+  }
+  for (const TopoDS_Edge& anEdge :
+       {aTerminalBackArc, aTerminalConeSide, aTerminalConeArc, aConeTerminal})
+  {
+    aRequire(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge, aConeMoved, theTolerance),
+             "Could not attach exact revolved endpoint boundary pcurve");
+  }
+  const TopoDS_Wire anInitialConeWire =
+    FiniteTopology::MakeClosedWire({anInitialBackArc,
+                                    TopoDS::Edge(aConeInitial.Reversed()),
+                                    TopoDS::Edge(anInitialConeArc.Reversed()),
+                                    anInitialConeSide});
+  const TopoDS_Wire aTerminalConeWire =
+    FiniteTopology::MakeClosedWire({aTerminalBackArc,
+                                    aTerminalConeSide,
+                                    TopoDS::Edge(aTerminalConeArc.Reversed()),
+                                    TopoDS::Edge(aConeTerminal.Reversed())});
+  TopoDS_Face anInitialConeSkin =
+                FiniteTopology::MakeSkin(aConeSource, anInitialConeWire, theTolerance),
+              aTerminalConeSkin =
+                FiniteTopology::MakeSkin(aConeMoved, aTerminalConeWire, theTolerance);
+  anInitialConeSkin.Orientation(aConeSource.Orientation());
+  aTerminalConeSkin.Orientation(aConeMoved.Orientation());
+  aRequire(BRepCheck_Analyzer(anInitialConeSkin).IsValid(), "Invalid initial cone skin");
+  aRequire(BRepCheck_Analyzer(aTerminalConeSkin).IsValid(), "Invalid terminal cone skin");
+  const auto aSpindlePatch = BuildRoundedSpindlePatch(theSource,
+                                                      theSector,
+                                                      *aFront,
+                                                      theAxis,
+                                                      theRise,
+                                                      theAngle,
+                                                      theTolerance,
+                                                      aProgress.Next());
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  aRequire(aSpindlePatch.has_value(), "Could not build full radial and spindle ribbons");
+  const TopoDS_Face&   anOrientedRadial    = aSpindlePatch->RadialRibbon;
+  const TopoDS_Face&   anOrientedSpindle   = aSpindlePatch->SpindleRibbon;
+  const TopoDS_Vertex& aBackCenterInitial  = aSpindlePatch->BackCenterInitial;
+  const TopoDS_Vertex& aBackCenterTerminal = aSpindlePatch->BackCenterTerminal;
+  const TopoDS_Edge&   aRadialInitial      = aSpindlePatch->RadialInitial;
+  const TopoDS_Edge&   aSpindleInitial     = aSpindlePatch->SpindleInitial;
+  const TopoDS_Edge&   aSpindleBackJoin    = aSpindlePatch->SpindleBackJoin;
+  const TopoDS_Edge&   aSpindleTerminal    = aSpindlePatch->SpindleTerminal;
   // Both radial side planes keep the complete source region at one end.
   // Split their back edges at the actual normal-velocity roots so the
   // next contact patches can reuse these boundaries without sewing.

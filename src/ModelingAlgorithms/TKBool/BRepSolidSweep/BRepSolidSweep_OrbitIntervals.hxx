@@ -49,6 +49,8 @@
 #include <GeomConvert.hxx>
 #include <NCollection_Array2.hxx>
 #include <IntCurvesFace_ShapeIntersector.hxx>
+#include <IntCurvesFace_Intersector.hxx>
+#include <gp_Lin.hxx>
 #include <IntCurveSurface_TransitionOnCurve.hxx>
 #include <NCollection_LinearVector.hxx>
 #include <TopAbs_State.hxx>
@@ -1013,6 +1015,258 @@ inline std::optional<double> PlanarRecontactFraction(const gp_Pnt& theFirst,
     throw Standard_ConstructionError("Could not resolve planar screw recontact");
   }
   return aFraction >= 0.0 && aFraction <= 1.0 ? std::optional<double>(aFraction) : std::nullopt;
+}
+
+//! An isolated intersection of the moved contact chord with a stationary face.
+//! LineTransition describes crossing along the chord; the temporal derivative
+//! describes the signed-distance change under the screw motion instead.
+struct ChordRecontactRoot
+{
+  double                            Fraction;
+  gp_Pnt2d                          UV;
+  TopoDS_Face                       Face;
+  TopAbs_State                      State;
+  IntCurveSurface_TransitionOnCurve LineTransition;
+  double                            ChordDerivative;
+  double                            TemporalDerivative;
+};
+
+//! Enumerate all isolated recontacts of a finite straight chord at a nonzero
+//! signed lag. Preserve tied face hits at seams for the continuation stage.
+//! Finite-band visibility is decided separately by exact orbit classification.
+inline NCollection_LinearVector<ChordRecontactRoot> IntersectChordRecontacts(
+  const TopoDS_Solid&          theSource,
+  const gp_Pnt&                theFirst,
+  const gp_Pnt&                theLast,
+  const gp_Ax1&                theAxis,
+  double                       theRise,
+  double                       theLag,
+  double                       theTolerance,
+  const Message_ProgressRange& theRange = {})
+{
+  if (theSource.IsNull() || !std::isfinite(theRise) || !std::isfinite(theLag) || theLag == 0.0
+      || !std::isfinite(theTolerance) || theTolerance < Precision::Confusion())
+  {
+    throw Standard_ConstructionError("Invalid finite chord recontact query");
+  }
+  const gp_Vec anOmega(theAxis.Direction());
+  const gp_Pnt aFirst = theFirst.Rotated(theAxis, theLag).Translated((theRise * theLag) * anOmega);
+  const gp_Pnt aLast  = theLast.Rotated(theAxis, theLag).Translated((theRise * theLag) * anOmega);
+  const gp_Vec aChord(aFirst, aLast);
+  const double aLength = aChord.Magnitude();
+  if (!(aLength > theTolerance) || !std::isfinite(aLength))
+  {
+    throw Standard_ConstructionError("Degenerate screw contact chord");
+  }
+  const gp_Lin                                 aLine(aFirst, gp_Dir(aChord));
+  NCollection_LinearVector<ChordRecontactRoot> aRoots;
+  for (TopExp_Explorer anIt(theSource, TopAbs_FACE); anIt.More(); anIt.Next())
+  {
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
+    const TopoDS_Face         aFace = TopoDS::Face(anIt.Current());
+    const BRepAdaptor_Surface aSurface(aFace);
+    IntCurvesFace_Intersector anIntersector(aFace, theTolerance);
+    anIntersector.Perform(aLine, 0.0, aLength);
+    if (!anIntersector.IsDone())
+    {
+      throw Standard_ConstructionError("Could not intersect moving contact chord with source face");
+    }
+    if (anIntersector.IsParallel())
+    {
+      if (aSurface.GetType() != GeomAbs_Plane || aSurface.Plane().Distance(aFirst) <= theTolerance)
+      {
+        throw Standard_ConstructionError("Coincident screw chord recontact is not isolated");
+      }
+      continue;
+    }
+    for (int anIndex = 1; anIndex <= anIntersector.NbPnt(); ++anIndex)
+    {
+      if (theRange.UserBreak())
+      {
+        return {};
+      }
+      const double aW = anIntersector.WParameter(anIndex);
+      if (!std::isfinite(aW) || aW < -theTolerance || aW > aLength + theTolerance)
+      {
+        throw Standard_ConstructionError("Screw chord recontact is outside the finite chord");
+      }
+      const double   aFraction = std::clamp(aW / aLength, 0.0, 1.0);
+      const gp_Pnt   aPoint    = aFirst.Translated(aFraction * aChord);
+      const gp_Pnt2d aUV(anIntersector.UParameter(anIndex), anIntersector.VParameter(anIndex));
+      gp_Pnt         aSurfacePoint;
+      gp_Vec         aDu, aDv;
+      aSurface.D1(aUV.X(), aUV.Y(), aSurfacePoint, aDu, aDv);
+      const TopAbs_State aState = anIntersector.State(anIndex);
+      if (aPoint.Distance(aSurfacePoint) > theTolerance
+          || aPoint.Distance(anIntersector.Pnt(anIndex)) > theTolerance
+          || (aState != TopAbs_IN && aState != TopAbs_ON))
+      {
+        throw Standard_ConstructionError("Could not verify screw chord recontact on source face");
+      }
+      gp_Vec aNormal = aDu.Crossed(aDv);
+      if (aNormal.SquareMagnitude() <= gp::Resolution())
+      {
+        throw Standard_ConstructionError("Singular source normal at screw chord recontact");
+      }
+      aNormal.Normalize();
+      if (aFace.Orientation() == TopAbs_REVERSED)
+      {
+        aNormal.Reverse();
+      }
+      const gp_Vec aVelocity =
+        anOmega.Crossed(gp_Vec(theAxis.Location(), aPoint)) + theRise * anOmega;
+      aRoots.Append(ChordRecontactRoot{aFraction,
+                                       aUV,
+                                       aFace,
+                                       aState,
+                                       anIntersector.Transition(anIndex),
+                                       aNormal.Dot(aChord),
+                                       aNormal.Dot(aVelocity)});
+    }
+  }
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  return aRoots;
+}
+
+//! Spatially bounded temporal-tangency candidate on one stationary face.
+struct ChordTemporalTangency
+{
+  double             Lag;
+  ChordRecontactRoot Root;
+  OrbitInterval      Bracket;
+};
+
+//! Refine an existing bracket of a temporal derivative sign change on one
+//! isolated chord-root branch. Do not cross a line tangency, face seam or a
+//! missing intersection. The result is an event candidate, not a visibility proof.
+inline std::optional<ChordTemporalTangency> RefineChordTemporalTangency(
+  const TopoDS_Solid&          theSource,
+  const gp_Pnt&                theFirst,
+  const gp_Pnt&                theLast,
+  const gp_Ax1&                theAxis,
+  double                       theRise,
+  const ChordRecontactRoot&    theSeed,
+  OrbitInterval                theBracket,
+  double                       theTolerance,
+  const Message_ProgressRange& theRange = {})
+{
+  const double aLength              = theFirst.Distance(theLast);
+  const double aDerivativeTolerance = std::max(theTolerance, aLength * Precision::Angular());
+  if (!(theBracket.First < theBracket.Last) || !(theBracket.First > 0.0 || theBracket.Last < 0.0)
+      || !std::isfinite(theBracket.First) || !std::isfinite(theBracket.Last)
+      || !std::isfinite(theTolerance) || theTolerance < Precision::Confusion()
+      || theSeed.Face.IsNull() || theSeed.State != TopAbs_IN
+      || std::abs(theSeed.ChordDerivative) <= aDerivativeTolerance)
+  {
+    throw Standard_ConstructionError("Invalid temporal tangency bracket");
+  }
+  const bool isPositive = theSeed.ChordDerivative > 0.0;
+  const auto aRootAt    = [&](double theLag) -> std::optional<ChordRecontactRoot> {
+    const auto aRoots = IntersectChordRecontacts(theSource,
+                                                 theFirst,
+                                                 theLast,
+                                                 theAxis,
+                                                 theRise,
+                                                 theLag,
+                                                 theTolerance,
+                                                 theRange);
+    if (theRange.UserBreak())
+    {
+      return std::nullopt;
+    }
+    std::optional<ChordRecontactRoot> aResult;
+    for (const ChordRecontactRoot& aRoot : aRoots)
+    {
+      if (!aRoot.Face.IsEqual(theSeed.Face) || aRoot.State != TopAbs_IN
+          || std::abs(aRoot.ChordDerivative) <= aDerivativeTolerance
+          || (aRoot.ChordDerivative > 0.0) != isPositive)
+      {
+        continue;
+      }
+      if (aResult)
+      {
+        throw Standard_ConstructionError("Ambiguous temporal tangency branch");
+      }
+      aResult = aRoot;
+    }
+    if (!aResult)
+    {
+      throw Standard_ConstructionError("Missing isolated root in temporal tangency bracket");
+    }
+    return aResult;
+  };
+  auto aFirstRoot = aRootAt(theBracket.First);
+  auto aLastRoot  = aRootAt(theBracket.Last);
+  if (!aFirstRoot || !aLastRoot)
+  {
+    return std::nullopt;
+  }
+  if (aFirstRoot->TemporalDerivative == 0.0 || aLastRoot->TemporalDerivative == 0.0
+      || (aFirstRoot->TemporalDerivative > 0.0) == (aLastRoot->TemporalDerivative > 0.0))
+  {
+    throw Standard_ConstructionError("Temporal tangency derivative does not change sign");
+  }
+  const BRepAdaptor_Surface aSurface(theSeed.Face);
+  const gp_Vec              anOmega(theAxis.Direction());
+  const double aRadius = std::max(anOmega.Crossed(gp_Vec(theAxis.Location(), theFirst)).Magnitude(),
+                                  anOmega.Crossed(gp_Vec(theAxis.Location(), theLast)).Magnitude());
+  const double aSpeedBound = aRadius + std::abs(theRise);
+  for (int anIteration = 0; anIteration < 80; ++anIteration)
+  {
+    if (theRange.UserBreak())
+    {
+      return std::nullopt;
+    }
+    if ((aSurface.IsUPeriodic()
+         && std::abs(aFirstRoot->UV.X() - aLastRoot->UV.X()) > 0.5 * aSurface.UPeriod())
+        || (aSurface.IsVPeriodic()
+            && std::abs(aFirstRoot->UV.Y() - aLastRoot->UV.Y()) > 0.5 * aSurface.VPeriod()))
+    {
+      throw Standard_ConstructionError("Temporal tangency bracket crosses a surface seam");
+    }
+    const double aMiddle = theBracket.First + 0.5 * (theBracket.Last - theBracket.First);
+    if (!(theBracket.First < aMiddle && aMiddle < theBracket.Last))
+    {
+      throw Standard_ConstructionError("Temporal tangency exceeds angular precision");
+    }
+    const auto aMiddleRoot = aRootAt(aMiddle);
+    if (!aMiddleRoot)
+    {
+      return std::nullopt;
+    }
+    const double aChordExtent  = aLength * std::abs(aFirstRoot->Fraction - aLastRoot->Fraction);
+    const double aMotionExtent = aSpeedBound * (theBracket.Last - theBracket.First);
+    const gp_Pnt aStartPoint   = aSurface.Value(aFirstRoot->UV.X(), aFirstRoot->UV.Y());
+    const gp_Pnt anEndPoint    = aSurface.Value(aLastRoot->UV.X(), aLastRoot->UV.Y());
+    const gp_Pnt aMiddlePoint  = aSurface.Value(aMiddleRoot->UV.X(), aMiddleRoot->UV.Y());
+    if (aChordExtent + aMotionExtent <= theTolerance
+        && aStartPoint.Distance(aMiddlePoint) <= theTolerance
+        && anEndPoint.Distance(aMiddlePoint) <= theTolerance)
+    {
+      return ChordTemporalTangency{aMiddle, *aMiddleRoot, theBracket};
+    }
+    if (aMiddleRoot->TemporalDerivative == 0.0)
+    {
+      return ChordTemporalTangency{aMiddle, *aMiddleRoot, {aMiddle, aMiddle}};
+    }
+    if ((aMiddleRoot->TemporalDerivative > 0.0) == (aFirstRoot->TemporalDerivative > 0.0))
+    {
+      theBracket.First = aMiddle;
+      aFirstRoot       = aMiddleRoot;
+    }
+    else
+    {
+      theBracket.Last = aMiddle;
+      aLastRoot       = aMiddleRoot;
+    }
+  }
+  throw Standard_ConstructionError("Could not refine temporal tangency bracket");
 }
 
 //! Build a shared edge on a verified short planar recontact branch. The ribbon

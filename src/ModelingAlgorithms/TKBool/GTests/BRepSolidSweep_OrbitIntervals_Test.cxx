@@ -58,6 +58,7 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 
 TEST(BRepSolidSweep_OrbitIntervalsTest, OverlapRetainsExteriorSources)
 {
@@ -442,6 +443,145 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         EXPECT_LT(aPoint.Distance(aRibbon->Value(aRibbonUV.X(), aRibbonUV.Y())), aTolerance);
         EXPECT_LT(aPoint.Distance(aSurface.Value(aCapUV.X(), aCapUV.Y())), 1.0e-9);
       }
+      // Trace the same moving chord beyond the verified planar branch. Near
+      // the rim the torus has two line roots, only one of which is a time entry.
+      const auto aRootsAt = [&](double theLag) {
+        return BRepSolidSweep::IntersectChordRecontacts(aSource,
+                                                        aFirst,
+                                                        aLast,
+                                                        anAxis,
+                                                        aRise,
+                                                        theLag,
+                                                        1.0e-7);
+      };
+      const auto aPlanarRoots = aRootsAt(0.3);
+      bool       isPlanarRoot = false;
+      for (const BRepSolidSweep::ChordRecontactRoot& aRoot : aPlanarRoots)
+      {
+        if (aRoot.Face.IsSame(aFace))
+        {
+          const gp_Pnt aStationary = aFirst.Translated(aRoot.Fraction * gp_Vec(aFirst, aLast));
+          EXPECT_LT(aStationary.Distance(aContact), 1.0e-7);
+          isPlanarRoot = true;
+        }
+      }
+      EXPECT_TRUE(isPlanarRoot);
+      const auto aSeamRoots = aRootsAt(0.4850390072217181);
+      bool       isCapHit = false, isFilletHit = false;
+      for (const BRepSolidSweep::ChordRecontactRoot& aRoot : aSeamRoots)
+      {
+        const gp_Pnt aLocal = aFirst.Translated(aRoot.Fraction * gp_Vec(aFirst, aLast))
+                                .Transformed(aPlacement.Inverted());
+        if (std::abs(aLocal.Z() - 0.6681970099118104) > 1.0e-6)
+        {
+          continue;
+        }
+        const BRepAdaptor_Surface aSupport(aRoot.Face);
+        isCapHit    = isCapHit || aRoot.Face.IsSame(aFace);
+        isFilletHit = isFilletHit || aSupport.GetType() == GeomAbs_Torus;
+        EXPECT_EQ(aRoot.State, TopAbs_ON);
+      }
+      EXPECT_TRUE(isCapHit);
+      EXPECT_TRUE(isFilletHit);
+      const auto                                        aFilletRoots = aRootsAt(0.4855);
+      int                                               aFilletCount = 0;
+      std::optional<BRepSolidSweep::ChordRecontactRoot> anEntryRoot;
+      bool                                              isEntryRoot = false, isExitRoot = false;
+      for (const BRepSolidSweep::ChordRecontactRoot& aRoot : aFilletRoots)
+      {
+        const BRepAdaptor_Surface aSupport(aRoot.Face);
+        if (aSupport.GetType() != GeomAbs_Torus
+            || std::abs(aSupport.Torus().Location().Transformed(aPlacement.Inverted()).X() - 0.492)
+                 > 1.0e-7)
+        {
+          continue;
+        }
+        ++aFilletCount;
+        const gp_Pnt aStationary = aFirst.Translated(aRoot.Fraction * gp_Vec(aFirst, aLast));
+        const gp_Pnt aLocal      = aStationary.Transformed(aPlacement.Inverted());
+        if (aRoot.TemporalDerivative < 0.0)
+        {
+          EXPECT_NEAR(aLocal.Z(), 0.6681242032958472, 1.0e-6);
+          EXPECT_NEAR(aRoot.TemporalDerivative, -0.00651383, 1.0e-5);
+          const auto aBandAtEntry = BRepSolidSweep::FiniteContactBand(
+            anOracle.Occupied(aStationary, anAxis, aRise, -anAngle, anAngle, true),
+            anAngle);
+          ASSERT_TRUE(aBandAtEntry.has_value());
+          EXPECT_NEAR(aBandAtEntry->Last, 0.4855, 1.0e-6);
+          anEntryRoot = aRoot;
+          isEntryRoot = true;
+        }
+        else
+        {
+          EXPECT_NEAR(aLocal.Z(), 0.6705031244868783, 1.0e-6);
+          EXPECT_NEAR(aRoot.TemporalDerivative, 0.03407186, 1.0e-5);
+          isExitRoot = true;
+        }
+      }
+      EXPECT_EQ(aFilletCount, 2);
+      EXPECT_TRUE(isEntryRoot);
+      EXPECT_TRUE(isExitRoot);
+      ASSERT_TRUE(anEntryRoot.has_value());
+      const auto aTangency = BRepSolidSweep::RefineChordTemporalTangency(aSource,
+                                                                         aFirst,
+                                                                         aLast,
+                                                                         anAxis,
+                                                                         aRise,
+                                                                         *anEntryRoot,
+                                                                         {0.4865, 0.4866},
+                                                                         1.0e-7);
+      ASSERT_TRUE(aTangency.has_value());
+      EXPECT_NEAR(aTangency->Lag, 0.4865546306, 1.0e-7);
+      EXPECT_NEAR(aTangency->Root.TemporalDerivative, 0.0, 1.0e-6);
+      const gp_Pnt aTangencyPoint =
+        aFirst.Translated(aTangency->Root.Fraction * gp_Vec(aFirst, aLast));
+      EXPECT_NEAR(aTangencyPoint.Transformed(aPlacement.Inverted()).Z(), 0.66803533884, 1.0e-7);
+      EXPECT_THROW(BRepSolidSweep::RefineChordTemporalTangency(aSource,
+                                                               aFirst,
+                                                               aLast,
+                                                               anAxis,
+                                                               aRise,
+                                                               *anEntryRoot,
+                                                               {0.4865, 0.4876},
+                                                               1.0e-7),
+                   Standard_ConstructionError);
+      const auto aReverseRoots  = BRepSolidSweep::IntersectChordRecontacts(aSource,
+                                                                           aFirst,
+                                                                           aLast,
+                                                                           aReverseAxis,
+                                                                           aRise,
+                                                                           -0.4855,
+                                                                           1.0e-7);
+      bool       isReverseFound = false;
+      for (const BRepSolidSweep::ChordRecontactRoot& aRoot : aReverseRoots)
+      {
+        if (aRoot.Face.IsEqual(anEntryRoot->Face)
+            && std::abs(aRoot.Fraction - anEntryRoot->Fraction) < 1.0e-7)
+        {
+          EXPECT_NEAR(aRoot.ChordDerivative, anEntryRoot->ChordDerivative, 1.0e-7);
+          EXPECT_NEAR(aRoot.TemporalDerivative, -anEntryRoot->TemporalDerivative, 1.0e-7);
+          isReverseFound = true;
+        }
+      }
+      EXPECT_TRUE(isReverseFound);
+      const auto aCountFillet = [&](double theLag) {
+        int aCount = 0;
+        for (const BRepSolidSweep::ChordRecontactRoot& aRoot : aRootsAt(theLag))
+        {
+          const BRepAdaptor_Surface aSupport(aRoot.Face);
+          if (aSupport.GetType() == GeomAbs_Torus
+              && std::abs(aSupport.Torus().Location().Transformed(aPlacement.Inverted()).X()
+                          - 0.492)
+                   <= 1.0e-7)
+          {
+            ++aCount;
+          }
+        }
+        return aCount;
+      };
+      EXPECT_EQ(aCountFillet(0.4874), 2);
+      EXPECT_EQ(aCountFillet(0.4876), 0);
+      EXPECT_EQ(aCountFillet(0.49), 0);
       isFoldFound = true;
     }
   }

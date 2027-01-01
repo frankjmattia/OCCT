@@ -50,6 +50,7 @@
 #include <gp_Ax1.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Lin.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 #include <Standard_ConstructionError.hxx>
@@ -523,6 +524,94 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       EXPECT_TRUE(isEntryRoot);
       EXPECT_TRUE(isExitRoot);
       ASSERT_TRUE(anEntryRoot.has_value());
+      // A short torus branch can be certified between sampled chord roots.
+      // The tube bound accounts for the full interval, not only the sampled hits.
+      const gp_Torus aSourceTorus    = BRepAdaptor_Surface(anEntryRoot->Face).Torus();
+      const double   aChordLength    = aFirst.Distance(aLast);
+      const gp_Vec   aChordDirection = gp_Vec(aFirst, aLast) / aChordLength;
+      const auto     aChordAt        = [&](double theLag) {
+        const gp_Pnt aMovedFirst =
+          aFirst.Rotated(anAxis, theLag).Translated((aRise * theLag) * gp_Vec(anAxis.Direction()));
+        return gp_Lin(aMovedFirst, gp_Dir(aChordDirection.Rotated(anAxis, theLag)));
+      };
+      const auto aPolishedRoot = [&](double theLag) {
+        std::optional<double> aResult;
+        for (const BRepSolidSweep::ChordRecontactRoot& aRoot : aRootsAt(theLag))
+        {
+          if (!aRoot.Face.IsEqual(anEntryRoot->Face)
+              || (aRoot.ChordDerivative > 0.0) != (anEntryRoot->ChordDerivative > 0.0))
+          {
+            continue;
+          }
+          if (aResult)
+          {
+            throw Standard_ConstructionError("Ambiguous torus test branch");
+          }
+          aResult = BRepSolidSweep::PolishTorusChordRoot(aSourceTorus,
+                                                         aChordAt(theLag),
+                                                         aChordLength,
+                                                         aRoot.Fraction * aChordLength);
+        }
+        if (!aResult)
+        {
+          throw Standard_ConstructionError("Missing torus test branch");
+        }
+        return *aResult;
+      };
+      constexpr double                    aRootTolerance = 1.0e-7;
+      const BRepSolidSweep::OrbitInterval aShortBranch{0.4851, 0.4865};
+      const double aZ0 = aPolishedRoot(aShortBranch.First), aZ1 = aPolishedRoot(aShortBranch.Last);
+      EXPECT_FALSE(BRepSolidSweep::CertifyTorusChordSpan(aSourceTorus,
+                                                         aFirst,
+                                                         aLast,
+                                                         anAxis,
+                                                         aRise,
+                                                         aShortBranch,
+                                                         aZ0,
+                                                         aZ1,
+                                                         aRootTolerance));
+      bool isCertified = false;
+      for (int aCount = 2; aCount <= 4096 && !isCertified; aCount *= 2)
+      {
+        isCertified         = true;
+        double aPreviousLag = aShortBranch.First, aPreviousZ = aZ0;
+        for (int anIndex = 1; anIndex <= aCount; ++anIndex)
+        {
+          const double aLag =
+            aShortBranch.First + (aShortBranch.Last - aShortBranch.First) * anIndex / aCount;
+          const double aZ           = aPolishedRoot(aLag);
+          const auto   aCertificate = BRepSolidSweep::CertifyTorusChordSpan(aSourceTorus,
+                                                                            aFirst,
+                                                                            aLast,
+                                                                            anAxis,
+                                                                            aRise,
+                                                                            {aPreviousLag, aLag},
+                                                                            aPreviousZ,
+                                                                            aZ,
+                                                                            aRootTolerance);
+          if (!aCertificate)
+          {
+            isCertified = false;
+            break;
+          }
+          const double aMidLag = 0.5 * (aPreviousLag + aLag);
+          const double aMidZ   = aPolishedRoot(aMidLag);
+          EXPECT_LT(std::abs(aMidZ - 0.5 * (aPreviousZ + aZ)), aRootTolerance);
+          const auto aMovedPoint = [&](double theLag, double theZ) {
+            const gp_Lin aLine = aChordAt(theLag);
+            return aLine.Location().Translated(theZ * gp_Vec(aLine.Direction()));
+          };
+          const gp_Pnt aInterpolated =
+            aMovedPoint(aPreviousLag, aPreviousZ)
+              .Translated(0.5
+                          * gp_Vec(aMovedPoint(aPreviousLag, aPreviousZ), aMovedPoint(aLag, aZ)));
+          EXPECT_LT(aInterpolated.Distance(aMovedPoint(aMidLag, aMidZ)),
+                    aCertificate->SpatialError);
+          aPreviousLag = aLag;
+          aPreviousZ   = aZ;
+        }
+      }
+      EXPECT_TRUE(isCertified);
       const auto aTangency = BRepSolidSweep::RefineChordTemporalTangency(aSource,
                                                                          aFirst,
                                                                          aLast,
@@ -594,6 +683,74 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                                             0.05 * aJoinTolerance);
       const TopoDS_Face aTightPlanarFace =
         BRepBuilderAPI_MakeFace(aTightPlanarRibbon, Precision::Confusion()).Face();
+      const TopoDS_Edge aFilletEdge =
+        BRepSolidSweep::MakeInteriorTorusRecontactEdge(aSource,
+                                                       anEdge,
+                                                       aTightPlanarFace,
+                                                       *anEntryRoot,
+                                                       anAxis,
+                                                       aRise,
+                                                       aShortBranch,
+                                                       aJoinTolerance);
+      ASSERT_FALSE(aFilletEdge.IsNull());
+      EXPECT_THROW(BRepSolidSweep::MakeInteriorTorusRecontactEdge(aSource,
+                                                                  anEdge,
+                                                                  aTightPlanarFace,
+                                                                  *anEntryRoot,
+                                                                  anAxis,
+                                                                  aRise,
+                                                                  {0.48, 0.4865},
+                                                                  aJoinTolerance),
+                   Standard_ConstructionError);
+      EXPECT_THROW(BRepSolidSweep::MakeInteriorTorusRecontactEdge(aSource,
+                                                                  anEdge,
+                                                                  aTightPlanarFace,
+                                                                  *anEntryRoot,
+                                                                  anAxis,
+                                                                  aRise,
+                                                                  {0.4851, 0.4876},
+                                                                  aJoinTolerance),
+                   Standard_ConstructionError);
+      EXPECT_TRUE(BRepCheck_Analyzer(aFilletEdge).IsValid());
+      EXPECT_TRUE(BRep_Tool::SameParameter(aFilletEdge));
+      double aFilletFirst, aFilletLast, aFilletRibbonFirst, aFilletRibbonLast, aFilletSupportFirst,
+        aFilletSupportLast;
+      const auto aFilletCurve         = BRep_Tool::Curve(aFilletEdge, aFilletFirst, aFilletLast);
+      const auto aFilletRibbonPCurve  = BRep_Tool::CurveOnSurface(aFilletEdge,
+                                                                  aTightPlanarFace,
+                                                                  aFilletRibbonFirst,
+                                                                  aFilletRibbonLast);
+      const auto aFilletSupportPCurve = BRep_Tool::CurveOnSurface(aFilletEdge,
+                                                                  anEntryRoot->Face,
+                                                                  aFilletSupportFirst,
+                                                                  aFilletSupportLast);
+      ASSERT_FALSE(aFilletCurve.IsNull());
+      ASSERT_FALSE(aFilletRibbonPCurve.IsNull());
+      ASSERT_FALSE(aFilletSupportPCurve.IsNull());
+      EXPECT_DOUBLE_EQ(aFilletFirst, aShortBranch.First);
+      EXPECT_DOUBLE_EQ(aFilletLast, aShortBranch.Last);
+      EXPECT_DOUBLE_EQ(aFilletRibbonFirst, aFilletFirst);
+      EXPECT_DOUBLE_EQ(aFilletRibbonLast, aFilletLast);
+      EXPECT_DOUBLE_EQ(aFilletSupportFirst, aFilletFirst);
+      EXPECT_DOUBLE_EQ(aFilletSupportLast, aFilletLast);
+      for (int anIndex = 0; anIndex <= 103; ++anIndex)
+      {
+        const double aLag  = aFilletFirst + (aFilletLast - aFilletFirst) * anIndex / 103.0;
+        const gp_Lin aLine = aChordAt(aLag);
+        const gp_Pnt aExact =
+          aLine.Location().Translated(aPolishedRoot(aLag) * gp_Vec(aLine.Direction()));
+        const gp_Pnt   aPoint     = aFilletCurve->Value(aLag);
+        const gp_Pnt2d aRibbonUV  = aFilletRibbonPCurve->Value(aLag),
+                       aSupportUV = aFilletSupportPCurve->Value(aLag);
+        EXPECT_LT(aPoint.Distance(aExact), aJoinTolerance);
+        EXPECT_LT(aPoint.Distance(aTightPlanarRibbon->Value(aRibbonUV.X(), aRibbonUV.Y())),
+                  aJoinTolerance);
+        EXPECT_LT(aPoint.Distance(aTorusSupport.Value(aSupportUV.X(), aSupportUV.Y())),
+                  aJoinTolerance);
+        EXPECT_EQ(
+          BRepClass_FaceClassifier(anEntryRoot->Face, aSupportUV, Precision::PConfusion()).State(),
+          TopAbs_IN);
+      }
       const auto aTorusGenerators = BRepSolidSweep::FitRevolvedGenerators(aTangency->Root.Face,
                                                                           aVelocity,
                                                                           0.05 * aJoinTolerance,

@@ -20,6 +20,7 @@
 #include <BRepAdaptor_Surface.hxx>
 #include <BRep_Builder.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepCheck_Analyzer.hxx>
 #include <ElSLib.hxx>
 #include <Geom2d_BSplineCurve.hxx>
 #include <Geom2d_Line.hxx>
@@ -33,6 +34,7 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Vertex.hxx>
+#include <TopoDS_Wire.hxx>
 #include <TopLoc_Location.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Trsf.hxx>
@@ -52,6 +54,7 @@
 #include <IntCurvesFace_ShapeIntersector.hxx>
 #include <IntCurvesFace_Intersector.hxx>
 #include <gp_Lin.hxx>
+#include <gp_Torus.hxx>
 #include <IntCurveSurface_TransitionOnCurve.hxx>
 #include <NCollection_LinearVector.hxx>
 #include <TopAbs_State.hxx>
@@ -1270,6 +1273,169 @@ inline std::optional<ChordTemporalTangency> RefineChordTemporalTangency(
   throw Standard_ConstructionError("Could not refine temporal tangency bracket");
 }
 
+//! Signed distance and its gradient in a regular neighborhood of a torus.
+struct TorusDistanceSample
+{
+  double Distance;
+  gp_Vec Gradient;
+  double RadialDistance;
+  double RingDistance;
+};
+
+inline TorusDistanceSample TorusDistance(const gp_Torus& theTorus, const gp_Pnt& thePoint)
+{
+  if (!(theTorus.MajorRadius() > theTorus.MinorRadius() && theTorus.MinorRadius() > 0.0))
+  {
+    throw Standard_ConstructionError("Torus chord certification requires a regular ring torus");
+  }
+  const gp_Vec anAxis(theTorus.Axis().Direction());
+  const gp_Vec anOffset(theTorus.Location(), thePoint);
+  const double anAxial       = anOffset.Dot(anAxis);
+  const gp_Vec aRadial       = anOffset - anAxial * anAxis;
+  const double aRho          = aRadial.Magnitude();
+  const double aRingRadial   = aRho - theTorus.MajorRadius();
+  const double aRingDistance = std::hypot(aRingRadial, anAxial);
+  if (!(aRho > gp::Resolution()) || !(aRingDistance > gp::Resolution()))
+  {
+    throw Standard_ConstructionError("Singular torus distance neighborhood");
+  }
+  const gp_Vec aGradient =
+    (aRingRadial / (aRingDistance * aRho)) * aRadial + (anAxial / aRingDistance) * anAxis;
+  return {aRingDistance - theTorus.MinorRadius(), aGradient, aRho, aRingDistance};
+}
+
+//! Polish an already isolated line/chord root on the analytic torus. This
+//! removes intersection-rounding error before attempting a span certificate.
+inline double PolishTorusChordRoot(const gp_Torus& theTorus,
+                                   const gp_Lin&   theChord,
+                                   double          theLength,
+                                   double          theSeed)
+{
+  if (!(theLength > 0.0) || !std::isfinite(theLength) || !(theSeed >= 0.0 && theSeed <= theLength))
+  {
+    throw Standard_ConstructionError("Invalid torus chord root seed");
+  }
+  const gp_Vec aDirection(theChord.Direction());
+  const double aRoundoff =
+    64.0 * std::numeric_limits<double>::epsilon()
+    * std::max({1.0,
+                theTorus.MajorRadius(),
+                theLength,
+                gp_Vec(theTorus.Location(), theChord.Location()).Magnitude()});
+  const double aSeedDerivative =
+    TorusDistance(theTorus, theChord.Location().Translated(theSeed * aDirection))
+      .Gradient.Dot(aDirection);
+  if (std::abs(aSeedDerivative) <= Precision::Angular())
+  {
+    throw Standard_ConstructionError("Torus chord root is not isolated");
+  }
+  double aRoot = theSeed;
+  for (int anIteration = 0; anIteration < 32; ++anIteration)
+  {
+    const auto aSample =
+      TorusDistance(theTorus, theChord.Location().Translated(aRoot * aDirection));
+    const double aDerivative = aSample.Gradient.Dot(aDirection);
+    if (std::abs(aDerivative) <= Precision::Angular()
+        || (aDerivative > 0.0) != (aSeedDerivative > 0.0))
+    {
+      throw Standard_ConstructionError("Torus chord root left its isolated branch");
+    }
+    if (std::abs(aSample.Distance) <= aRoundoff)
+    {
+      return aRoot;
+    }
+    const double aNext = aRoot - aSample.Distance / aDerivative;
+    if (!(aNext >= 0.0 && aNext <= theLength) || aNext == aRoot)
+    {
+      throw Standard_ConstructionError("Could not polish finite torus chord root");
+    }
+    aRoot = aNext;
+  }
+  throw Standard_ConstructionError("Torus chord root polish did not converge");
+}
+
+struct TorusChordSpanCertificate
+{
+  gp_Pnt Middle;
+  double TubeRadius;
+  double RadialDistance;
+  double RingDistance;
+  double SpatialError;
+};
+
+//! Certify a unique exact torus root in a tube about a linear interpolation of
+//! two isolated chord distances (measured along the unit stationary chord).
+//! Return a bound on spatial deviation from the interpolated 3D endpoints.
+//! This proves the infinite-torus branch only; face trims and visibility must
+//! be certified separately before constructing an endpoint edge.
+inline std::optional<TorusChordSpanCertificate> CertifyTorusChordSpan(const gp_Torus&      theTorus,
+                                                                      const gp_Pnt&        theFirst,
+                                                                      const gp_Pnt&        theLast,
+                                                                      const gp_Ax1&        theAxis,
+                                                                      double               theRise,
+                                                                      const OrbitInterval& theLag,
+                                                                      double               theZ0,
+                                                                      double               theZ1,
+                                                                      double theRootTolerance)
+{
+  const gp_Vec aChord(theFirst, theLast);
+  const double aLength = aChord.Magnitude();
+  const double aH      = theLag.Last - theLag.First;
+  if (!(aLength > 0.0) || !(aH > 0.0) || !std::isfinite(aH) || !std::isfinite(theRise)
+      || !std::isfinite(theRootTolerance) || !(theRootTolerance > 0.0)
+      || !(theZ0 >= 0.0 && theZ0 <= aLength && theZ1 >= 0.0 && theZ1 <= aLength))
+  {
+    throw Standard_ConstructionError("Invalid torus chord span");
+  }
+  if (std::min(theZ0, theZ1) < theRootTolerance
+      || std::max(theZ0, theZ1) + theRootTolerance > aLength)
+  {
+    return std::nullopt;
+  }
+  const gp_Vec aDirection = aChord / aLength;
+  const gp_Vec anOmega(theAxis.Direction());
+  const auto   aStationary = [&](double theZ) { return theFirst.Translated(theZ * aDirection); };
+  const auto   aMoved      = [&](double theZ, double theAngle) {
+    return aStationary(theZ).Rotated(theAxis, theAngle).Translated((theRise * theAngle) * anOmega);
+  };
+  const double aRadius =
+    std::max(anOmega.Crossed(gp_Vec(theAxis.Location(), aStationary(theZ0))).Magnitude(),
+             anOmega.Crossed(gp_Vec(theAxis.Location(), aStationary(theZ1))).Magnitude());
+  const double aSlope         = std::abs(theZ1 - theZ0) / aH;
+  const double aSpeed         = std::hypot(aRadius, theRise) + aSlope;
+  const double anAcceleration = aRadius + 2.0 * aSlope;
+  const double aMidLag        = theLag.First + 0.5 * aH;
+  const gp_Pnt aMiddle        = aMoved(0.5 * (theZ0 + theZ1), aMidLag);
+  const auto   aMid           = TorusDistance(theTorus, aMiddle);
+  const double aRoundoff =
+    64.0 * std::numeric_limits<double>::epsilon()
+    * std::max(
+      {1.0, theTorus.MajorRadius(), aLength, gp_Vec(theTorus.Location(), aMiddle).Magnitude()});
+  const double aTubeRadius = 0.5 * aSpeed * aH + theRootTolerance + aRoundoff;
+  if (aTubeRadius >= std::min(aMid.RadialDistance, aMid.RingDistance))
+  {
+    return std::nullopt;
+  }
+  const double aHessian =
+    std::max(1.0 / (aMid.RadialDistance - aTubeRadius), 1.0 / (aMid.RingDistance - aTubeRadius));
+  const double aDerivative = std::abs(aMid.Gradient.Dot(aDirection.Rotated(theAxis, aMidLag)))
+                             - aHessian * aTubeRadius - 0.5 * aH;
+  const double aEndpointError =
+    std::max(std::abs(TorusDistance(theTorus, aMoved(theZ0, theLag.First)).Distance),
+             std::abs(TorusDistance(theTorus, aMoved(theZ1, theLag.Last)).Distance));
+  const double aResidual =
+    aEndpointError + aRoundoff + aH * aH / 8.0 * (aHessian * aSpeed * aSpeed + anAcceleration);
+  if (!(aDerivative > 0.0) || !(aResidual < aDerivative * theRootTolerance))
+  {
+    return std::nullopt;
+  }
+  return TorusChordSpanCertificate{aMiddle,
+                                   aTubeRadius,
+                                   aMid.RadialDistance,
+                                   aMid.RingDistance,
+                                   theRootTolerance + anAcceleration * aH * aH / 8.0 + aRoundoff};
+}
+
 //! Bound the error of a fitted cubic Hermite screw trajectory by its maximum
 //! control-net deviation and the analytic fourth derivative bound. The exact
 //! source point can differ from the fitted generator, and that difference is
@@ -1442,6 +1608,324 @@ inline TopoDS_Edge MakeScrewContactJoinEdge(const TopoDS_Face&           theFirs
     return {};
   }
   return anEdge;
+}
+
+//! A single rectangular torus face chart without a hole or periodic seam.
+struct TorusTrimRectangle
+{
+  double U0;
+  double U1;
+  double V0;
+  double V1;
+  double BoundaryTolerance;
+};
+
+inline TorusTrimRectangle RectangularTorusTrim(const TopoDS_Face& theFace)
+{
+  const BRepAdaptor_Surface aSurface(theFace);
+  if (aSurface.GetType() != GeomAbs_Torus || !BRepCheck_Analyzer(theFace).IsValid())
+  {
+    throw Standard_ConstructionError("Expected a valid torus face");
+  }
+  TorusTrimRectangle aDomain{aSurface.FirstUParameter(),
+                             aSurface.LastUParameter(),
+                             aSurface.FirstVParameter(),
+                             aSurface.LastVParameter(),
+                             BRep_Tool::Tolerance(theFace)};
+  const double       aTurn = 2.0 * std::acos(-1.0);
+  if (!(aDomain.U0 < aDomain.U1 && aDomain.V0 < aDomain.V1) || aDomain.U1 - aDomain.U0 >= aTurn
+      || aDomain.V1 - aDomain.V0 >= aTurn)
+  {
+    throw Standard_ConstructionError("Torus trim rectangle spans a periodic seam");
+  }
+  TopExp_Explorer aWires(theFace, TopAbs_WIRE);
+  if (!aWires.More())
+  {
+    throw Standard_ConstructionError("Torus trim has no wire");
+  }
+  const TopoDS_Wire aWire = TopoDS::Wire(aWires.Current());
+  aWires.Next();
+  if (aWires.More())
+  {
+    throw Standard_ConstructionError("Torus trim is not one rectangle");
+  }
+  std::array<bool, 4> aSides{};
+  const auto          aNear = [](double theA, double theB) {
+    return std::abs(theA - theB) <= Precision::PConfusion();
+  };
+  const auto aCovers = [&](double theA, double theB, double theLow, double theHigh) {
+    return aNear(std::min(theA, theB), theLow) && aNear(std::max(theA, theB), theHigh);
+  };
+  for (TopExp_Explorer anIt(aWire, TopAbs_EDGE); anIt.More(); anIt.Next())
+  {
+    const TopoDS_Edge anEdge = TopoDS::Edge(anIt.Current());
+    double            aFirst, aLast;
+    const auto        aPCurve = BRep_Tool::CurveOnSurface(anEdge, theFace, aFirst, aLast);
+    if (aPCurve.IsNull() || Geom2dAdaptor_Curve(aPCurve, aFirst, aLast).GetType() != GeomAbs_Line)
+    {
+      throw Standard_ConstructionError("Torus trim has a nonrectangular boundary");
+    }
+    const gp_Pnt2d aP0 = aPCurve->Value(aFirst), aP1 = aPCurve->Value(aLast);
+    int            aSide = -1;
+    if (aCovers(aP0.Y(), aP1.Y(), aDomain.V0, aDomain.V1))
+    {
+      if (aNear(aP0.X(), aDomain.U0) && aNear(aP1.X(), aDomain.U0))
+      {
+        aSide = 0;
+      }
+      else if (aNear(aP0.X(), aDomain.U1) && aNear(aP1.X(), aDomain.U1))
+      {
+        aSide = 1;
+      }
+    }
+    else if (aCovers(aP0.X(), aP1.X(), aDomain.U0, aDomain.U1))
+    {
+      if (aNear(aP0.Y(), aDomain.V0) && aNear(aP1.Y(), aDomain.V0))
+      {
+        aSide = 2;
+      }
+      else if (aNear(aP0.Y(), aDomain.V1) && aNear(aP1.Y(), aDomain.V1))
+      {
+        aSide = 3;
+      }
+    }
+    if (aSide < 0 || aSides[aSide])
+    {
+      throw Standard_ConstructionError("Torus trim does not have four distinct rectangle sides");
+    }
+    aSides[aSide]             = true;
+    aDomain.BoundaryTolerance = std::max(aDomain.BoundaryTolerance, BRep_Tool::Tolerance(anEdge));
+  }
+  if (!std::all_of(aSides.begin(), aSides.end(), [](bool thePresent) { return thePresent; })
+      || BRepClass_FaceClassifier(
+           theFace,
+           gp_Pnt2d(0.5 * (aDomain.U0 + aDomain.U1), 0.5 * (aDomain.V0 + aDomain.V1)),
+           Precision::PConfusion())
+             .State()
+           != TopAbs_IN)
+  {
+    throw Standard_ConstructionError("Torus trim is not an interior rectangle");
+  }
+  return aDomain;
+}
+
+inline gp_Pnt2d TorusParametersInRectangle(const gp_Torus&           theTorus,
+                                           const TorusTrimRectangle& theDomain,
+                                           const gp_Pnt&             thePoint)
+{
+  double aU, aV;
+  ElSLib::Parameters(theTorus, thePoint, aU, aV);
+  const double aTurn = 2.0 * std::acos(-1.0);
+  aU += aTurn * std::round((0.5 * (theDomain.U0 + theDomain.U1) - aU) / aTurn);
+  aV += aTurn * std::round((0.5 * (theDomain.V0 + theDomain.V1) - aV) / aTurn);
+  return gp_Pnt2d(aU, aV);
+}
+
+//! Construct the endpoint edge for a verified positive-lag interior torus
+//! recontact branch. Certify both the infinite-torus root and its complete UV
+//! tube inside the actual trim rectangle; do not claim a boundary event.
+inline TopoDS_Edge MakeInteriorTorusRecontactEdge(const TopoDS_Solid&          theSource,
+                                                  const TopoDS_Edge&           theChord,
+                                                  const TopoDS_Face&           theRibbon,
+                                                  const ChordRecontactRoot&    theSeed,
+                                                  const gp_Ax1&                theAxis,
+                                                  double                       theRise,
+                                                  const OrbitInterval&         theLag,
+                                                  double                       theTolerance,
+                                                  const Message_ProgressRange& theRange = {})
+{
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  if (!(0.0 < theLag.First && theLag.First < theLag.Last) || !std::isfinite(theLag.Last)
+      || !std::isfinite(theTolerance) || theTolerance < Precision::Confusion()
+      || !std::isfinite(theRise) || theSeed.Face.IsNull() || theSeed.State != TopAbs_IN
+      || !std::isfinite(theSeed.ChordDerivative) || theSeed.ChordDerivative == 0.0)
+  {
+    throw Standard_ConstructionError("Invalid interior torus recontact interval");
+  }
+  const BRepAdaptor_Curve   aChord(theChord);
+  const BRepAdaptor_Surface anEndpoint(theSeed.Face);
+  const auto aRibbon = occ::down_cast<Geom_BSplineSurface>(BRep_Tool::Surface(theRibbon));
+  if (aChord.GetType() != GeomAbs_Line || anEndpoint.GetType() != GeomAbs_Torus || aRibbon.IsNull()
+      || aRibbon->UDegree() != 1 || aRibbon->NbUPoles() != 2 || aRibbon->NbUKnots() != 2
+      || aRibbon->IsURational() || aRibbon->IsUPeriodic()
+      || aRibbon->UKnot(1) != aChord.FirstParameter() || aRibbon->UKnot(2) != aChord.LastParameter()
+      || theLag.Last > aRibbon->VKnot(aRibbon->NbVKnots()))
+  {
+    throw Standard_ConstructionError("Interior torus recontact requires an affine screw ribbon");
+  }
+  const gp_Torus aTorus  = anEndpoint.Torus();
+  const auto     aDomain = RectangularTorusTrim(theSeed.Face);
+  const double   aFirst = aChord.FirstParameter(), aLast = aChord.LastParameter();
+  const gp_Pnt   aP0 = aChord.Value(aFirst), aP1 = aChord.Value(aLast);
+  const gp_Vec   aChordVector(aP0, aP1);
+  const double   aLength = aChordVector.Magnitude();
+  if (!(aLength > theTolerance) || !std::isfinite(aLength))
+  {
+    throw Standard_ConstructionError("Degenerate torus contact chord");
+  }
+  const gp_Vec aDirection = aChordVector / aLength;
+  const gp_Vec anOmega(theAxis.Direction());
+  const auto   aError0 =
+    ScrewTrajectoryError(occ::down_cast<Geom_BSplineCurve>(aRibbon->UIso(aFirst)),
+                         aP0,
+                         theAxis,
+                         theRise,
+                         theRange);
+  const auto aError1 = ScrewTrajectoryError(occ::down_cast<Geom_BSplineCurve>(aRibbon->UIso(aLast)),
+                                            aP1,
+                                            theAxis,
+                                            theRise,
+                                            theRange);
+  if (!aError0 || !aError1)
+  {
+    return {};
+  }
+  const double aRibbonError   = std::max(*aError0, *aError1);
+  const double aRootTolerance = 0.1 * theTolerance;
+  const bool   isPositive     = theSeed.ChordDerivative > 0.0;
+  for (int aCount = 2; aCount <= 4096; aCount *= 2)
+  {
+    NCollection_Array1<gp_Pnt>   aPoints(1, aCount + 1);
+    NCollection_Array1<gp_Pnt2d> aRibbonPoints(1, aCount + 1), anEndpointPoints(1, aCount + 1);
+    NCollection_Array1<double>   aKnots(1, aCount + 1);
+    NCollection_Array1<int>      aMults(1, aCount + 1);
+    double                       aPreviousZ  = 0.0;
+    bool                         isCertified = true;
+    for (int anIndex = 1; anIndex <= aCount + 1; ++anIndex)
+    {
+      if (theRange.UserBreak())
+      {
+        return {};
+      }
+      const double aLag = anIndex == aCount + 1
+                            ? theLag.Last
+                            : theLag.First + (theLag.Last - theLag.First) * (anIndex - 1) / aCount;
+      const auto   aRoots = IntersectChordRecontacts(theSource,
+                                                     aP0,
+                                                     aP1,
+                                                     theAxis,
+                                                     theRise,
+                                                     aLag,
+                                                     Precision::Confusion(),
+                                                     theRange);
+      std::optional<double> aRootZ;
+      for (const ChordRecontactRoot& aRoot : aRoots)
+      {
+        if (!aRoot.Face.IsEqual(theSeed.Face) || aRoot.State != TopAbs_IN
+            || std::abs(aRoot.ChordDerivative) <= Precision::Confusion()
+            || (aRoot.ChordDerivative > 0.0) != isPositive)
+        {
+          continue;
+        }
+        if (aRootZ)
+        {
+          throw Standard_ConstructionError("Ambiguous interior torus recontact");
+        }
+        const gp_Pnt aMovedFirst =
+          aP0.Rotated(theAxis, aLag).Translated((theRise * aLag) * anOmega);
+        const gp_Lin aLine(aMovedFirst, gp_Dir(aDirection.Rotated(theAxis, aLag)));
+        aRootZ = PolishTorusChordRoot(aTorus, aLine, aLength, aRoot.Fraction * aLength);
+      }
+      if (!aRootZ)
+      {
+        if (theRange.UserBreak())
+        {
+          return {};
+        }
+        throw Standard_ConstructionError("Missing interior torus recontact root");
+      }
+      const gp_Pnt   aPoint     = aP0.Translated(*aRootZ * aDirection)
+                                    .Rotated(theAxis, aLag)
+                                    .Translated((theRise * aLag) * anOmega);
+      const gp_Pnt2d aUV        = TorusParametersInRectangle(aTorus, aDomain, aPoint);
+      const gp_Pnt   aOnSurface = anEndpoint.Value(aUV.X(), aUV.Y());
+      if (aPoint.Distance(aOnSurface) > Precision::Confusion()
+          || BRepClass_FaceClassifier(theSeed.Face, aUV, Precision::PConfusion()).State()
+               != TopAbs_IN)
+      {
+        throw Standard_ConstructionError("Polished torus root is outside the face interior");
+      }
+      if (anIndex > 1)
+      {
+        const auto aCertificate = CertifyTorusChordSpan(aTorus,
+                                                        aP0,
+                                                        aP1,
+                                                        theAxis,
+                                                        theRise,
+                                                        {aKnots(anIndex - 1), aLag},
+                                                        aPreviousZ,
+                                                        *aRootZ,
+                                                        aRootTolerance);
+        if (!aCertificate || aCertificate->SpatialError + aRibbonError >= theTolerance)
+        {
+          isCertified = false;
+          break;
+        }
+        const double aTube = aCertificate->TubeRadius + aDomain.BoundaryTolerance + theTolerance;
+        if (aTube >= std::min(aCertificate->RadialDistance, aCertificate->RingDistance))
+        {
+          isCertified = false;
+          break;
+        }
+        const gp_Pnt2d aMidUV = TorusParametersInRectangle(aTorus, aDomain, aCertificate->Middle);
+        const double   aUMargin =
+          std::asin(aTube / aCertificate->RadialDistance) + Precision::PConfusion();
+        const double aVMargin =
+          std::asin(aTube / aCertificate->RingDistance) + Precision::PConfusion();
+        const gp_Pnt2d aPreviousUV = anEndpointPoints(anIndex - 1);
+        const double   aDu         = std::abs(aUV.X() - aPreviousUV.X());
+        const double   aDv         = std::abs(aUV.Y() - aPreviousUV.Y());
+        const double   aR = aTorus.MajorRadius(), aMinor = aTorus.MinorRadius();
+        const double   aUVError =
+          ((aR + aMinor) * aDu * aDu + 2.0 * aMinor * aDu * aDv + aMinor * aDv * aDv) / 8.0;
+        if (aMidUV.X() - aUMargin <= aDomain.U0 || aMidUV.X() + aUMargin >= aDomain.U1
+            || aMidUV.Y() - aVMargin <= aDomain.V0 || aMidUV.Y() + aVMargin >= aDomain.V1
+            || aUVError + Precision::Confusion() >= theTolerance)
+        {
+          isCertified = false;
+          break;
+        }
+      }
+      aPoints(anIndex)          = aPoint;
+      anEndpointPoints(anIndex) = aUV;
+      aRibbonPoints(anIndex)    = gp_Pnt2d(aFirst + (*aRootZ / aLength) * (aLast - aFirst), aLag);
+      aKnots(anIndex)           = aLag;
+      aMults(anIndex)           = anIndex == 1 || anIndex == aCount + 1 ? 2 : 1;
+      aPreviousZ                = *aRootZ;
+    }
+    if (!isCertified)
+    {
+      continue;
+    }
+    const occ::handle<Geom_BSplineCurve> aCurve = new Geom_BSplineCurve(aPoints, aKnots, aMults, 1);
+    const occ::handle<Geom2d_BSplineCurve> aRibbonCurve =
+      new Geom2d_BSplineCurve(aRibbonPoints, aKnots, aMults, 1);
+    const occ::handle<Geom2d_BSplineCurve> anEndpointCurve =
+      new Geom2d_BSplineCurve(anEndpointPoints, aKnots, aMults, 1);
+    BRepBuilderAPI_MakeEdge anEdgeBuilder(aCurve);
+    if (!anEdgeBuilder.IsDone())
+    {
+      throw Standard_ConstructionError("Could not build interior torus recontact edge");
+    }
+    TopoDS_Edge  anEdge = anEdgeBuilder.Edge();
+    BRep_Builder aBuilder;
+    aBuilder.UpdateEdge(anEdge, aRibbonCurve, theRibbon, theTolerance);
+    aBuilder.UpdateEdge(anEdge, anEndpointCurve, theSeed.Face, theTolerance);
+    aBuilder.Range(anEdge, theRibbon, theLag.First, theLag.Last);
+    aBuilder.Range(anEdge, theSeed.Face, theLag.First, theLag.Last);
+    aBuilder.SameRange(anEdge, true);
+    aBuilder.SameParameter(anEdge, true);
+    for (TopExp_Explorer anIt(anEdge, TopAbs_VERTEX); anIt.More(); anIt.Next())
+    {
+      aBuilder.UpdateVertex(TopoDS::Vertex(anIt.Current()), BRep_Tool::Tolerance(anEdge));
+    }
+    return theRange.UserBreak() ? TopoDS_Edge() : anEdge;
+  }
+  throw Standard_ConstructionError(
+    "Could not certify interior torus recontact within fitting capacity");
 }
 
 //! Build a shared edge on a verified short planar recontact branch. The ribbon

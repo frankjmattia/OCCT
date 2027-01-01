@@ -28,6 +28,31 @@
 #include <Intf_SectionPoint.hxx>
 #include <Intf_TangentZone.hxx>
 
+#include <array>
+#include <map>
+#include <vector>
+
+namespace
+{
+// The same six discrete fields used by Intf_SectionPoint::IsEqual.
+using SectionPointKey = std::array<int, 6>;
+
+SectionPointKey sectionPointKey(const Intf_SectionPoint& thePoint)
+{
+  Intf_PIType aFirstType, aSecondType;
+  int         aFirst1, aFirst2, aSecond1, aSecond2;
+  double      aParameter;
+  thePoint.InfoFirst(aFirstType, aFirst1, aFirst2, aParameter);
+  thePoint.InfoSecond(aSecondType, aSecond1, aSecond2, aParameter);
+  return {static_cast<int>(aFirstType),
+          aFirst1,
+          aFirst2,
+          static_cast<int>(aSecondType),
+          aSecond1,
+          aSecond2};
+}
+} // namespace
+
 //=======================================================================
 // function : Intf_Interference
 // purpose  : Initialize for a deferred interference.
@@ -71,68 +96,105 @@ bool Intf_Interference::Insert(const Intf_TangentZone& LaZone)
   bool Inserted = true;                    // Has the insertion succeeded ?
   int  npcz     = -1;                      // Number of points in the current zone
   int  nplz     = LaZone.NumberOfPoints(); // in the new zone
-
-  // Loop on TangentZone :
-  for (int Iz = 1; Iz <= myTZones.Length(); Iz++)
+  if (nplz == 0)
   {
+    return false;
+  }
 
-    // Loop on edges of the TangentZone :
-    npcz = myTZones(Iz).NumberOfPoints();
-    int Ipz0, Ipz1, Ipz2;
-    for (Ipz1 = 1; Ipz1 <= npcz; Ipz1++)
+  {
+    // Larger merged zones can have thousands of vertices, most of which cannot match.
+    // Keep the original point order (including duplicate logical identities).
+    const bool                            toIndex = nplz >= 16;
+    std::vector<const Intf_SectionPoint*> aPoints;
+    aPoints.reserve(nplz);
+    std::vector<int>                            anAllPositions;
+    std::map<SectionPointKey, std::vector<int>> anIndex;
+    for (int i = 1; i <= nplz; ++i)
     {
-      Ipz0 = Ipz1 - 1;
-      if (Ipz0 <= 0)
+      const auto& aPoint = LaZone.GetPoint(i);
+      aPoints.push_back(&aPoint);
+      if (toIndex)
       {
-        Ipz0 = npcz;
+        anIndex[sectionPointKey(aPoint)].push_back(i);
       }
-      Ipz2 = (Ipz1 % npcz) + 1;
-
-      // Loop on edges of the new TangentZone and search of the
-      // corresponding point or edge:
-      int Ilz1, Ilz2;
-      for (Ilz1 = 1; Ilz1 <= nplz; Ilz1++)
+      else
       {
-        Ilz2 = (Ilz1 % nplz) + 1;
+        anAllPositions.push_back(i);
+      }
+    }
 
-        if ((myTZones(Iz).GetPoint(Ipz1)).IsEqual(LaZone.GetPoint(Ilz1)))
+    // Loop on TangentZone :
+    for (int Iz = 1; Iz <= myTZones.Length(); Iz++)
+    {
+
+      // Loop on edges of the TangentZone :
+      npcz = myTZones(Iz).NumberOfPoints();
+      int Ipz0, Ipz1, Ipz2;
+      for (Ipz1 = 1; Ipz1 <= npcz; Ipz1++)
+      {
+        Ipz0 = Ipz1 - 1;
+        if (Ipz0 <= 0)
         {
-          if ((myTZones(Iz).GetPoint(Ipz0)).IsEqual(LaZone.GetPoint(Ilz2)))
+          Ipz0 = npcz;
+        }
+        Ipz2 = (Ipz1 % npcz) + 1;
+
+        // Loop on edges of the new TangentZone and search of the
+        // corresponding point or edge:
+        const auto&             aPoint     = myTZones(Iz).GetPoint(Ipz1);
+        const std::vector<int>* aPositions = &anAllPositions;
+        if (toIndex)
+        {
+          const auto anIt = anIndex.find(sectionPointKey(aPoint));
+          if (anIt == anIndex.end())
           {
-            lzin = Iz;
-            lunp = Ipz0;
-            lotp = Ipz1;
-            lunl = Ilz1;
-            lotl = Ilz2;
-            same = false;
-            break;
+            continue;
           }
-          else if ((myTZones(Iz).GetPoint(Ipz2)).IsEqual(LaZone.GetPoint(Ilz2)))
+          aPositions = &anIt->second;
+        }
+        for (const int Ilz1 : *aPositions)
+        {
+          const int Ilz2 = (Ilz1 % nplz) + 1;
+
+          if (aPoint.IsEqual(*aPoints[Ilz1 - 1]))
           {
-            lzin = Iz;
-            lunp = Ipz1;
-            lotp = Ipz2;
-            lunl = Ilz1;
-            lotl = Ilz2;
-            same = true;
-            break;
+            if ((myTZones(Iz).GetPoint(Ipz0)).IsEqual(*aPoints[Ilz2 - 1]))
+            {
+              lzin = Iz;
+              lunp = Ipz0;
+              lotp = Ipz1;
+              lunl = Ilz1;
+              lotl = Ilz2;
+              same = false;
+              break;
+            }
+            else if ((myTZones(Iz).GetPoint(Ipz2)).IsEqual(*aPoints[Ilz2 - 1]))
+            {
+              lzin = Iz;
+              lunp = Ipz1;
+              lotp = Ipz2;
+              lunl = Ilz1;
+              lotl = Ilz2;
+              same = true;
+              break;
+            }
+            else
+            {
+              lzin = Iz;
+              lunp = Ipz1;
+              lunl = Ilz1;
+            }
           }
-          else
-          {
-            lzin = Iz;
-            lunp = Ipz1;
-            lunl = Ilz1;
-          }
+        }
+        if (lotp != 0)
+        {
+          break;
         }
       }
       if (lotp != 0)
       {
         break;
       }
-    }
-    if (lotp != 0)
-    {
-      break;
     }
   }
 

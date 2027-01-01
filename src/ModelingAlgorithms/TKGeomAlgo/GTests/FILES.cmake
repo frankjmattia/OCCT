@@ -34,6 +34,7 @@ set(OCCT_TKGeomAlgo_GTests_FILES
   IntCurveSurface_ThePolygonOfHInter_Test.cxx
   Intf_Tool_Test.cxx
   Intf_InterferencePolygon2d_Test.cxx
+  Intf_Interference_Test.cxx
   IntPatch_Polyhedron_Test.cxx
   IntPatch_PolyhedronBVH_Test.cxx
   IntPolyh_Intersection_Test.cxx

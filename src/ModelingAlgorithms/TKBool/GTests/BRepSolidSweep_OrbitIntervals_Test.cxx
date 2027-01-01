@@ -659,6 +659,79 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         }
       }
       ASSERT_TRUE(aTorusContact.has_value());
+      const auto aBranchRoots = BRepSolidSweep::RevolvedScrewContactRoots(aTangency->Root.Face,
+                                                                          anAxis,
+                                                                          aRise,
+                                                                          aContactUV.Y());
+      int        aBranch      = -1;
+      for (int anIndex = 0; anIndex < 2; ++anIndex)
+      {
+        if (aBranchRoots[anIndex] && std::abs(*aBranchRoots[anIndex] - aContactUV.X()) < 1.0e-7)
+        {
+          aBranch = anIndex;
+        }
+      }
+      ASSERT_GE(aBranch, 0);
+      const auto aReverseBranchRoots =
+        BRepSolidSweep::RevolvedScrewContactRoots(aTangency->Root.Face,
+                                                  aReverseAxis,
+                                                  aRise,
+                                                  aContactUV.Y());
+      int aReverseBranch = -1;
+      for (int anIndex = 0; anIndex < 2; ++anIndex)
+      {
+        if (aReverseBranchRoots[anIndex]
+            && std::abs(*aReverseBranchRoots[anIndex] - aContactUV.X()) < 1.0e-7)
+        {
+          aReverseBranch = anIndex;
+        }
+      }
+      ASSERT_GE(aReverseBranch, 0);
+      const double aCapMeridian = aTorusSupport.LastVParameter();
+      for (const std::array<double, 3>& aExpected :
+           {std::array<double, 3>{-0.4, 0.03474802350, 0.34423569138},
+            std::array<double, 3>{-0.2, 0.02413775786, 0.34732336594},
+            std::array<double, 3>{-0.1, 0.01388861061, 0.35041960856}})
+      {
+        const auto aComplement =
+          BRepSolidSweep::RefineRevolvedPlaneRecontact(aTangency->Root.Face,
+                                                       aBranch,
+                                                       aFace,
+                                                       anAxis,
+                                                       aRise,
+                                                       aExpected[0],
+                                                       {aContactUV.Y(), aCapMeridian},
+                                                       1.0e-7);
+        ASSERT_TRUE(aComplement.has_value());
+        EXPECT_NEAR(aCapMeridian - aComplement->GeneratorUV.Y(), aExpected[1], 1.0e-6);
+        const gp_Pnt aLocalComplement = aComplement->SourcePoint.Transformed(aPlacement.Inverted());
+        EXPECT_NEAR(std::atan2(aLocalComplement.Z(), aLocalComplement.Y()), aExpected[2], 1.0e-6);
+        EXPECT_GT(aComplement->TemporalDerivative, 0.0);
+        EXPECT_LT(aSurface.Value(aComplement->PlaneUV.X(), aComplement->PlaneUV.Y())
+                    .Distance(aComplement->MovedPoint),
+                  1.0e-7);
+        const auto aComplementBand = BRepSolidSweep::FiniteContactBand(
+          anOracle.Occupied(aComplement->SourcePoint, anAxis, aRise, -anAngle, anAngle, true),
+          anAngle);
+        ASSERT_TRUE(aComplementBand.has_value());
+        EXPECT_NEAR(aComplementBand->First, anAngle + aExpected[0], 1.0e-6);
+        EXPECT_NEAR(aComplementBand->Last, anAngle, 1.0e-7);
+        const auto aReverseComplement =
+          BRepSolidSweep::RefineRevolvedPlaneRecontact(aTangency->Root.Face,
+                                                       aReverseBranch,
+                                                       aFace,
+                                                       aReverseAxis,
+                                                       aRise,
+                                                       -aExpected[0],
+                                                       {aContactUV.Y(), aCapMeridian},
+                                                       1.0e-7);
+        ASSERT_TRUE(aReverseComplement.has_value());
+        EXPECT_LT(aReverseComplement->SourcePoint.Distance(aComplement->SourcePoint), 1.0e-7);
+        EXPECT_LT(aReverseComplement->MovedPoint.Distance(aComplement->MovedPoint), 1.0e-7);
+        EXPECT_NEAR(aReverseComplement->TemporalDerivative,
+                    -aComplement->TemporalDerivative,
+                    1.0e-7);
+      }
       EXPECT_NEAR(BRepSolidSweep::RevolvedNormalSpeed(aTorusSupport,
                                                       aVelocity,
                                                       aContactUV.X(),

@@ -1273,6 +1273,147 @@ inline std::optional<ChordTemporalTangency> RefineChordTemporalTangency(
   throw Standard_ConstructionError("Could not refine temporal tangency bracket");
 }
 
+//! Candidate intersection of an analytic revolved contact generator with a
+//! stationary plane at fixed signed lag. The two derivatives distinguish a
+//! meridian root from a temporal entry or exit.
+struct RevolvedPlaneRecontact
+{
+  gp_Pnt2d GeneratorUV;
+  gp_Pnt2d PlaneUV;
+  gp_Pnt   SourcePoint;
+  gp_Pnt   MovedPoint;
+  double   MeridianDerivative;
+  double   TemporalDerivative;
+};
+
+//! Refine a bracket on one analytic normal-velocity branch of a revolved face.
+//! Solve the meridian parameter at fixed lag; never step in time across a
+//! temporal tangency. The returned point is a candidate until finite-band
+//! visibility and the remaining boundary events are verified.
+inline std::optional<RevolvedPlaneRecontact> RefineRevolvedPlaneRecontact(
+  const TopoDS_Face&           theGeneratorFace,
+  int                          theBranch,
+  const TopoDS_Face&           thePlaneFace,
+  const gp_Ax1&                theAxis,
+  double                       theRise,
+  double                       theLag,
+  OrbitInterval                theMeridian,
+  double                       theTolerance,
+  const Message_ProgressRange& theRange = {})
+{
+  if (theRange.UserBreak())
+  {
+    return std::nullopt;
+  }
+  if (theBranch < 0 || theBranch >= 2 || !(theMeridian.First < theMeridian.Last)
+      || !std::isfinite(theLag) || theLag == 0.0 || !std::isfinite(theRise)
+      || !std::isfinite(theTolerance) || theTolerance < Precision::Confusion())
+  {
+    throw Standard_ConstructionError("Invalid revolved plane recontact bracket");
+  }
+  const BRepAdaptor_Surface aSurface(theGeneratorFace), aPlaneSurface(thePlaneFace);
+  if (aPlaneSurface.GetType() != GeomAbs_Plane || theMeridian.First < aSurface.FirstVParameter()
+      || theMeridian.Last > aSurface.LastVParameter())
+  {
+    throw Standard_ConstructionError("Invalid revolved plane recontact supports");
+  }
+  const gp_Pln aPlane = aPlaneSurface.Plane();
+  gp_Vec       aPlaneNormal(aPlane.Position().XDirection().Crossed(aPlane.Position().YDirection()));
+  if (thePlaneFace.Orientation() == TopAbs_REVERSED)
+  {
+    aPlaneNormal.Reverse();
+  }
+  const gp_Vec anOmega(theAxis.Direction());
+  const auto   aVelocity = ContactVelocity::Screw(theAxis, theRise);
+  const auto   aEvaluate = [&](double theV) {
+    const auto aRoot = RevolvedContactRoots(theGeneratorFace, aVelocity, theV)[theBranch];
+    if (!aRoot)
+    {
+      throw Standard_ConstructionError("Missing analytic revolved recontact branch");
+    }
+    gp_Pnt aPoint;
+    gp_Vec aDu, aDv, aDuu, aDvv, aDuv;
+    aSurface.D2(*aRoot, theV, aPoint, aDu, aDv, aDuu, aDvv, aDuv);
+    const gp_Vec aNormal = aDu.Crossed(aDv);
+    const gp_Vec aV      = aVelocity.At(aPoint);
+    const double aFu =
+      (aDuu.Crossed(aDv) + aDu.Crossed(aDuv)).Dot(aV) + aNormal.Dot(anOmega.Crossed(aDu));
+    const double aFv =
+      (aDuv.Crossed(aDv) + aDu.Crossed(aDvv)).Dot(aV) + aNormal.Dot(anOmega.Crossed(aDv));
+    if (!std::isfinite(aFu) || std::abs(aFu) <= gp::Resolution())
+    {
+      throw Standard_ConstructionError("Singular revolved normal-velocity branch");
+    }
+    const gp_Vec aGeneratorDerivative = aDv - (aFv / aFu) * aDu;
+    const gp_Pnt aMoved = aPoint.Rotated(theAxis, theLag).Translated((theRise * theLag) * anOmega);
+    double       aU, aVPlane;
+    ElSLib::Parameters(aPlane, aMoved, aU, aVPlane);
+    return RevolvedPlaneRecontact{gp_Pnt2d(*aRoot, theV),
+                                  gp_Pnt2d(aU, aVPlane),
+                                  aPoint,
+                                  aMoved,
+                                  aPlaneNormal.Dot(aGeneratorDerivative.Rotated(theAxis, theLag)),
+                                  aPlaneNormal.Dot(aVelocity.At(aMoved))};
+  };
+  const auto aDistance = [&](const RevolvedPlaneRecontact& thePoint) {
+    return aPlaneNormal.Dot(gp_Vec(aPlane.Location(), thePoint.MovedPoint));
+  };
+  auto aFirst = aEvaluate(theMeridian.First), aLast = aEvaluate(theMeridian.Last);
+  if (aDistance(aFirst) == 0.0 || aDistance(aLast) == 0.0)
+  {
+    throw Standard_ConstructionError("Revolved plane recontact endpoint requires a separate event");
+  }
+  if ((aDistance(aFirst) > 0.0) == (aDistance(aLast) > 0.0)
+      || std::abs(aFirst.MeridianDerivative) <= Precision::Confusion()
+      || std::abs(aLast.MeridianDerivative) <= Precision::Confusion()
+      || (aFirst.MeridianDerivative > 0.0) != (aLast.MeridianDerivative > 0.0))
+  {
+    throw Standard_ConstructionError("Revolved plane recontact is not an isolated bracket");
+  }
+  for (int anIndex = 0; anIndex < 80; ++anIndex)
+  {
+    if (theRange.UserBreak())
+    {
+      return std::nullopt;
+    }
+    const double aV = theMeridian.First + 0.5 * (theMeridian.Last - theMeridian.First);
+    if (!(theMeridian.First < aV && aV < theMeridian.Last))
+    {
+      throw Standard_ConstructionError("Revolved plane recontact exceeds parameter precision");
+    }
+    const auto aMiddle = aEvaluate(aV);
+    if (std::abs(aMiddle.MeridianDerivative) <= Precision::Confusion()
+        || (aMiddle.MeridianDerivative > 0.0) != (aFirst.MeridianDerivative > 0.0))
+    {
+      throw Standard_ConstructionError("Revolved plane recontact crossed a meridian tangency");
+    }
+    const double aF = aDistance(aMiddle);
+    if (std::abs(aF) <= 0.01 * theTolerance
+        && aFirst.SourcePoint.Distance(aMiddle.SourcePoint) <= theTolerance
+        && aLast.SourcePoint.Distance(aMiddle.SourcePoint) <= theTolerance)
+    {
+      const TopAbs_State aState =
+        BRepClass_FaceClassifier(thePlaneFace, aMiddle.PlaneUV, Precision::PConfusion()).State();
+      if (aState != TopAbs_IN && aState != TopAbs_ON)
+      {
+        throw Standard_ConstructionError("Revolved recontact is outside the planar trim");
+      }
+      return aMiddle;
+    }
+    if ((aF > 0.0) == (aDistance(aFirst) > 0.0))
+    {
+      theMeridian.First = aV;
+      aFirst            = aMiddle;
+    }
+    else
+    {
+      theMeridian.Last = aV;
+      aLast            = aMiddle;
+    }
+  }
+  throw Standard_ConstructionError("Could not refine revolved plane recontact bracket");
+}
+
 //! Signed distance and its gradient in a regular neighborhood of a torus.
 struct TorusDistanceSample
 {

@@ -1796,7 +1796,8 @@ struct TorusTrimRectangle
 inline TorusTrimRectangle RectangularRevolvedTrim(const TopoDS_Face& theFace)
 {
   const BRepAdaptor_Surface aSurface(theFace);
-  if ((aSurface.GetType() != GeomAbs_Torus && aSurface.GetType() != GeomAbs_Cone)
+  if ((aSurface.GetType() != GeomAbs_Torus && aSurface.GetType() != GeomAbs_Cone
+       && aSurface.GetType() != GeomAbs_Cylinder)
       || !BRepCheck_Analyzer(theFace).IsValid())
   {
     throw Standard_ConstructionError("Expected a valid revolved face");

@@ -14,6 +14,7 @@
 
 #include "../BRepSolidSweep/BRepSolidSweep_FiniteTopology.hxx"
 #include "../BRepSolidSweep/BRepSolidSweep_RoundedSector.hxx"
+#include "../BRepSolidSweep/BRepSolidSweep_RoundedCylinderSector.hxx"
 #include "../BRepSolidSweep/BRepSolidSweep_MovingRibbons.hxx"
 #include "../BRepSolidSweep/BRepSolidSweep_OrbitIntervals.hxx"
 #include "../BRepSolidSweep/BRepSolidSweep_RevolvingMotion.hxx"
@@ -736,6 +737,126 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, SharpRoundedSectorBuildsClosedEnvelope)
   }
   EXPECT_GT(anOccupiedWitnessCount, 0);
   EXPECT_GT(anExteriorWitnessCount, 0);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, RoundedCylinderSectorCanonicalizesPeriodicSplit)
+{
+  const double aPi    = std::acos(-1.);
+  const double aSpan  = 0.54482252095727446;
+  const double aStart = 6.04697313019 - 2. * aPi;
+  const gp_Pnt aBack(0., 2.996, 0.), aBackJoin(0.004, 3., 0.);
+  const gp_Pnt aFrontJoin(0.492, 3., 0.), aFront(0.5, 2.992, 0.);
+  const gp_Pnt aBackMiddle(0.004 - 0.004 / std::sqrt(2.), 2.996 + 0.004 / std::sqrt(2.), 0.);
+  const gp_Pnt aFrontMiddle(0.492 + 0.008 / std::sqrt(2.), 2.992 + 0.008 / std::sqrt(2.), 0.);
+  BRepBuilderAPI_MakeWire aMeridian;
+  aMeridian.Add(BRepBuilderAPI_MakeEdge(gp::Origin(), aBack).Edge());
+  aMeridian.Add(
+    BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(aBack, aBackMiddle, aBackJoin).Value()).Edge());
+  aMeridian.Add(BRepBuilderAPI_MakeEdge(aBackJoin, aFrontJoin).Edge());
+  aMeridian.Add(
+    BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(aFrontJoin, aFrontMiddle, aFront).Value()).Edge());
+  aMeridian.Add(BRepBuilderAPI_MakeEdge(aFront, gp_Pnt(0.5, 0., 0.)).Edge());
+  aMeridian.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0.5, 0., 0.), gp::Origin()).Edge());
+  ASSERT_TRUE(aMeridian.IsDone());
+  BRepPrimAPI_MakeRevol aFull(BRepBuilderAPI_MakeFace(aMeridian.Wire(), true).Face(),
+                              gp_Ax1(gp::Origin(), gp::DX()),
+                              2. * aPi,
+                              true);
+  ASSERT_TRUE(aFull.IsDone());
+  BRepBuilderAPI_MakeWire aWedgeProfile;
+  const gp_Pnt aW0(-0.1, 0., 0.), aW1(-0.1, 3.1, 0.), aW2(0.6, 3.1, 0.), aW3(0.6, 0., 0.);
+  for (const auto& anEdge : {BRepBuilderAPI_MakeEdge(aW0, aW1).Edge(),
+                             BRepBuilderAPI_MakeEdge(aW1, aW2).Edge(),
+                             BRepBuilderAPI_MakeEdge(aW2, aW3).Edge(),
+                             BRepBuilderAPI_MakeEdge(aW3, aW0).Edge()})
+  {
+    aWedgeProfile.Add(anEdge);
+  }
+  ASSERT_TRUE(aWedgeProfile.IsDone());
+  BRepPrimAPI_MakeRevol aWedge(BRepBuilderAPI_MakeFace(aWedgeProfile.Wire(), true).Face(),
+                               gp_Ax1(gp::Origin(), gp::DX()),
+                               aSpan,
+                               true);
+  ASSERT_TRUE(aWedge.IsDone());
+  gp_Trsf aRotation;
+  aRotation.SetRotation(gp_Ax1(gp::Origin(), gp::DX()), aStart);
+  const TopoDS_Shape aRotated = BRepBuilderAPI_Transform(aWedge.Shape(), aRotation, true).Shape();
+  BRepAlgoAPI_Common aCommon(aFull.Shape(), aRotated);
+  ASSERT_TRUE(aCommon.IsDone());
+  ASSERT_FALSE(aCommon.HasErrors());
+  const gp_Pnt aBase(0.56921145721545285, 0.093407046329811283, 3.1641547991292063);
+  const gp_Dir aSpindle(0.4515516882267121, 0.88487513403181051, -0.11444243108127185);
+  const gp_Dir aRadial(0., -0.1282634656500253, -0.99174012895488151);
+  const gp_Dir aThird = aSpindle.Crossed(aRadial);
+  gp_Trsf      aPlacement;
+  aPlacement.SetValues(aSpindle.X(),
+                       aRadial.X(),
+                       aThird.X(),
+                       aBase.X(),
+                       aSpindle.Y(),
+                       aRadial.Y(),
+                       aThird.Y(),
+                       aBase.Y(),
+                       aSpindle.Z(),
+                       aRadial.Z(),
+                       aThird.Z(),
+                       aBase.Z());
+  const TopoDS_Shape aPlaced = BRepBuilderAPI_Transform(aCommon.Shape(), aPlacement, true).Shape();
+  TopExp_Explorer    aSolids(aPlaced, TopAbs_SOLID);
+  ASSERT_TRUE(aSolids.More());
+  const TopoDS_Solid aSource = TopoDS::Solid(aSolids.Current());
+  ASSERT_TRUE(BRepCheck_Analyzer(aSource).IsValid());
+  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces;
+  TopExp::MapShapes(aSource, TopAbs_FACE, aFaces);
+  ASSERT_EQ(aFaces.Extent(), 10);
+  const auto aVelocity  = BRepSolidSweep::ContactVelocity::Screw(gp_Ax1(gp::Origin(), gp::DX()),
+                                                                 1.38 / 3.1869734859267345);
+  const auto aCanonical = BRepSolidSweep::CanonicalizeRoundedCylinderSector(aSource, aVelocity);
+  aFaces.Clear();
+  TopExp::MapShapes(aCanonical.Source, TopAbs_FACE, aFaces);
+  EXPECT_EQ(aFaces.Extent(), 7);
+  EXPECT_NEAR(aCanonical.Span, aSpan, Precision::Confusion());
+  EXPECT_TRUE(aCanonical.Spindle.Direction().IsOpposite(aSpindle, Precision::Angular()));
+  EXPECT_TRUE(BRepCheck_Analyzer(aCanonical.Source).IsValid());
+  BRepClass3d_SolidClassifier anOriginalClassifier(aSource),
+    aCanonicalClassifier(aCanonical.Source);
+  for (double anAxial : {0.02, 0.25, 0.48})
+  {
+    for (double aRadius : {0.1, 1.5, 2.95, 3.05})
+    {
+      for (double aPhi : {aStart - 0.1, aStart + 0.1, aStart + aSpan / 2., aStart + aSpan + 0.1})
+      {
+        const gp_Pnt aPoint = gp_Pnt(anAxial, aRadius * std::cos(aPhi), aRadius * std::sin(aPhi))
+                                .Transformed(aPlacement);
+        anOriginalClassifier.Perform(aPoint, Precision::Confusion());
+        aCanonicalClassifier.Perform(aPoint, Precision::Confusion());
+        EXPECT_EQ(aCanonicalClassifier.State(), anOriginalClassifier.State());
+      }
+    }
+  }
+  // Independent near-end witnesses in the unequal fillet profile.
+  for (const auto& aWitness : {std::array<double, 3>{0.001, 2.997, 1.},
+                               std::array<double, 3>{0.001, 2.999, 0.},
+                               std::array<double, 3>{0.499, 2.995, 1.},
+                               std::array<double, 3>{0.499, 2.997, 0.}})
+  {
+    const double aPhi = aStart + aSpan / 2.;
+    const gp_Pnt aPoint =
+      gp_Pnt(aWitness[0], aWitness[1] * std::cos(aPhi), aWitness[1] * std::sin(aPhi))
+        .Transformed(aPlacement);
+    anOriginalClassifier.Perform(aPoint, Precision::Confusion());
+    aCanonicalClassifier.Perform(aPoint, Precision::Confusion());
+    const TopAbs_State aExpected = aWitness[2] == 1. ? TopAbs_IN : TopAbs_OUT;
+    EXPECT_EQ(anOriginalClassifier.State(), aExpected);
+    EXPECT_EQ(aCanonicalClassifier.State(), aExpected);
+  }
+  const BRepAdaptor_Surface aCylinder(aCanonical.Cylinder);
+  const auto&               aDomain = aCanonical.CylinderDomain;
+  const TopoDS_Edge         anIso = BRepBuilderAPI_MakeEdge(aCylinder.Value(aDomain.U0, aDomain.V0),
+                                                            aCylinder.Value(aDomain.U0, aDomain.V1))
+                                      .Edge();
+  EXPECT_TRUE(
+    BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anIso, aCanonical.Cylinder, 1.e-6));
 }
 
 TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)

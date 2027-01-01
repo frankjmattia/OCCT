@@ -756,20 +756,40 @@ inline CapSector VerifiedCapSector(const TopoDS_Face& theFace)
   {
     throw Standard_ConstructionError("Sector cap has multiple wires");
   }
+
+  struct Arc
+  {
+    gp_Pnt First, Last, Middle;
+    double Span;
+  };
+
   std::optional<gp_Circ>                              aCircle;
-  gp_Pnt                                              aArc0, aArc1, aMid;
+  NCollection_LinearVector<Arc>                       anArcs;
   NCollection_LinearVector<std::pair<gp_Pnt, gp_Pnt>> aLines;
   for (TopExp_Explorer anIt(aWire, TopAbs_EDGE); anIt.More(); anIt.Next())
   {
     const BRepAdaptor_Curve aCurve(TopoDS::Edge(anIt.Current()));
     const double            aFirst = aCurve.FirstParameter(), aLast = aCurve.LastParameter();
-    if (aCurve.GetType() == GeomAbs_Circle && !aCircle && aLast - aFirst > 0.0
+    if (aCurve.GetType() == GeomAbs_Circle && aLast - aFirst > 0.
         && aLast - aFirst < std::acos(-1.0))
     {
-      aCircle = aCurve.Circle();
-      aArc0   = aCurve.Value(aFirst);
-      aArc1   = aCurve.Value(aLast);
-      aMid    = aCurve.Value(0.5 * (aFirst + aLast));
+      const gp_Circ aCurrent = aCurve.Circle();
+      if (aCircle
+          && (aCurrent.Location().Distance(aCircle->Location()) > Precision::Confusion()
+              || std::abs(aCurrent.Radius() - aCircle->Radius()) > Precision::Confusion()
+              || !aCurrent.Axis().Direction().IsParallel(aCircle->Axis().Direction(),
+                                                         Precision::Angular())))
+      {
+        throw Standard_ConstructionError("Sector cap circular edges have different supports");
+      }
+      if (!aCircle)
+      {
+        aCircle = aCurrent;
+      }
+      anArcs.Append({aCurve.Value(aFirst),
+                     aCurve.Value(aLast),
+                     aCurve.Value(0.5 * (aFirst + aLast)),
+                     aLast - aFirst});
     }
     else if (aCurve.GetType() == GeomAbs_Line)
     {
@@ -780,40 +800,79 @@ inline CapSector VerifiedCapSector(const TopoDS_Face& theFace)
       throw Standard_ConstructionError("Cap is not a circular sector");
     }
   }
-  if (!aCircle || aLines.Size() != 2)
+  if (!aCircle || aLines.Size() != 2 || anArcs.IsEmpty())
   {
-    throw Standard_ConstructionError("Cap is not a three-edge sector");
+    throw Standard_ConstructionError("Cap is not a circular sector with two radial edges");
   }
-  const gp_Pnt aCenter  = aCircle->Location();
-  bool         hasFirst = false, hasLast = false;
-  for (const auto& aLine : aLines)
-  {
+  const gp_Pnt aCenter    = aCircle->Location();
+  const auto   aRadialEnd = [&](const std::pair<gp_Pnt, gp_Pnt>& theLine) {
     gp_Pnt anEnd;
-    if (aLine.first.Distance(aCenter) <= Precision::Confusion())
+    if (theLine.first.Distance(aCenter) <= Precision::Confusion())
     {
-      anEnd = aLine.second;
+      anEnd = theLine.second;
     }
-    else if (aLine.second.Distance(aCenter) <= Precision::Confusion())
+    else if (theLine.second.Distance(aCenter) <= Precision::Confusion())
     {
-      anEnd = aLine.first;
+      anEnd = theLine.first;
     }
     else
     {
       throw Standard_ConstructionError("Sector line does not meet circle center");
     }
-    if (anEnd.Distance(aArc0) <= Precision::Confusion() && !hasFirst)
+    if (std::abs(anEnd.Distance(aCenter) - aCircle->Radius()) > Precision::Confusion())
     {
-      hasFirst = true;
+      throw Standard_ConstructionError("Sector radial line does not meet the circle");
     }
-    else if (anEnd.Distance(aArc1) <= Precision::Confusion() && !hasLast)
-    {
-      hasLast = true;
-    }
-    else
-    {
-      throw Standard_ConstructionError("Sector line does not meet distinct arc endpoint");
-    }
+    return anEnd;
+  };
+  const gp_Pnt aArc0 = aRadialEnd(aLines[0]), aArc1 = aRadialEnd(aLines[1]);
+  const gp_Vec aRay0 = gp_Vec(aCenter, aArc0).Normalized();
+  const gp_Vec aRay1 = gp_Vec(aCenter, aArc1).Normalized();
+  const double aSpan = aRay0.Angle(aRay1);
+  if (!(aSpan > Precision::Angular() && aSpan < std::acos(-1.0) - Precision::Angular()))
+  {
+    throw Standard_ConstructionError("Invalid circular sector span");
   }
+  const gp_Vec anAxis = aRay0.Crossed(aRay1).Normalized();
+  const double anAngularTolerance =
+    std::max(Precision::Angular(), Precision::Confusion() / aCircle->Radius());
+  const auto aParameter = [&](const gp_Pnt& thePoint) {
+    const gp_Vec aRay(aCenter, thePoint);
+    const double anAngle = std::atan2(anAxis.Dot(aRay0.Crossed(aRay)), aRay0.Dot(aRay));
+    if (anAngle < -anAngularTolerance || anAngle > aSpan + anAngularTolerance)
+    {
+      throw Standard_ConstructionError("Sector circular edge is outside its radial span");
+    }
+    return std::clamp(anAngle, 0., aSpan);
+  };
+  NCollection_LinearVector<std::pair<double, double>> anIntervals;
+  for (const Arc& anArc : anArcs)
+  {
+    const double aFirst = aParameter(anArc.First), aLast = aParameter(anArc.Last);
+    const double aLow = std::min(aFirst, aLast), aHigh = std::max(aFirst, aLast);
+    const double aMiddle = aParameter(anArc.Middle);
+    if (std::abs((aHigh - aLow) - anArc.Span) > anAngularTolerance
+        || std::abs(aMiddle - 0.5 * (aLow + aHigh)) > anAngularTolerance)
+    {
+      throw Standard_ConstructionError("Sector circular edge has inconsistent coverage");
+    }
+    anIntervals.Append({aLow, aHigh});
+  }
+  std::sort(anIntervals.begin(), anIntervals.end());
+  double aCovered = 0.;
+  for (const auto& anInterval : anIntervals)
+  {
+    if (std::abs(anInterval.first - aCovered) > anAngularTolerance)
+    {
+      throw Standard_ConstructionError("Sector circular edges leave a gap or overlap");
+    }
+    aCovered = anInterval.second;
+  }
+  if (std::abs(aCovered - aSpan) > anAngularTolerance)
+  {
+    throw Standard_ConstructionError("Sector circular edges do not cover the radial span");
+  }
+  const gp_Pnt aMid = aCenter.Translated(aCircle->Radius() * (aRay0 + aRay1).Normalized());
   const gp_Vec aNormal(aSurface.Plane().Axis().Direction());
   gp_Vec       anInward0 = aNormal.Crossed(gp_Vec(aCenter, aArc0)).Normalized();
   gp_Vec       anInward1 = aNormal.Crossed(gp_Vec(aCenter, aArc1)).Normalized();
@@ -859,14 +918,18 @@ inline bool AttachRevolvedPCurve(const TopoDS_Edge&           theEdge,
   }
   const BRepAdaptor_Curve   aCurve(theEdge);
   const BRepAdaptor_Surface aSupport(theFace);
-  const auto                aDomain = RectangularRevolvedTrim(theFace);
-  const bool                isTorus = aSupport.GetType() == GeomAbs_Torus;
-  const gp_Torus            aTorus  = isTorus ? aSupport.Torus() : gp_Torus();
-  const gp_Cone             aCone   = isTorus ? gp_Cone() : aSupport.Cone();
-  const double              aSin    = isTorus ? 0.0 : std::sin(aCone.SemiAngle());
+  const auto                aDomain    = RectangularRevolvedTrim(theFace);
+  const bool                isTorus    = aSupport.GetType() == GeomAbs_Torus;
+  const bool                isCylinder = aSupport.GetType() == GeomAbs_Cylinder;
+  const gp_Torus            aTorus     = isTorus ? aSupport.Torus() : gp_Torus();
+  const gp_Cylinder         aCylinder  = isCylinder ? aSupport.Cylinder() : gp_Cylinder();
+  const gp_Cone             aCone      = isTorus || isCylinder ? gp_Cone() : aSupport.Cone();
+  const double              aSin       = isTorus || isCylinder ? 0.0 : std::sin(aCone.SemiAngle());
   const double aRadiusBound   = isTorus ? aTorus.MajorRadius() + aTorus.MinorRadius()
-                                        : std::max(std::abs(aCone.RefRadius() + aDomain.V0 * aSin),
-                                                   std::abs(aCone.RefRadius() + aDomain.V1 * aSin));
+                                : isCylinder
+                                  ? aCylinder.Radius()
+                                  : std::max(std::abs(aCone.RefRadius() + aDomain.V0 * aSin),
+                                             std::abs(aCone.RefRadius() + aDomain.V1 * aSin));
   const double aMixedBound    = isTorus ? aTorus.MinorRadius() : std::abs(aSin);
   const double aMeridianBound = isTorus ? aTorus.MinorRadius() : 0.0;
   const auto   aSpline =
@@ -891,6 +954,10 @@ inline bool AttachRevolvedPCurve(const TopoDS_Edge&           theEdge,
     if (isTorus)
     {
       ElSLib::Parameters(aTorus, aPoint, aU, aV);
+    }
+    else if (isCylinder)
+    {
+      ElSLib::Parameters(aCylinder, aPoint, aU, aV);
     }
     else
     {

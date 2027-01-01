@@ -15,6 +15,8 @@
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <BRepAlgoAPI_Check.hxx>
+#include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepOffsetAPI_MakeSolidSweep.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
@@ -23,33 +25,46 @@
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLib.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRepPrimAPI_MakeSphere.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
+#include <GC_MakeArcOfCircle.hxx>
 #include <GProp_GProps.hxx>
 #include <Message_ProgressIndicator.hxx>
+#include <NCollection_List.hxx>
 #include <Standard_ConstructionError.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Shape.hxx>
 #include <TopoDS_Shell.hxx>
 #include <TopoDS_Solid.hxx>
+#include <gp.hxx>
+#include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Ax3.hxx>
 #include <gp_Circ.hxx>
 #include <gp_Cone.hxx>
+#include <gp_Dir.hxx>
+#include <gp_Pnt.hxx>
 #include <gp_Torus.hxx>
 #include <gp_Cylinder.hxx>
 #include <gp_Pln.hxx>
+#include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
+#include <Precision.hxx>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <future>
@@ -212,6 +227,138 @@ TEST(BRepOffsetAPI_MakeSolidSweepTest, AxisymmetricBodiesAlongScrewMotion)
     aClassifier.Perform(gp_Pnt(0.0, 0.0, aCenter.Z()), 1.0e-7);
     EXPECT_EQ(aClassifier.State(), TopAbs_OUT);
   }
+}
+
+//=================================================================================================
+
+TEST(BRepOffsetAPI_MakeSolidSweepTest, ObliqueRoundedSectorScrewIntersection)
+{
+  // An oblique rounded sector with intersecting locally exposed contact faces.
+  const double aPi       = std::acos(-1.0);
+  const double aDiagonal = std::sqrt(0.5);
+  const gp_Pnt aBase(0.56921145721545285, 0.093407046329811338, 3.1641547991292063);
+  const gp_Dir anAxis(0.4515516882267121, 0.88487513403181051, -0.11444243108127185);
+  const gp_Dir aRadial(0., -0.1282634656500253, -0.99174012895488139);
+  const gp_Dir aThird = anAxis.Crossed(aRadial);
+  gp_Trsf      aPlacement;
+  aPlacement.SetValues(anAxis.X(),
+                       aRadial.X(),
+                       aThird.X(),
+                       aBase.X(),
+                       anAxis.Y(),
+                       aRadial.Y(),
+                       aThird.Y(),
+                       aBase.Y(),
+                       anAxis.Z(),
+                       aRadial.Z(),
+                       aThird.Z(),
+                       aBase.Z());
+
+  const std::array<gp_Pnt, 8> aPoints{gp_Pnt(0., 0., 0.),
+                                      gp_Pnt(0., 2.625, 0.),
+                                      gp_Pnt(0., 2.996, 0.),
+                                      gp_Pnt(0.004, 3., 0.),
+                                      gp_Pnt(0.492, 3., 0.),
+                                      gp_Pnt(0.5, 2.992, 0.),
+                                      gp_Pnt(0.5, 2.625, 0.),
+                                      gp_Pnt(0.5, 0., 0.)};
+  BRepBuilderAPI_MakeWire     aWire;
+  for (size_t anIndex = 0; anIndex < aPoints.size(); ++anIndex)
+  {
+    const gp_Pnt& aFirst = aPoints[anIndex];
+    const gp_Pnt& aLast  = aPoints[(anIndex + 1) % aPoints.size()];
+    if (anIndex == 2)
+    {
+      const gp_Pnt aMid(0.004 * (1. - aDiagonal), 2.996 + 0.004 * aDiagonal, 0.);
+      aWire.Add(BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(aFirst, aMid, aLast).Value()).Edge());
+    }
+    else if (anIndex == 4)
+    {
+      const gp_Pnt aMid(0.492 + 0.008 * aDiagonal, 2.992 + 0.008 * aDiagonal, 0.);
+      aWire.Add(BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(aFirst, aMid, aLast).Value()).Edge());
+    }
+    else
+    {
+      aWire.Add(BRepBuilderAPI_MakeEdge(aFirst, aLast).Edge());
+    }
+  }
+  ASSERT_TRUE(aWire.IsDone());
+  const TopoDS_Face  aMeridian = BRepBuilderAPI_MakeFace(aWire.Wire(), true).Face();
+  const TopoDS_Shape aFull =
+    BRepPrimAPI_MakeRevol(aMeridian, gp_Ax1(gp::Origin(), gp::DX()), true).Shape();
+  const double       aStart   = -0.03619908349209248;
+  const double       anExtent = 0.13620563023931867;
+  const gp_Ax2       aWedgeAxes(gp_Pnt(-0.02, 0., 0.),
+                                gp::DX(),
+                                gp_Dir(0., std::cos(aStart), std::sin(aStart)));
+  const TopoDS_Shape aWedge = BRepPrimAPI_MakeCylinder(aWedgeAxes, 3.1, 0.54, anExtent).Shape();
+
+  BRepAlgoAPI_Common             aSector;
+  NCollection_List<TopoDS_Shape> anArguments, aTools;
+  anArguments.Append(BRepBuilderAPI_Transform(aFull, aPlacement, true).Shape());
+  aTools.Append(BRepBuilderAPI_Transform(aWedge, aPlacement, true).Shape());
+  aSector.SetArguments(anArguments);
+  aSector.SetTools(aTools);
+  aSector.SetNonDestructive(true);
+  aSector.SetFuzzyValue(Precision::Confusion());
+  aSector.Build();
+  ASSERT_TRUE(aSector.IsDone());
+  TopExp_Explorer aSourceExp(aSector.Shape(), TopAbs_SOLID);
+  ASSERT_TRUE(aSourceExp.More());
+  const TopoDS_Solid aSource = TopoDS::Solid(aSourceExp.Current());
+  ASSERT_TRUE(BRepAlgoAPI_Check(aSource, false, true).IsValid());
+  const double aSourceVolume     = volume(aSource);
+  const auto   aSourceTolerances = subshapeTolerances(aSource);
+
+  const gp_Ax1 aScrewAxis(gp::Origin(), gp::DX());
+  const double aTravel = 1.38;
+  const double anAngle = 3.1869734859267345;
+  const gp_Pnt aWitness(0.9888611377423817, -0.06944197915919195, 0.13521024935430884);
+  for (double aTravelAt : {0.2361388622576183, 0.2861388622576183})
+  {
+    const gp_Pnt aLocalWitness = aWitness.Translated(gp_Vec(-aTravelAt, 0., 0.))
+                                   .Rotated(aScrewAxis, -anAngle * aTravelAt / aTravel);
+    EXPECT_EQ(BRepClass3d_SolidClassifier(aSource, aLocalWitness, 1.e-7).State(), TopAbs_IN);
+  }
+  const BRepOffsetAPI_MakeSolidSweep::ScrewMotion aMotion{aScrewAxis,
+                                                          anAngle,
+                                                          2. * aPi * aTravel / anAngle,
+                                                          1.e-4};
+  BRepOffsetAPI_MakeSolidSweep                    aBuilder(aSource, aMotion);
+  const occ::handle<CancelSweep>                  aCancellation = new CancelSweep(false);
+  aBuilder.Build(aCancellation->Start());
+  EXPECT_FALSE(aBuilder.IsDone());
+  aBuilder.Build();
+  ASSERT_TRUE(aBuilder.IsDone());
+  const TopoDS_Solid aSwept = aBuilder.Solid();
+  ASSERT_FALSE(aSwept.IsNull());
+  EXPECT_GT(volume(aSwept), 0.0);
+  EXPECT_NEAR(volume(aSource), aSourceVolume, 1.e-9);
+  EXPECT_EQ(subshapeTolerances(aSource), aSourceTolerances);
+  EXPECT_TRUE(BRepCheck_Analyzer(aSwept).IsValid());
+  EXPECT_TRUE(BRepAlgoAPI_Check(aSwept, false, true).IsValid());
+  EXPECT_EQ(BRepClass3d_SolidClassifier(aSwept, aWitness, 1.e-7).State(), TopAbs_IN);
+  const gp_Pnt aRetained(0.625, 0.05437621203, 0.14194092985);
+  EXPECT_EQ(BRepClass3d_SolidClassifier(aSwept, aRetained, 1.e-7).State(), TopAbs_OUT);
+  EXPECT_EQ(BRepClass3d_SolidClassifier(aSwept, gp_Pnt(1., 20., 0.), 1.e-7).State(), TopAbs_OUT);
+
+  const TopoDS_Solid aStock =
+    BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-0.01, 0., 0.), gp::DX()), 0.25, 3.).Solid();
+  BRepAlgoAPI_Common aClip;
+  anArguments.Clear();
+  aTools.Clear();
+  anArguments.Append(aStock);
+  aTools.Append(aSwept);
+  aClip.SetArguments(anArguments);
+  aClip.SetTools(aTools);
+  aClip.SetNonDestructive(true);
+  aClip.SetFuzzyValue(Precision::Confusion());
+  aClip.Build();
+  ASSERT_TRUE(aClip.IsDone());
+  ASSERT_TRUE(TopExp_Explorer(aClip.Shape(), TopAbs_SOLID).More());
+  EXPECT_TRUE(BRepCheck_Analyzer(aClip.Shape()).IsValid());
+  EXPECT_EQ(BRepClass3d_SolidClassifier(aClip.Shape(), aWitness, 1.e-7).State(), TopAbs_IN);
+  EXPECT_EQ(BRepClass3d_SolidClassifier(aClip.Shape(), aRetained, 1.e-7).State(), TopAbs_OUT);
 }
 
 TEST(BRepOffsetAPI_MakeSolidSweepTest, RejectsInvalidTranslationInputs)

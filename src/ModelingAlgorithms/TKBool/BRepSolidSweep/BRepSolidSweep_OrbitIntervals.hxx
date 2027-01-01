@@ -521,7 +521,8 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
                                                           const Message_ProgressRange& theRange,
                                                           const char* theCapacityError,
                                                           const char* theBoundError,
-                                                          const char* theResidualError)
+                                                          const char* theResidualError,
+                                                          bool        theRefineEnds = false)
 {
   if (theMaxSamples < 2)
   {
@@ -542,13 +543,19 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
   int                                    aStationCount = 2;
   const auto                             aRefine = [&](const auto&                  theRefine,
                                                        const RevolvedContactSample& theA,
-                                                       const RevolvedContactSample& theB) -> bool {
+                                                       const RevolvedContactSample& theB,
+                                                       bool                         theAllowEndpointRefinement) -> bool {
     if (theRange.UserBreak())
     {
       return false;
     }
     const double aH     = theB.Parameter - theA.Parameter;
     const double aBound = theErrorBound(theA.Parameter, theB.Parameter);
+    if (theRange.UserBreak())
+    {
+      return false;
+    }
+    bool aRefineEnds = theAllowEndpointRefinement;
     if (!std::isfinite(aBound))
     {
       throw Standard_ConstructionError(theBoundError);
@@ -581,9 +588,18 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
       }
       if (isAccurate)
       {
-        aSamples.push_back(theB);
-        aWitnesses.insert(aWitnesses.end(), aSpanWitnesses.begin(), aSpanWitnesses.end());
-        return true;
+        if (aRefineEnds && (theA.Parameter == 0.0 || theB.Parameter == 1.0))
+        {
+          // At an eased endpoint the speed vanishes. One extra subdivision
+          // reduces the leading one-sided tangent-direction error.
+          aRefineEnds = false;
+        }
+        else
+        {
+          aSamples.push_back(theB);
+          aWitnesses.insert(aWitnesses.end(), aSpanWitnesses.begin(), aSpanWitnesses.end());
+          return true;
+        }
       }
     }
     const double aMid = theA.Parameter + aH / 2.0;
@@ -594,9 +610,10 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
     }
     ++aStationCount;
     const RevolvedContactSample aMiddle = theSampleAt(aMid);
-    return theRefine(theRefine, theA, aMiddle) && theRefine(theRefine, aMiddle, theB);
+    return theRefine(theRefine, theA, aMiddle, aRefineEnds)
+           && theRefine(theRefine, aMiddle, theB, aRefineEnds);
   };
-  if (!aRefine(aRefine, aFirst, aLast))
+  if (!aRefine(aRefine, aFirst, aLast, theRefineEnds))
   {
     return {};
   }
@@ -841,6 +858,465 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
                                     "Conical contact generator missed the fit tolerance");
 }
 
+//! Range of a constant plus one harmonic on an angular interval.
+inline std::pair<double, double> ContactHarmonicRange(double theConstant,
+                                                      double theCos,
+                                                      double theSin,
+                                                      double theFirst,
+                                                      double theLast)
+{
+  const double aPi = std::acos(-1.0), aPeriod = 2.0 * aPi;
+  const double anAmplitude = std::hypot(theCos, theSin);
+  if (anAmplitude == 0.0)
+  {
+    return {theConstant, theConstant};
+  }
+  if (theLast - theFirst >= aPeriod)
+  {
+    return {theConstant - anAmplitude, theConstant + anAmplitude};
+  }
+  const auto aValue = [&](double theAngle) {
+    return theConstant + theCos * std::cos(theAngle) + theSin * std::sin(theAngle);
+  };
+  const double aFirstValue = aValue(theFirst), aLastValue = aValue(theLast);
+  double       aMin = std::min(aFirstValue, aLastValue), aMax = std::max(aFirstValue, aLastValue);
+  const double aPhase = std::atan2(theSin, theCos);
+  const double anAngleMargin =
+    64.0 * std::numeric_limits<double>::epsilon() * (1.0 + std::abs(theFirst) + std::abs(theLast));
+  const auto containsExtremum = [&](double thePhase) {
+    const double anAngle =
+      thePhase + aPeriod * std::ceil((theFirst - anAngleMargin - thePhase) / aPeriod);
+    return anAngle <= theLast + anAngleMargin;
+  };
+  if (containsExtremum(aPhase))
+  {
+    aMax = theConstant + anAmplitude;
+  }
+  if (containsExtremum(aPhase + aPi))
+  {
+    aMin = theConstant - anAmplitude;
+  }
+  return {aMin, aMax};
+}
+
+namespace TorusContactFit
+{
+//! Outward-expanded intervals for the local fourth-derivative certificate.
+struct Interval
+{
+  double Low  = 0.0;
+  double High = 0.0;
+
+  Interval(double theValue = 0.0)
+      : Low(theValue),
+        High(theValue)
+  {
+  }
+
+  Interval(double theLow, double theHigh)
+      : Low(theLow),
+        High(theHigh)
+  {
+  }
+
+  double AbsMax() const { return std::max(std::abs(Low), std::abs(High)); }
+};
+
+inline Interval Enclose(double theLow, double theHigh)
+{
+  return {std::nextafter(theLow, -std::numeric_limits<double>::infinity()),
+          std::nextafter(theHigh, std::numeric_limits<double>::infinity())};
+}
+
+inline Interval operator+(Interval theA, Interval theB)
+{
+  return Enclose(theA.Low + theB.Low, theA.High + theB.High);
+}
+
+inline Interval operator-(Interval theA, Interval theB)
+{
+  return Enclose(theA.Low - theB.High, theA.High - theB.Low);
+}
+
+inline Interval operator*(Interval theA, Interval theB)
+{
+  const auto aLimits = std::minmax(
+    {theA.Low * theB.Low, theA.Low * theB.High, theA.High * theB.Low, theA.High * theB.High});
+  return Enclose(aLimits.first, aLimits.second);
+}
+
+inline Interval operator/(Interval theA, Interval theB)
+{
+  if (!(theB.Low > 0.0))
+  {
+    throw Standard_ConstructionError("Unresolved toroidal contact interval denominator");
+  }
+  return theA * Enclose(1.0 / theB.High, 1.0 / theB.Low);
+}
+
+//! Taylor coefficients enclose derivatives divided by their factorials.
+using Series = std::array<Interval, 5>;
+
+inline Series operator+(const Series& theA, const Series& theB)
+{
+  Series aResult;
+  for (int aK = 0; aK < 5; ++aK)
+  {
+    aResult[aK] = theA[aK] + theB[aK];
+  }
+  return aResult;
+}
+
+inline Series operator-(const Series& theA, const Series& theB)
+{
+  Series aResult;
+  for (int aK = 0; aK < 5; ++aK)
+  {
+    aResult[aK] = theA[aK] - theB[aK];
+  }
+  return aResult;
+}
+
+inline Series operator*(Interval theScale, const Series& theSeries)
+{
+  Series aResult;
+  for (int aK = 0; aK < 5; ++aK)
+  {
+    aResult[aK] = theScale * theSeries[aK];
+  }
+  return aResult;
+}
+
+inline Series operator*(const Series& theA, const Series& theB)
+{
+  Series aResult{};
+  for (int aK = 0; aK < 5; ++aK)
+  {
+    for (int aJ = 0; aJ <= aK; ++aJ)
+    {
+      aResult[aK] = aResult[aK] + theA[aJ] * theB[aK - aJ];
+    }
+  }
+  return aResult;
+}
+
+inline Series Divide(const Series& theA, const Series& theB)
+{
+  Series aResult{};
+  for (int aK = 0; aK < 5; ++aK)
+  {
+    Interval aRemainder = theA[aK];
+    for (int aJ = 1; aJ <= aK; ++aJ)
+    {
+      aRemainder = aRemainder - theB[aJ] * aResult[aK - aJ];
+    }
+    aResult[aK] = aRemainder / theB[0];
+  }
+  return aResult;
+}
+
+inline Series SquareRoot(const Series& theSeries)
+{
+  Series aResult{};
+  if (!(theSeries[0].Low > 0.0))
+  {
+    throw Standard_ConstructionError("Unresolved toroidal contact interval discriminant");
+  }
+  aResult[0] = Enclose(std::sqrt(theSeries[0].Low), std::sqrt(theSeries[0].High));
+  for (int aK = 1; aK < 5; ++aK)
+  {
+    Interval aRemainder = theSeries[aK];
+    for (int aJ = 1; aJ < aK; ++aJ)
+    {
+      aRemainder = aRemainder - aResult[aJ] * aResult[aK - aJ];
+    }
+    aResult[aK] = aRemainder / (Interval(2.0) * aResult[0]);
+  }
+  return aResult;
+}
+
+// Derive sin(v(u)) and cos(v(u)) from S'=C*v' and C'=-S*v'.
+inline std::pair<Series, Series> SinCos(const Series& theV)
+{
+  Series       aSin{}, aCos{};
+  const double aMargin = 64.0 * std::numeric_limits<double>::epsilon() * (1.0 + theV[0].AbsMax());
+  const auto   aS      = ContactHarmonicRange(0.0, 0.0, 1.0, theV[0].Low, theV[0].High);
+  const auto   aC      = ContactHarmonicRange(0.0, 1.0, 0.0, theV[0].Low, theV[0].High);
+  aSin[0]              = Enclose(aS.first - aMargin, aS.second + aMargin);
+  aCos[0]              = Enclose(aC.first - aMargin, aC.second + aMargin);
+  for (int aK = 1; aK < 5; ++aK)
+  {
+    Interval aSine{}, aCosine{};
+    for (int aJ = 1; aJ <= aK; ++aJ)
+    {
+      aSine   = aSine + Interval(aJ) * theV[aJ] * aCos[aK - aJ];
+      aCosine = aCosine - Interval(aJ) * theV[aJ] * aSin[aK - aJ];
+    }
+    aSin[aK] = aSine / Interval(aK);
+    aCos[aK] = aCosine / Interval(aK);
+  }
+  return {aSin, aCos};
+}
+} // namespace TorusContactFit
+
+//! Fit a regular ring-torus contact branch in the eased meridian angle.
+//! Contact roots that may merge anywhere on the branch retain the legacy fit.
+template <class PointEvaluator>
+occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&              theTorus,
+                                                        const ContactVelocity&       theVelocity,
+                                                        double                       theFirst,
+                                                        double                       theLast,
+                                                        const PointEvaluator&        thePointAt,
+                                                        double                       theTolerance,
+                                                        int                          theMaxSamples,
+                                                        const Message_ProgressRange& theRange)
+{
+  const gp_Ax3& aFrame = theTorus.Position();
+  const gp_Vec  anX(aFrame.XDirection()), aY(aFrame.YDirection()), anAxis(aFrame.Direction());
+  const double  aMajor = theTorus.MajorRadius(), aMinor = theTorus.MinorRadius();
+  const double  aSpan         = theLast - theFirst;
+  const double  anEpsilon     = 64.0 * std::numeric_limits<double>::epsilon();
+  const double  aRadiusMargin = anEpsilon * (aMajor + aMinor);
+  if (!(aMinor > Precision::Confusion() && aMajor - aMinor > aRadiusMargin && aSpan > 0.0)
+      || ContactHarmonicRange(aMajor, aMinor, 0.0, theFirst, theLast).first - aRadiusMargin
+           <= Precision::Confusion())
+  {
+    return {};
+  }
+
+  // The minor-radius terms cancel in the normal speed W(v).e+D(v).
+  const gp_Pnt&  anOrigin            = aFrame.Location();
+  const gp_Vec   aVelocity           = theVelocity.At(anOrigin);
+  const gp_Vec   aVelocityDerivative = -aMajor * theVelocity.Angular.Crossed(anAxis);
+  const gp_Vec2d anUnscaledA(aVelocity.Dot(anX), aVelocity.Dot(aY));
+  const gp_Vec2d anUnscaledB(aVelocityDerivative.Dot(anX), aVelocityDerivative.Dot(aY));
+  const double   anUnscaledC = aVelocity.Dot(anAxis);
+  const double   aScale      = std::max({std::abs(anUnscaledA.X()),
+                                         std::abs(anUnscaledA.Y()),
+                                         std::abs(anUnscaledB.X()),
+                                         std::abs(anUnscaledB.Y()),
+                                         std::abs(anUnscaledC)});
+  if (!(aScale > 0.0) || !std::isfinite(aScale))
+  {
+    return {};
+  }
+  const gp_Vec2d anA = anUnscaledA / aScale, aB = anUnscaledB / aScale;
+  const double   aC = anUnscaledC / aScale;
+  const double   aMargin =
+    anEpsilon
+    * (1.0
+       + (theVelocity.Angular.Magnitude() * (theVelocity.Origin.Distance(anOrigin) + aMajor)
+          + theVelocity.Linear.Magnitude())
+           / aScale);
+  // The scaled coefficient vectors have components of magnitude at most one.
+  // Include an allowance for coefficient and harmonic evaluation roundoff.
+  const double aSquareMargin = 32.0 * aMargin * (1.0 + aMargin);
+  const double aAA = anA.SquareMagnitude(), aBB = aB.SquareMagnitude(), aCC = aC * aC;
+  const double aWC = 0.5 * (aAA - aBB), aWS = anA.Dot(aB), aW0 = 0.5 * (aAA + aBB);
+  const double aG0 = aW0 - 0.5 * aCC, aGC = aWC + 0.5 * aCC;
+  const auto   aGap = [&](double theLo, double theHi) {
+    const double aLowerG =
+      ContactHarmonicRange(aG0, aGC, aWS, 2.0 * theLo, 2.0 * theHi).first - aSquareMargin;
+    return aLowerG > 0.0 ? std::sqrt(aLowerG) : 0.0;
+  };
+  const auto aWUpper = [&](double theLo, double theHi, bool theDerivative) {
+    return std::sqrt(std::max(0.0,
+                              ContactHarmonicRange(aW0,
+                                                   theDerivative ? -aWC : aWC,
+                                                   theDerivative ? -aWS : aWS,
+                                                   2.0 * theLo,
+                                                   2.0 * theHi)
+                                  .second
+                                + aSquareMargin));
+  };
+  const auto aTrigUpper = [&](double theLo, double theHi, bool theCos) {
+    return std::sqrt(
+      std::max(0.0,
+               ContactHarmonicRange(0.5, theCos ? 0.5 : -0.5, 0.0, 2.0 * theLo, 2.0 * theHi).second
+                 + anEpsilon));
+  };
+  const double aBranchGap = aGap(theFirst, theLast);
+  const double aSumUpper  = aWUpper(theFirst, theLast, false)
+                            + (std::abs(aC) + aMargin) * aTrigUpper(theFirst, theLast, false);
+  // G/(|W|+|D|) bounds the original root solver's amplitude-minus-abs(D).
+  if (!(aBranchGap * aScale > Precision::Confusion()) || !std::isfinite(aBranchGap)
+      || !(aBranchGap * aBranchGap / aSumUpper * aScale > Precision::Confusion()))
+  {
+    return {};
+  }
+
+  const double aPi         = std::acos(-1.0);
+  const auto   aMeridianAt = [&](double theT) {
+    return theT == 0.0   ? theFirst
+           : theT == 1.0 ? theLast
+                         : theFirst + aSpan * (1.0 - std::cos(aPi * theT)) / 2.0;
+  };
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  const double aMidV   = aMeridianAt(0.5);
+  const double aMidSin = std::sin(aMidV), aMidCos = std::cos(aMidV);
+  const double aMidRadius = aMajor + aMinor * aMidCos;
+  const gp_Vec aMidRadial(anOrigin.Translated((aMinor * aMidSin) * anAxis), thePointAt(0.5));
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  const gp_Vec2d aMidE(aMidRadial.Dot(anX) / aMidRadius, aMidRadial.Dot(aY) / aMidRadius);
+  const double   aMidDet = (aMidCos * anA + aMidSin * aB).Crossed(aMidE);
+  if (!std::isfinite(aMidDet) || !(std::abs(aMidDet) >= 0.5 * aGap(aMidV, aMidV))
+      || !(std::abs(aMidDet) * aScale > Precision::Confusion()))
+  {
+    throw Standard_ConstructionError("Unresolved toroidal contact branch sign");
+  }
+  const double aRootSign = std::copysign(1.0, aMidDet);
+  const auto   aSampleAt = [&](double theT) {
+    const gp_Pnt aPoint = thePointAt(theT);
+    if (theT == 0.0 || theT == 1.0)
+    {
+      return RevolvedContactSample{theT, aPoint, gp_Vec()};
+    }
+    const double   aV = aMeridianAt(theT), aCos = std::cos(aV), aSin = std::sin(aV);
+    const double   aRadius = aMajor + aMinor * aCos;
+    const gp_Vec   aRadial(anOrigin.Translated((aMinor * aSin) * anAxis), aPoint);
+    const gp_Vec2d anE(aRadial.Dot(anX) / aRadius, aRadial.Dot(aY) / aRadius);
+    const gp_Vec2d aT(-anE.Y(), anE.X());
+    const gp_Vec2d aW = aCos * anA + aSin * aB, aWV = -aSin * anA + aCos * aB;
+    const double   aDenominator = aW.Dot(aT);
+    if (!(std::abs(aDenominator) * aScale > Precision::Confusion()) || !std::isfinite(aDenominator)
+        || !(aRootSign * aDenominator < 0.0))
+    {
+      throw Standard_ConstructionError("Non-finite or singular toroidal contact tangent");
+    }
+    const double aPhi     = -(aWV.Dot(anE) + aC * aCos) / aDenominator;
+    const gp_Vec aTangent = (-aMinor * aSin) * (anE.X() * anX + anE.Y() * aY)
+                            + (aRadius * aPhi) * (aT.X() * anX + aT.Y() * aY)
+                            + (aMinor * aCos) * anAxis;
+    return RevolvedContactSample{theT,
+                                 aPoint,
+                                 (aSpan * aPi * std::sin(aPi * theT) / 2.0) * aTangent};
+  };
+
+  // The norm recurrence below is inexpensive but can lose cancellations
+  // between large harmonic terms. Enclose the fourth Taylor coefficient of
+  // the explicit root in the actual eased parameter when it needs tightening.
+  const auto aTaylorCoefficientBound = [&](double theLo, double theHi) {
+    using namespace TorusContactFit;
+    const auto aURange = [&](double theCos, double theSin) {
+      const auto aLimits = ContactHarmonicRange(0.0, theCos, theSin, aPi * theLo, aPi * theHi);
+      return Enclose(aLimits.first - anEpsilon, aLimits.second + anEpsilon);
+    };
+    const Interval aSinU = aURange(0.0, 1.0), aCosU = aURange(1.0, 0.0);
+    const double   aLo = aMeridianAt(theLo), aHi = aMeridianAt(theHi);
+    const Series   aV{Enclose(aLo, aHi),
+                      Interval(aSpan * aPi / 2.0) * aSinU,
+                      Interval(aSpan * aPi * aPi / 4.0) * aCosU,
+                      Interval(-aSpan * aPi * aPi * aPi / 12.0) * aSinU,
+                      Interval(-aSpan * aPi * aPi * aPi * aPi / 48.0) * aCosU};
+    const auto [aSinV, aCosV] = SinCos(aV);
+    const auto aCoefficient   = [&](double theValue) {
+      return Enclose(theValue - aMargin, theValue + aMargin);
+    };
+    const Series aWX     = aCoefficient(anA.X()) * aCosV + aCoefficient(aB.X()) * aSinV;
+    const Series aWY     = aCoefficient(anA.Y()) * aCosV + aCoefficient(aB.Y()) * aSinV;
+    const Series aD      = aCoefficient(aC) * aSinV;
+    Series       aH      = aWX * aWX + aWY * aWY;
+    Series       aG      = aH - aD * aD;
+    const auto   aHRange = ContactHarmonicRange(aW0, aWC, aWS, 2.0 * aLo, 2.0 * aHi);
+    const auto   aGRange = ContactHarmonicRange(aG0, aGC, aWS, 2.0 * aLo, 2.0 * aHi);
+    aH[0]                = Enclose(aHRange.first - aSquareMargin, aHRange.second + aSquareMargin);
+    aG[0]                = Enclose(aGRange.first - aSquareMargin, aGRange.second + aSquareMargin);
+    const Series aSignedGap = Interval(aRootSign) * SquareRoot(aG);
+    const Series anEX       = Divide(Interval(-1.0) * (aD * aWX) - aSignedGap * aWY, aH);
+    const Series anEY       = Divide(Interval(-1.0) * (aD * aWY) + aSignedGap * aWX, aH);
+    Series       aRho       = Enclose(aMinor - aRadiusMargin, aMinor + aRadiusMargin) * aCosV;
+    aRho[0]                 = aRho[0] + Interval(aMajor);
+    const Series aZ         = Enclose(aMinor - aRadiusMargin, aMinor + aRadiusMargin) * aSinV;
+    return std::hypot((aRho * anEX)[4].AbsMax(), (aRho * anEY)[4].AbsMax(), aZ[4].AbsMax());
+  };
+  const auto anErrorBound = [&](double theLo, double theHi) {
+    const double aLo = aMeridianAt(theLo), aHi = aMeridianAt(theHi);
+    const double aLocalGap = aGap(aLo, aHi);
+    const double aMaxRadius =
+      ContactHarmonicRange(aMajor, aMinor, 0.0, aLo, aHi).second + aRadiusMargin;
+    const double aSin = aTrigUpper(aLo, aHi, false), aCos = aTrigUpper(aLo, aHi, true);
+    const std::array<double, 2> aWB{aWUpper(aLo, aHi, false), aWUpper(aLo, aHi, true)};
+    const std::array<double, 2> aDB{(std::abs(aC) + aMargin) * aSin,
+                                    (std::abs(aC) + aMargin) * aCos};
+    const std::array<double, 2> aRhoB{aMinor * aCos, aMinor * aSin};
+    constexpr int         aBinomial[5][5] = {{1}, {1, 1}, {1, 2, 1}, {1, 3, 3, 1}, {1, 4, 6, 4, 1}};
+    std::array<double, 5> anE{1.0}, aM{};
+    for (int aK = 1; aK <= 4; ++aK)
+    {
+      double aRadial  = 0.0;
+      double aTangent = aDB[aK % 2];
+      for (int aJ = 1; aJ < aK; ++aJ)
+      {
+        aRadial += 0.5 * aBinomial[aK][aJ] * anE[aJ] * anE[aK - aJ];
+      }
+      for (int aJ = 1; aJ <= aK; ++aJ)
+      {
+        aTangent += aBinomial[aK][aJ] * aWB[aJ % 2] * anE[aK - aJ];
+      }
+      anE[aK] = std::hypot(aRadial, (aTangent + aDB[0] * aRadial) / aLocalGap);
+      // The pure meridian derivatives have combined spatial norm r.
+      aM[aK] = aMinor + aMaxRadius * anE[aK];
+      for (int aJ = 1; aJ < aK; ++aJ)
+      {
+        aM[aK] += aBinomial[aK][aJ] * aRhoB[aJ % 2] * anE[aK - aJ];
+      }
+    }
+    const double aCoarseBound =
+      EasedContactHermiteBound(aSpan, theLo, theHi, aM[1], aM[2], aM[3], aM[4]);
+    if (aCoarseBound <= 0.5 * theTolerance)
+    {
+      return aCoarseBound;
+    }
+    const double aH = theHi - theLo, aH2 = aH * aH;
+    const double aFactor = aH2 * aH2 / 16.0;
+    double       aBound  = std::min(aCoarseBound, aFactor * aTaylorCoefficientBound(theLo, theHi));
+    // Subdivide the derivative enclosure only. The Hermite span and its
+    // width remain unchanged, and these subcells do not introduce knots.
+    for (int aCount : {2, 4})
+    {
+      if (aBound <= 0.5 * theTolerance || theRange.UserBreak())
+      {
+        break;
+      }
+      double aMax       = 0.0;
+      bool   isAccurate = true;
+      for (int anIndex = 0; anIndex < aCount; ++anIndex)
+      {
+        const double aSubLo    = theLo + aH * anIndex / aCount;
+        const double aSubHi    = theLo + aH * (anIndex + 1) / aCount;
+        const double aSubBound = aFactor * aTaylorCoefficientBound(aSubLo, aSubHi);
+        if (!(aSubBound <= 0.5 * theTolerance))
+        {
+          isAccurate = false;
+          break;
+        }
+        aMax = std::max(aMax, aSubBound);
+      }
+      if (isAccurate)
+      {
+        aBound = std::min(aBound, aMax);
+      }
+    }
+    return aBound;
+  };
+  return FitRegularContactGenerator(thePointAt,
+                                    aSampleAt,
+                                    anErrorBound,
+                                    theTolerance,
+                                    theMaxSamples,
+                                    theRange,
+                                    "Toroidal contact exceeded fitting capacity",
+                                    "Non-finite toroidal contact fit bound",
+                                    "Toroidal contact generator missed the fit tolerance",
+                                    true);
+}
+
 //! Fit contact generators on trimmed analytic surfaces of revolution.
 //! Contact birth and exit events are bracketed in the meridian parameter.
 //! Surface fitting is checked between knots against the analytic roots.
@@ -1011,6 +1487,27 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
                                          theTolerance,
                                          theMaxSamples,
                                          theRange);
+        if (theRange.UserBreak())
+        {
+          return {};
+        }
+        if (!aCurve.IsNull())
+        {
+          aGenerators.push_back(aCurve);
+          continue;
+        }
+      }
+      else if (aSurface.GetType() == GeomAbs_Torus && !useAzimuth
+               && theVelocity.Angular.SquareMagnitude() > 0.0)
+      {
+        aCurve = FitRegularTorusGenerator(aSurface.Torus(),
+                                          theVelocity,
+                                          anA,
+                                          aB,
+                                          aPointAt,
+                                          theTolerance,
+                                          theMaxSamples,
+                                          theRange);
         if (theRange.UserBreak())
         {
           return {};

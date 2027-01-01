@@ -22,6 +22,7 @@
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <ElSLib.hxx>
 #include <Geom2d_BSplineCurve.hxx>
+#include <Geom2d_Line.hxx>
 #include <Message_ProgressScope.hxx>
 #include <NCollection_Array1.hxx>
 #include <BRep_Tool.hxx>
@@ -32,11 +33,11 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Vertex.hxx>
+#include <TopLoc_Location.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Trsf.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <Geom2dAdaptor_Curve.hxx>
-#include <Geom2d_Line.hxx>
 #include <GeomAdaptor_Curve.hxx>
 #include <GeomAdaptor_Surface.hxx>
 #include <Geom_CylindricalSurface.hxx>
@@ -1269,6 +1270,180 @@ inline std::optional<ChordTemporalTangency> RefineChordTemporalTangency(
   throw Standard_ConstructionError("Could not refine temporal tangency bracket");
 }
 
+//! Bound the error of a fitted cubic Hermite screw trajectory by its maximum
+//! control-net deviation and the analytic fourth derivative bound. The exact
+//! source point can differ from the fitted generator, and that difference is
+//! accounted for by the control net.
+inline std::optional<double> ScrewTrajectoryError(const occ::handle<Geom_BSplineCurve>& theCurve,
+                                                  const gp_Pnt&                         theSource,
+                                                  const gp_Ax1&                         theAxis,
+                                                  double                                theRise,
+                                                  const Message_ProgressRange& theRange = {})
+{
+  if (theRange.UserBreak())
+  {
+    return std::nullopt;
+  }
+  if (theCurve.IsNull() || theCurve->Degree() != 3 || theCurve->IsPeriodic()
+      || theCurve->IsRational() || theCurve->Knot(1) != 0.0 || theCurve->Multiplicity(1) != 4
+      || theCurve->Multiplicity(theCurve->NbKnots()) != 4
+      || theCurve->NbPoles() != 3 * (theCurve->NbKnots() - 1) + 1 || !std::isfinite(theRise))
+  {
+    throw Standard_ConstructionError("Expected a clamped Hermite screw trajectory");
+  }
+  const gp_Vec anOmega(theAxis.Direction());
+  const double aRadius = anOmega.Crossed(gp_Vec(theAxis.Location(), theSource)).Magnitude();
+  const auto   aPose   = [&](double theAngle) {
+    return theSource.Rotated(theAxis, theAngle).Translated((theRise * theAngle) * anOmega);
+  };
+  const auto aVelocity = [&](const gp_Pnt& thePoint) {
+    return anOmega.Crossed(gp_Vec(theAxis.Location(), thePoint)) + theRise * anOmega;
+  };
+  double aError = 0.0, aMaxStep = 0.0;
+  for (int anIndex = 2; anIndex <= theCurve->NbKnots(); ++anIndex)
+  {
+    if (theRange.UserBreak())
+    {
+      return std::nullopt;
+    }
+    if (anIndex < theCurve->NbKnots() && theCurve->Multiplicity(anIndex) != 3)
+    {
+      throw Standard_ConstructionError("Screw trajectory does not have Hermite spans");
+    }
+    const double aT0                   = theCurve->Knot(anIndex - 1);
+    const double aT1                   = theCurve->Knot(anIndex);
+    const double aH                    = aT1 - aT0;
+    aMaxStep                           = std::max(aMaxStep, aH);
+    const gp_Pnt                aStart = aPose(aT0);
+    const gp_Pnt                anEnd  = aPose(aT1);
+    const std::array<gp_Pnt, 4> aExpected{aStart,
+                                          aStart.Translated((aH / 3.0) * aVelocity(aStart)),
+                                          anEnd.Translated((-aH / 3.0) * aVelocity(anEnd)),
+                                          anEnd};
+    for (int aPole = 0; aPole <= 3; ++aPole)
+    {
+      const double aDeviation =
+        aExpected[aPole].Distance(theCurve->Pole(3 * (anIndex - 2) + aPole + 1));
+      if (!std::isfinite(aDeviation))
+      {
+        throw Standard_ConstructionError("Invalid screw trajectory control point");
+      }
+      aError = std::max(aError, aDeviation);
+    }
+  }
+  return aError + aRadius * std::pow(aMaxStep, 4) / 384.0;
+}
+
+//! Share a constant-generator seam over two verified contact time bands.
+//! The same signed lag shifts the second generator, its pcurve and its band.
+//! Use the first actual ribbon isocurve as the spatial curve and bound both
+//! fitted trajectories against the same analytic screw orbit.
+inline TopoDS_Edge MakeScrewContactJoinEdge(const TopoDS_Face&           theFirstRibbon,
+                                            double                       theFirstU,
+                                            const OrbitInterval&         theFirstBand,
+                                            const TopoDS_Face&           theSecondRibbon,
+                                            double                       theSecondU,
+                                            const OrbitInterval&         theSecondBand,
+                                            const gp_Pnt&                theSource,
+                                            const gp_Ax1&                theAxis,
+                                            double                       theRise,
+                                            double                       theLag,
+                                            double                       theTolerance,
+                                            const Message_ProgressRange& theRange = {})
+{
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  if (theFirstRibbon.IsSame(theSecondRibbon) || !std::isfinite(theRise) || !std::isfinite(theLag)
+      || !std::isfinite(theTolerance) || theTolerance < Precision::Confusion()
+      || !std::isfinite(theFirstU) || !std::isfinite(theSecondU)
+      || !(theFirstBand.First < theFirstBand.Last) || !(theSecondBand.First < theSecondBand.Last))
+  {
+    throw Standard_ConstructionError("Invalid shared screw contact interval");
+  }
+  TopLoc_Location                  aFirstLocation, aSecondLocation;
+  const occ::handle<Geom_Surface>& aFirstSupport =
+    BRep_Tool::Surface(theFirstRibbon, aFirstLocation);
+  const occ::handle<Geom_Surface>& aSecondSupport =
+    BRep_Tool::Surface(theSecondRibbon, aSecondLocation);
+  if (aFirstSupport == aSecondSupport && aFirstLocation == aSecondLocation)
+  {
+    throw Standard_ConstructionError(
+      "Shared screw contact requires distinct surface representations");
+  }
+  const auto aFirstSurface =
+    occ::down_cast<Geom_BSplineSurface>(BRep_Tool::Surface(theFirstRibbon));
+  const auto aSecondSurface =
+    occ::down_cast<Geom_BSplineSurface>(BRep_Tool::Surface(theSecondRibbon));
+  if (aFirstSurface.IsNull() || aSecondSurface.IsNull() || theFirstU < aFirstSurface->UKnot(1)
+      || theFirstU > aFirstSurface->UKnot(aFirstSurface->NbUKnots())
+      || theSecondU < aSecondSurface->UKnot(1)
+      || theSecondU > aSecondSurface->UKnot(aSecondSurface->NbUKnots()))
+  {
+    throw Standard_ConstructionError("Shared screw contact generator is outside ribbon domain");
+  }
+  const auto   aFirstCurve  = occ::down_cast<Geom_BSplineCurve>(aFirstSurface->UIso(theFirstU));
+  const auto   aSecondCurve = occ::down_cast<Geom_BSplineCurve>(aSecondSurface->UIso(theSecondU));
+  const gp_Vec anOmega(theAxis.Direction());
+  const gp_Pnt aSecondSource =
+    theSource.Rotated(theAxis, theLag).Translated((theRise * theLag) * anOmega);
+  const auto aFirstError = ScrewTrajectoryError(aFirstCurve, theSource, theAxis, theRise, theRange);
+  const auto aSecondError =
+    ScrewTrajectoryError(aSecondCurve, aSecondSource, theAxis, theRise, theRange);
+  if (!aFirstError || !aSecondError)
+  {
+    return {};
+  }
+  if (*aFirstError + *aSecondError >= theTolerance)
+  {
+    throw Standard_ConstructionError("Shared screw contact trajectories exceed tolerance budget");
+  }
+  if (theFirstBand.First < aFirstCurve->FirstParameter()
+      || theFirstBand.Last > aFirstCurve->LastParameter()
+      || theSecondBand.First < aSecondCurve->FirstParameter()
+      || theSecondBand.Last > aSecondCurve->LastParameter())
+  {
+    throw Standard_ConstructionError("Visible screw contact band is outside ribbon domain");
+  }
+  const double aFirst  = std::max(theFirstBand.First, theSecondBand.First + theLag);
+  const double aLast   = std::min(theFirstBand.Last, theSecondBand.Last + theLag);
+  const double aRadius = anOmega.Crossed(gp_Vec(theAxis.Location(), theSource)).Magnitude();
+  const double aSpeed  = std::hypot(aRadius, theRise);
+  if (!(aFirst < aLast) || (aLast - aFirst) * aSpeed <= theTolerance)
+  {
+    throw Standard_ConstructionError("No positive-length common screw contact band");
+  }
+  const occ::handle<Geom2d_Line> aFirstPCurve =
+    new Geom2d_Line(gp_Pnt2d(theFirstU, 0.0), gp_Dir2d(0.0, 1.0));
+  const occ::handle<Geom2d_Line> aSecondPCurve =
+    new Geom2d_Line(gp_Pnt2d(theSecondU, -theLag), gp_Dir2d(0.0, 1.0));
+  BRepBuilderAPI_MakeEdge anEdgeBuilder(aFirstCurve, aFirst, aLast);
+  if (!anEdgeBuilder.IsDone())
+  {
+    throw Standard_ConstructionError("Could not build common screw contact edge");
+  }
+  TopoDS_Edge  anEdge = anEdgeBuilder.Edge();
+  BRep_Builder aBuilder;
+  aBuilder.UpdateEdge(anEdge, aFirstPCurve, theFirstRibbon, theTolerance);
+  aBuilder.UpdateEdge(anEdge, aSecondPCurve, theSecondRibbon, theTolerance);
+  aBuilder.Range(anEdge, theFirstRibbon, aFirst, aLast);
+  aBuilder.Range(anEdge, theSecondRibbon, aFirst, aLast);
+  aBuilder.SameRange(anEdge, true);
+  aBuilder.SameParameter(anEdge, true);
+  const double anEdgeTolerance = BRep_Tool::Tolerance(anEdge);
+  for (TopExp_Explorer anIt(anEdge, TopAbs_VERTEX); anIt.More(); anIt.Next())
+  {
+    const TopoDS_Vertex aVertex = TopoDS::Vertex(anIt.Current());
+    aBuilder.UpdateVertex(aVertex, anEdgeTolerance);
+  }
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
+  return anEdge;
+}
+
 //! Build a shared edge on a verified short planar recontact branch. The ribbon
 //! must be the affine-generator surface from FitScrewContactRibbon; its fitted
 //! motion-angle knots supply the existing Hermite error bound. The endpoint is
@@ -1335,51 +1510,23 @@ inline TopoDS_Edge MakePlanarRecontactEdge(const TopoDS_Edge&           theChord
   {
     throw Standard_ConstructionError("Planar screw recontact is not isolated");
   }
-  double     aMaxStep      = 0.0;
-  double     aControlError = 0.0;
-  const auto aPose         = [&](const gp_Pnt& thePoint, double theAngle) {
-    return thePoint.Rotated(theAxis, theAngle).Translated((theRise * theAngle) * anOmega);
-  };
-  const auto aVelocity = [&](const gp_Pnt& thePoint) {
-    return anOmega.Crossed(gp_Vec(theAxis.Location(), thePoint)) + theRise * anOmega;
-  };
-  const int aNbVKnots = aRibbon->NbVKnots();
-  if (aRibbon->VMultiplicity(1) != 4 || aRibbon->VMultiplicity(aNbVKnots) != 4)
+  const auto aFirstError =
+    ScrewTrajectoryError(occ::down_cast<Geom_BSplineCurve>(aRibbon->UIso(aFirst)),
+                         aP0,
+                         theAxis,
+                         theRise,
+                         theRange);
+  const auto aLastError =
+    ScrewTrajectoryError(occ::down_cast<Geom_BSplineCurve>(aRibbon->UIso(aLast)),
+                         aP1,
+                         theAxis,
+                         theRise,
+                         theRange);
+  if (!aFirstError || !aLastError)
   {
-    throw Standard_ConstructionError("Screw contact ribbon is not clamped cubic");
+    return {};
   }
-  for (int anIndex = 2; anIndex <= aNbVKnots; ++anIndex)
-  {
-    if (theRange.UserBreak())
-    {
-      return {};
-    }
-    if (anIndex < aNbVKnots && aRibbon->VMultiplicity(anIndex) != 3)
-    {
-      throw Standard_ConstructionError("Screw contact ribbon does not have Hermite spans");
-    }
-    const double aT0 = aRibbon->VKnot(anIndex - 1);
-    const double aT1 = aRibbon->VKnot(anIndex);
-    const double aH  = aT1 - aT0;
-    aMaxStep         = std::max(aMaxStep, aH);
-    for (int aRow = 1; aRow <= 2; ++aRow)
-    {
-      const gp_Pnt&               aSource = aRow == 1 ? aP0 : aP1;
-      const gp_Pnt                aStart  = aPose(aSource, aT0);
-      const gp_Pnt                anEnd   = aPose(aSource, aT1);
-      const std::array<gp_Pnt, 4> aExpected{aStart,
-                                            aStart.Translated((aH / 3.0) * aVelocity(aStart)),
-                                            anEnd.Translated((-aH / 3.0) * aVelocity(anEnd)),
-                                            anEnd};
-      for (int aPole = 0; aPole <= 3; ++aPole)
-      {
-        aControlError =
-          std::max(aControlError,
-                   aExpected[aPole].Distance(aRibbon->Pole(aRow, 3 * (anIndex - 2) + aPole + 1)));
-      }
-    }
-  }
-  const double aRibbonError = aRadius * std::pow(aMaxStep, 4) / 384.0 + aControlError;
+  const double aRibbonError = std::max(*aFirstError, *aLastError);
   // Reserve the checked projection allowance as well as the ribbon fit error.
   const double aRemainingError = theTolerance - aRibbonError - Precision::Confusion();
   if (!(aRemainingError > 0.0))

@@ -20,6 +20,7 @@
 #include <BRepAdaptor_Surface.hxx>
 #include <BRep_Tool.hxx>
 #include <Geom2d_Curve.hxx>
+#include <GeomAPI_ProjectPointOnCurve.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
@@ -536,6 +537,206 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       const gp_Pnt aTangencyPoint =
         aFirst.Translated(aTangency->Root.Fraction * gp_Vec(aFirst, aLast));
       EXPECT_NEAR(aTangencyPoint.Transformed(aPlacement.Inverted()).Z(), 0.66803533884, 1.0e-7);
+      // Recover the second contact generator from its actual torus UV and the
+      // normal-velocity root, independently of the moved planar chord fit.
+      constexpr double aJoinTolerance = 1.0e-6;
+      const double     aJoinLag       = aTangency->Lag;
+      const gp_Pnt aMovedTangency = aTangencyPoint.Rotated(anAxis, aJoinLag)
+                                      .Translated((aRise * aJoinLag) * gp_Vec(anAxis.Direction()));
+      const BRepAdaptor_Surface aTorusSupport(aTangency->Root.Face);
+      std::optional<gp_Pnt>     aTorusContact;
+      gp_Pnt2d                  aContactUV;
+      for (const auto& aRoot : BRepSolidSweep::RevolvedScrewContactRoots(aTangency->Root.Face,
+                                                                         anAxis,
+                                                                         aRise,
+                                                                         aTangency->Root.UV.Y()))
+      {
+        if (!aRoot)
+        {
+          continue;
+        }
+        const gp_Pnt aCandidate = aTorusSupport.Value(*aRoot, aTangency->Root.UV.Y());
+        if (aCandidate.Distance(aMovedTangency) < aJoinTolerance)
+        {
+          ASSERT_FALSE(aTorusContact.has_value());
+          aTorusContact = aCandidate;
+          aContactUV.SetCoord(*aRoot, aTangency->Root.UV.Y());
+        }
+      }
+      ASSERT_TRUE(aTorusContact.has_value());
+      EXPECT_NEAR(BRepSolidSweep::RevolvedNormalSpeed(aTorusSupport,
+                                                      aVelocity,
+                                                      aContactUV.X(),
+                                                      aContactUV.Y()),
+                  0.0,
+                  1.0e-10);
+      const BRepSolidSweep::ScrewOrbitCoordinates anOrbitCoordinates(anAxis, aRise);
+      EXPECT_LT(
+        anOrbitCoordinates.Key(aTangencyPoint).Distance(anOrbitCoordinates.Key(*aTorusContact)),
+        aJoinTolerance);
+      EXPECT_NEAR(anOrbitCoordinates.Lag(aTangencyPoint, *aTorusContact), aJoinLag, 1.0e-6);
+      const auto aPlanarVisible = BRepSolidSweep::FiniteContactBand(
+        anOracle.Occupied(aTangencyPoint, anAxis, aRise, -anAngle, anAngle, true),
+        anAngle);
+      const auto aTorusVisible = BRepSolidSweep::FiniteContactBand(
+        anOracle.Occupied(*aTorusContact, anAxis, aRise, -anAngle, anAngle, true),
+        anAngle);
+      ASSERT_TRUE(aPlanarVisible.has_value());
+      ASSERT_TRUE(aTorusVisible.has_value());
+      EXPECT_DOUBLE_EQ(aPlanarVisible->First, 0.0);
+      EXPECT_DOUBLE_EQ(aPlanarVisible->Last, anAngle);
+      EXPECT_DOUBLE_EQ(aTorusVisible->First, 0.0);
+      EXPECT_DOUBLE_EQ(aTorusVisible->Last, anAngle);
+      const auto aTightPlanarRibbon = BRepSolidSweep::FitScrewContactRibbon(aGenerator,
+                                                                            anAxis,
+                                                                            aRise,
+                                                                            anAngle,
+                                                                            0.05 * aJoinTolerance);
+      const TopoDS_Face aTightPlanarFace =
+        BRepBuilderAPI_MakeFace(aTightPlanarRibbon, Precision::Confusion()).Face();
+      const auto aTorusGenerators = BRepSolidSweep::FitRevolvedGenerators(aTangency->Root.Face,
+                                                                          aVelocity,
+                                                                          0.05 * aJoinTolerance,
+                                                                          513);
+      occ::handle<Geom_BSplineCurve> aTorusGenerator;
+      double                         aTorusU = 0.0;
+      for (const auto& aCandidate : aTorusGenerators)
+      {
+        const GeomAPI_ProjectPointOnCurve aProject(*aTorusContact, aCandidate);
+        if (aProject.NbPoints() > 0 && aProject.LowerDistance() < 0.2 * aJoinTolerance)
+        {
+          ASSERT_TRUE(aTorusGenerator.IsNull());
+          aTorusGenerator = aCandidate;
+          aTorusU         = aProject.LowerDistanceParameter();
+        }
+      }
+      ASSERT_FALSE(aTorusGenerator.IsNull());
+      const auto        aTorusRibbon = BRepSolidSweep::FitScrewContactRibbon(aTorusGenerator,
+                                                                             anAxis,
+                                                                             aRise,
+                                                                             anAngle,
+                                                                             0.05 * aJoinTolerance);
+      const TopoDS_Face aTorusRibbonFace =
+        BRepBuilderAPI_MakeFace(aTorusRibbon, Precision::Confusion()).Face();
+      const double aPlanarU   = aCurveFirst + aTangency->Root.Fraction * (aCurveLast - aCurveFirst);
+      const TopoDS_Edge aJoin = BRepSolidSweep::MakeScrewContactJoinEdge(aTightPlanarFace,
+                                                                         aPlanarU,
+                                                                         *aPlanarVisible,
+                                                                         aTorusRibbonFace,
+                                                                         aTorusU,
+                                                                         *aTorusVisible,
+                                                                         aTangencyPoint,
+                                                                         anAxis,
+                                                                         aRise,
+                                                                         aJoinLag,
+                                                                         aJoinTolerance);
+      ASSERT_FALSE(aJoin.IsNull());
+      EXPECT_THROW(BRepSolidSweep::MakeScrewContactJoinEdge(aTightPlanarFace,
+                                                            aPlanarU,
+                                                            {0.0, 0.1},
+                                                            aTorusRibbonFace,
+                                                            aTorusU,
+                                                            *aTorusVisible,
+                                                            aTangencyPoint,
+                                                            anAxis,
+                                                            aRise,
+                                                            aJoinLag,
+                                                            aJoinTolerance),
+                   Standard_ConstructionError);
+      EXPECT_THROW(BRepSolidSweep::MakeScrewContactJoinEdge(aTightPlanarFace,
+                                                            aPlanarU,
+                                                            *aPlanarVisible,
+                                                            aTorusRibbonFace,
+                                                            aTorusU,
+                                                            *aTorusVisible,
+                                                            aTangencyPoint,
+                                                            anAxis,
+                                                            aRise,
+                                                            aJoinLag + 0.001,
+                                                            aJoinTolerance),
+                   Standard_ConstructionError);
+      const TopoDS_Face aDuplicateFace =
+        BRepBuilderAPI_MakeFace(aTightPlanarRibbon, Precision::Confusion()).Face();
+      EXPECT_THROW(BRepSolidSweep::MakeScrewContactJoinEdge(aTightPlanarFace,
+                                                            aPlanarU,
+                                                            *aPlanarVisible,
+                                                            aDuplicateFace,
+                                                            aPlanarU,
+                                                            *aPlanarVisible,
+                                                            aTangencyPoint,
+                                                            anAxis,
+                                                            aRise,
+                                                            0.0,
+                                                            aJoinTolerance),
+                   Standard_ConstructionError);
+      EXPECT_TRUE(BRepCheck_Analyzer(aJoin).IsValid());
+      EXPECT_TRUE(BRep_Tool::SameParameter(aJoin));
+      EXPECT_TRUE(BRep_Tool::SameRange(aJoin));
+      const TopoDS_Edge anOppositeUse = TopoDS::Edge(aJoin.Reversed());
+      EXPECT_TRUE(aJoin.IsSame(anOppositeUse));
+      EXPECT_NE(aJoin.Orientation(), anOppositeUse.Orientation());
+      double     aJoinFirst, aJoinLast, aPlanarFirst, aPlanarLast, aTorusFirst, aTorusLast;
+      const auto aJoinCurve = BRep_Tool::Curve(aJoin, aJoinFirst, aJoinLast);
+      const auto aPlanarPCurve =
+        BRep_Tool::CurveOnSurface(aJoin, aTightPlanarFace, aPlanarFirst, aPlanarLast);
+      const auto aTorusPCurve =
+        BRep_Tool::CurveOnSurface(aJoin, aTorusRibbonFace, aTorusFirst, aTorusLast);
+      ASSERT_FALSE(aJoinCurve.IsNull());
+      ASSERT_FALSE(aPlanarPCurve.IsNull());
+      ASSERT_FALSE(aTorusPCurve.IsNull());
+      EXPECT_DOUBLE_EQ(aJoinFirst, aJoinLag);
+      EXPECT_DOUBLE_EQ(aJoinLast, anAngle);
+      EXPECT_DOUBLE_EQ(aPlanarFirst, aJoinFirst);
+      EXPECT_DOUBLE_EQ(aPlanarLast, aJoinLast);
+      EXPECT_DOUBLE_EQ(aTorusFirst, aJoinFirst);
+      EXPECT_DOUBLE_EQ(aTorusLast, aJoinLast);
+      EXPECT_LT(aJoinCurve->Value(aJoinFirst).Distance(*aTorusContact), aJoinTolerance);
+      EXPECT_LT(aJoinCurve->Value(aJoinLast).Distance(
+                  aTangencyPoint.Rotated(anAxis, anAngle)
+                    .Translated((aRise * anAngle) * gp_Vec(anAxis.Direction()))),
+                aJoinTolerance);
+      for (int anIndex = 0; anIndex <= 103; ++anIndex)
+      {
+        const double   aT        = aJoinFirst + (aJoinLast - aJoinFirst) * anIndex / 103.0;
+        const gp_Pnt   aPoint    = aJoinCurve->Value(aT);
+        const gp_Pnt2d aPlanarUV = aPlanarPCurve->Value(aT), aTorusUV = aTorusPCurve->Value(aT);
+        EXPECT_LT(aPoint.Distance(aTightPlanarRibbon->Value(aPlanarUV.X(), aPlanarUV.Y())),
+                  aJoinTolerance);
+        EXPECT_LT(aPoint.Distance(aTorusRibbon->Value(aTorusUV.X(), aTorusUV.Y())), aJoinTolerance);
+      }
+      gp_Pnt aTorusPoint;
+      gp_Vec aTorusDu, aTorusDv;
+      aTorusSupport.D1(aContactUV.X(), aContactUV.Y(), aTorusPoint, aTorusDu, aTorusDv);
+      gp_Dir aTorusNormal(aTorusDu.Crossed(aTorusDv));
+      if (aTangency->Root.Face.Orientation() == TopAbs_REVERSED)
+      {
+        aTorusNormal.Reverse();
+      }
+      for (int anIndex = 1; anIndex <= 3; ++anIndex)
+      {
+        const double aT = aJoinFirst + (aJoinLast - aJoinFirst) * anIndex / 4.0;
+        const gp_Pnt aExact =
+          aTangencyPoint.Rotated(anAxis, aT).Translated((aRise * aT) * gp_Vec(anAxis.Direction()));
+        const gp_Vec aBisector = (gp_Vec(aSpindle.Rotated(anAxis, aT))
+                                  + gp_Vec(aTorusNormal.Rotated(anAxis, aT - aJoinLag)))
+                                   .Normalized();
+        EXPECT_TRUE(anOracle
+                      .Occupied(aExact.Translated(aJoinTolerance * aBisector),
+                                anAxis,
+                                aRise,
+                                -anAngle,
+                                0.0,
+                                true)
+                      .empty());
+        EXPECT_FALSE(anOracle
+                       .Occupied(aExact.Translated(-aJoinTolerance * aBisector),
+                                 anAxis,
+                                 aRise,
+                                 -anAngle,
+                                 0.0,
+                                 true)
+                       .empty());
+      }
       EXPECT_THROW(BRepSolidSweep::RefineChordTemporalTangency(aSource,
                                                                aFirst,
                                                                aLast,

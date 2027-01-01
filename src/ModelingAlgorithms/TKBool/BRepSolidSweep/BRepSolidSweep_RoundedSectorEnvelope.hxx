@@ -60,7 +60,8 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
   double                       theRise,
   double                       theAngle,
   double                       theTolerance,
-  const Message_ProgressRange& theRange = {})
+  const Message_ProgressRange& theRange           = {},
+  int                          theGeneratorDegree = 3)
 {
   Message_ProgressScope aProgress(theRange, "Trim folded cap and fillet", 7);
   const auto            aRequire = [](bool theCondition, const char* theMessage) {
@@ -161,7 +162,8 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
                                                                       aVelocity,
                                                                       0.05 * theTolerance,
                                                                       513,
-                                                                      aProgress.Next());
+                                                                      aProgress.Next(),
+                                                                      theGeneratorDegree);
   occ::handle<Geom_BSplineCurve> aTorusGenerator;
   double                         aTorusU = 0.0;
   for (const auto& aCandidate : aTorusGenerators)

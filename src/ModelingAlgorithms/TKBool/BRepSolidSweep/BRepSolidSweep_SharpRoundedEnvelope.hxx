@@ -50,7 +50,8 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
                                            theRise,
                                            theAngle,
                                            theTolerance,
-                                           aProgress.Next());
+                                           aProgress.Next(),
+                                           5);
   if (!aProgress.More())
   {
     return {};
@@ -83,7 +84,7 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
   const TopoDS_Face aConeMoved  = TopoDS::Face(aSector.Cone.Moved(TopLoc_Location(aTerminal)));
   const gp_Cone     aMovedCone  = BRepAdaptor_Surface(aConeMoved).Cone();
   const auto        aConeGenerators =
-    FitRevolvedGenerators(aSector.Cone, aVelocity, 0.05 * theTolerance, 513, aProgress.Next());
+    FitRevolvedGenerators(aSector.Cone, aVelocity, 0.05 * theTolerance, 513, aProgress.Next(), 5);
   aRequire(aConeGenerators.size() == 1u,
            "Sharp rounded sector does not have one cone contact generator");
   const auto& aConeGenerator = aConeGenerators.front();

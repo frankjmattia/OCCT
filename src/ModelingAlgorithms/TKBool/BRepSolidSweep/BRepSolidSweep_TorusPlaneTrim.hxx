@@ -903,6 +903,23 @@ inline bool InSectorTube(const Vector& thePoint, const CapSector& theSector)
 //! Fit a synchronized pcurve on the actual cone or torus for an existing endpoint
 //! boundary. Each span is bounded by the two spatial chord errors and the
 //! projection residual; sharing the input edge preserves its topology.
+//! Bound the second derivative on a nonrational Bezier arc in the original
+//! knot parameter. All points in the derivative curve lie in the convex
+//! hull of its control differences, including extrema inside the span.
+inline double BezierSecondDerivativeBound(const occ::handle<Geom_BezierCurve>& theArc,
+                                          double                               theWidth)
+{
+  const int aDegree = theArc->Degree();
+  double    aBound  = 0.0;
+  for (int aPole = 1; aPole <= aDegree - 1; ++aPole)
+  {
+    const gp_Vec aFirst(theArc->Pole(aPole), theArc->Pole(aPole + 1));
+    const gp_Vec aSecond(theArc->Pole(aPole + 1), theArc->Pole(aPole + 2));
+    aBound = std::max(aBound, (aSecond - aFirst).Magnitude());
+  }
+  return aDegree * (aDegree - 1) * aBound / (theWidth * theWidth);
+}
+
 inline bool AttachRevolvedPCurve(const TopoDS_Edge&           theEdge,
                                  const TopoDS_Face&           theFace,
                                  double                       theTolerance,
@@ -935,7 +952,8 @@ inline bool AttachRevolvedPCurve(const TopoDS_Edge&           theEdge,
   const double aMeridianBound = isTorus ? aTorus.MinorRadius() : 0.0;
   const auto   aSpline =
     aCurve.GetType() == GeomAbs_BSplineCurve ? aCurve.BSpline() : occ::handle<Geom_BSplineCurve>();
-  if ((!aSpline.IsNull() && (aSpline->Degree() > 3 || aSpline->IsRational()))
+  if ((!aSpline.IsNull()
+       && ((aSpline->Degree() > 3 && aSpline->Degree() != 5) || aSpline->IsRational()))
       || (aSpline.IsNull() && aCurve.GetType() != GeomAbs_Circle
           && aCurve.GetType() != GeomAbs_Line))
   {
@@ -1092,19 +1110,46 @@ inline bool AttachRevolvedPCurve(const TopoDS_Edge&           theEdge,
   }
   else
   {
+    std::optional<GeomConvert_BSplineCurveToBezierCurve> anArcs;
+    if (aSpline->Degree() == 5)
+    {
+      anArcs.emplace(aSpline);
+      if (anArcs->NbArcs() != aSpline->NbKnots() - 1)
+      {
+        throw Standard_ConstructionError("Unresolved endpoint boundary spans");
+      }
+    }
     for (int anIndex = 1; anIndex < aSpline->NbKnots(); ++anIndex)
     {
+      if (theRange.UserBreak())
+      {
+        return false;
+      }
       const double aFirst = std::max(aCurve.FirstParameter(), aSpline->Knot(anIndex));
       const double aLast  = std::min(aCurve.LastParameter(), aSpline->Knot(anIndex + 1));
       if (aLast <= aFirst)
       {
         continue;
       }
-      gp_Pnt aPoint;
-      gp_Vec aD1, aD2, anEndD2;
-      aSpline->LocalD2(aFirst, anIndex, anIndex + 1, aPoint, aD1, aD2);
-      aSpline->LocalD2(aLast, anIndex, anIndex + 1, aPoint, aD1, anEndD2);
-      if (!aFit(aLast, std::max(aD2.Magnitude(), anEndD2.Magnitude())))
+      double aBound;
+      if (anArcs)
+      {
+        aBound = BezierSecondDerivativeBound(anArcs->Arc(anIndex),
+                                             aSpline->Knot(anIndex + 1) - aSpline->Knot(anIndex));
+      }
+      else
+      {
+        gp_Pnt aPoint;
+        gp_Vec aD1, aD2, anEndD2;
+        aSpline->LocalD2(aFirst, anIndex, anIndex + 1, aPoint, aD1, aD2);
+        aSpline->LocalD2(aLast, anIndex, anIndex + 1, aPoint, aD1, anEndD2);
+        aBound = std::max(aD2.Magnitude(), anEndD2.Magnitude());
+      }
+      if (!std::isfinite(aBound))
+      {
+        throw Standard_ConstructionError("Non-finite endpoint boundary derivative");
+      }
+      if (!aFit(aLast, aBound))
       {
         return false;
       }

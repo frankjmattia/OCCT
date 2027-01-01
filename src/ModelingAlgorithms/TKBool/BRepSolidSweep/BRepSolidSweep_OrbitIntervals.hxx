@@ -45,6 +45,8 @@
 #include <Geom_CylindricalSurface.hxx>
 #include <Geom_Line.hxx>
 #include <Geom_BSplineCurve.hxx>
+#include <Geom_BezierCurve.hxx>
+#include <GeomConvert_BSplineCurveToBezierCurve.hxx>
 #include <GeomAPI_Interpolate.hxx>
 #include <NCollection_HArray1.hxx>
 #include <array>
@@ -74,6 +76,7 @@
 #include <vector>
 #include <optional>
 #include <utility>
+#include <type_traits>
 
 namespace BRepSolidSweep
 {
@@ -486,6 +489,7 @@ struct RevolvedContactSample
   double Parameter;
   gp_Pnt Point;
   gp_Vec Tangent;
+  gp_Vec Acceleration;
 };
 
 //! Fourth-derivative Hermite error bound after the existing cosine easing.
@@ -511,7 +515,57 @@ inline double EasedContactHermiteBound(double theSpan,
   return aM4t * aH2 * aH2 / 384.0;
 }
 
-//! Local cubic Hermite construction after contact-branch regularity is established.
+//! Sixth-derivative bound for the same normalized cosine-eased meridian.
+inline double EasedQuinticContactBound(double                       theSpan,
+                                       double                       theLo,
+                                       double                       theHi,
+                                       const std::array<double, 7>& theM)
+{
+  const double aPi = std::acos(-1.0);
+  const double aSin =
+    theLo <= 0.5 && theHi >= 0.5 ? 1.0 : std::max(std::sin(aPi * theLo), std::sin(aPi * theHi));
+  const double aCos = std::max(std::abs(std::cos(aPi * theLo)), std::abs(std::cos(aPi * theHi)));
+  const double aV1  = theSpan * aPi * aSin / 2.0;
+  const double aV2  = theSpan * aPi * aPi * aCos / 2.0;
+  const double aV3 = aPi * aPi * aV1, aV4 = aPi * aPi * aV2;
+  const double aV5 = aPi * aPi * aV3, aV6 = aPi * aPi * aV4;
+  const double aV1Squared = aV1 * aV1;
+  const double aV2Squared = aV2 * aV2;
+  const double aM6 =
+    theM[1] * aV6 + theM[2] * (6.0 * aV1 * aV5 + 15.0 * aV2 * aV4 + 10.0 * aV3 * aV3)
+    + theM[3] * (15.0 * aV1Squared * aV4 + 60.0 * aV1 * aV2 * aV3 + 15.0 * aV2Squared * aV2)
+    + theM[4] * (20.0 * aV1Squared * aV1 * aV3 + 45.0 * aV1Squared * aV2Squared)
+    + 15.0 * theM[5] * aV1Squared * aV1Squared * aV2
+    + theM[6] * aV1Squared * aV1Squared * aV1Squared;
+  const double aH2 = (theHi - theLo) * (theHi - theLo);
+  return aM6 * aH2 * aH2 * aH2 / 46080.0;
+}
+
+//! Quintic blossom with three repeated station parameters and remaining
+//! arguments at signed offsets from the station. Shared endpoint jets
+//! determine this value independently of which neighboring span is used.
+inline gp_Pnt QuinticContactControl(const RevolvedContactSample& theStation,
+                                    double                       theX,
+                                    double                       theY)
+{
+  return theStation.Point.Translated(((theX + theY) / 5.0) * theStation.Tangent
+                                     + (theX * theY / 20.0) * theStation.Acceleration);
+}
+
+inline std::array<gp_Pnt, 6> QuinticContactControls(const RevolvedContactSample& theA,
+                                                    const RevolvedContactSample& theB)
+{
+  const double aH = theB.Parameter - theA.Parameter;
+  return {theA.Point,
+          QuinticContactControl(theA, 0.0, aH),
+          QuinticContactControl(theA, aH, aH),
+          QuinticContactControl(theB, -aH, -aH),
+          QuinticContactControl(theB, -aH, 0.0),
+          theB.Point};
+}
+
+//! Local Hermite construction after contact-branch regularity is established.
+
 template <class PointEvaluator, class SampleEvaluator, class ErrorBound>
 occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator&  thePointAt,
                                                           const SampleEvaluator& theSampleAt,
@@ -522,8 +576,13 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
                                                           const char* theCapacityError,
                                                           const char* theBoundError,
                                                           const char* theResidualError,
-                                                          bool        theRefineEnds = false)
+                                                          bool        theRefineEnds = false,
+                                                          int         theDegree     = 3)
 {
+  if (theDegree != 3 && theDegree != 5)
+  {
+    throw Standard_ConstructionError("Unsupported contact generator degree");
+  }
   if (theMaxSamples < 2)
   {
     throw Standard_ConstructionError(theCapacityError);
@@ -562,10 +621,12 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
     }
     if (aBound <= 0.5 * theTolerance)
     {
-      const gp_XYZ                             aP0 = theA.Point.XYZ();
-      const gp_XYZ                             aP1 = aP0 + (aH / 3.0) * theA.Tangent.XYZ();
-      const gp_XYZ                             aP3 = theB.Point.XYZ();
-      const gp_XYZ                             aP2 = aP3 - (aH / 3.0) * theB.Tangent.XYZ();
+      const gp_XYZ aP0 = theA.Point.XYZ();
+      const gp_XYZ aP1 = aP0 + (aH / 3.0) * theA.Tangent.XYZ();
+      const gp_XYZ aP3 = theB.Point.XYZ();
+      const gp_XYZ aP2 = aP3 - (aH / 3.0) * theB.Tangent.XYZ();
+      const auto   aQuintic =
+        theDegree == 5 ? QuinticContactControls(theA, theB) : std::array<gp_Pnt, 6>{};
       std::array<std::pair<double, gp_Pnt>, 5> aSpanWitnesses;
       int                                      anIndex    = 0;
       bool                                     isAccurate = true;
@@ -577,8 +638,25 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
         }
         const double aS = 1.0 - aT, aParameter = theA.Parameter + aH * aT;
         const gp_Pnt aPoint = thePointAt(aParameter);
-        const gp_Pnt aFitted(aS * aS * aS * aP0 + 3.0 * aT * aS * aS * aP1
-                             + 3.0 * aT * aT * aS * aP2 + aT * aT * aT * aP3);
+        gp_Pnt       aFitted;
+        if (theDegree == 5)
+        {
+          auto aControls = aQuintic;
+          for (int aLevel = 5; aLevel > 0; --aLevel)
+          {
+            for (int aPole = 0; aPole < aLevel; ++aPole)
+            {
+              aControls[aPole] =
+                gp_Pnt(aS * aControls[aPole].XYZ() + aT * aControls[aPole + 1].XYZ());
+            }
+          }
+          aFitted = aControls[0];
+        }
+        else
+        {
+          aFitted = gp_Pnt(aS * aS * aS * aP0 + 3.0 * aT * aS * aS * aP1 + 3.0 * aT * aT * aS * aP2
+                           + aT * aT * aT * aP3);
+        }
         if (!(aFitted.Distance(aPoint) <= theTolerance))
         {
           isAccurate = false;
@@ -618,15 +696,11 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
     return {};
   }
 
-  // Double interior knots represent adjacent cubic Hermite spans with C1
-  // continuity. Inserting a third copy of each interior knot recovers its
-  // Hermite station by blending the adjacent tangent poles.
-  const int                  aCount = static_cast<int>(aSamples.size());
-  NCollection_Array1<gp_Pnt> aPoles(1, 2 * aCount);
+  const int                  aCount           = static_cast<int>(aSamples.size());
+  const int                  aPolesPerStation = theDegree == 5 ? 3 : 2;
+  NCollection_Array1<gp_Pnt> aPoles(1, aPolesPerStation * aCount);
   NCollection_Array1<double> aKnots(1, aCount);
   NCollection_Array1<int>    aMults(1, aCount);
-  aPoles(1)          = aFirst.Point;
-  aPoles(2 * aCount) = aLast.Point;
   for (int anIndex = 0; anIndex < aCount; ++anIndex)
   {
     if (theRange.UserBreak())
@@ -635,19 +709,51 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
     }
     const RevolvedContactSample& aStation = aSamples[anIndex];
     aKnots(anIndex + 1)                   = aStation.Parameter;
-    aMults(anIndex + 1)                   = anIndex == 0 || anIndex == aCount - 1 ? 4 : 2;
-    if (anIndex > 0)
+    aMults(anIndex + 1) = anIndex == 0 || anIndex == aCount - 1 ? theDegree + 1 : aPolesPerStation;
+    const double aLeft  = anIndex == 0 ? 0.0 : aSamples[anIndex - 1].Parameter - aStation.Parameter;
+    const double aRight =
+      anIndex == aCount - 1 ? 0.0 : aSamples[anIndex + 1].Parameter - aStation.Parameter;
+    if (theDegree == 5)
     {
-      const double aH         = aStation.Parameter - aSamples[anIndex - 1].Parameter;
-      aPoles(2 * anIndex + 1) = aStation.Point.Translated((-aH / 3.0) * aStation.Tangent);
+      aPoles(3 * anIndex + 1) = QuinticContactControl(aStation, aLeft, aLeft);
+      aPoles(3 * anIndex + 2) = QuinticContactControl(aStation, aLeft, aRight);
+      aPoles(3 * anIndex + 3) = QuinticContactControl(aStation, aRight, aRight);
     }
-    if (anIndex + 1 < aCount)
+    else
     {
-      const double aH         = aSamples[anIndex + 1].Parameter - aStation.Parameter;
-      aPoles(2 * anIndex + 2) = aStation.Point.Translated((aH / 3.0) * aStation.Tangent);
+      // Double interior knots reproduce adjacent C1 cubic Hermite spans.
+      aPoles(2 * anIndex + 1) = aStation.Point.Translated((aLeft / 3.0) * aStation.Tangent);
+      aPoles(2 * anIndex + 2) = aStation.Point.Translated((aRight / 3.0) * aStation.Tangent);
     }
   }
-  const occ::handle<Geom_BSplineCurve> aCurve = new Geom_BSplineCurve(aPoles, aKnots, aMults, 3);
+  const occ::handle<Geom_BSplineCurve> aCurve =
+    new Geom_BSplineCurve(aPoles, aKnots, aMults, theDegree);
+  if (theDegree == 5)
+  {
+    // Exact knot insertion should recover the intended quintic Bezier nets.
+    // Reserve part of the existing fit tolerance for numerical construction.
+    GeomConvert_BSplineCurveToBezierCurve anArcs(aCurve);
+    if (anArcs.NbArcs() != aCount - 1)
+    {
+      throw Standard_ConstructionError(theResidualError);
+    }
+    for (int anIndex = 1; anIndex < aCount; ++anIndex)
+    {
+      if (theRange.UserBreak())
+      {
+        return {};
+      }
+      const auto aControls = QuinticContactControls(aSamples[anIndex - 1], aSamples[anIndex]);
+      const auto anArc     = anArcs.Arc(anIndex);
+      for (int aPole = 1; aPole <= 6; ++aPole)
+      {
+        if (!(anArc->Pole(aPole).Distance(aControls[aPole - 1]) <= 0.25 * theTolerance))
+        {
+          throw Standard_ConstructionError(theResidualError);
+        }
+      }
+    }
+  }
   for (const auto& aWitness : aWitnesses)
   {
     if (theRange.UserBreak())
@@ -673,8 +779,13 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
                                                            const PointEvaluator&  thePointAt,
                                                            double                 theTolerance,
                                                            int                    theMaxSamples,
-                                                           const Message_ProgressRange& theRange)
+                                                           const Message_ProgressRange& theRange,
+                                                           int theDegree = 3)
 {
+  if (theDegree != 3 && theDegree != 5)
+  {
+    throw Standard_ConstructionError("Unsupported contact generator degree");
+  }
   const gp_Ax3&  aFrame = theCylinder.Position();
   const gp_Vec   anX(aFrame.XDirection()), aY(aFrame.YDirection()), anAxis(aFrame.Direction());
   const double   aRadius = theCylinder.Radius(), aSpan = theLast - theFirst;
@@ -703,7 +814,7 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
 
   const auto aSampleAt = [&](double theT) {
     const gp_Pnt aPoint = thePointAt(theT);
-    if (theT == 0.0 || theT == 1.0)
+    if (theDegree == 3 && (theT == 0.0 || theT == 1.0))
     {
       return RevolvedContactSample{theT, aPoint, gp_Vec()};
     }
@@ -714,7 +825,20 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
     const gp_Vec   aRadial(aCenter.Translated(anOffset * anAxis), aPoint);
     const gp_Vec   aCircumferential = -aRadial.Dot(aY) * anX + aRadial.Dot(anX) * aY;
     const double   aV               = aSpan * aPi * std::sin(aPi * theT) / 2.0;
-    return RevolvedContactSample{theT, aPoint, aV * (anAxis + aPhi * aCircumferential)};
+    const gp_Vec   aTangent         = anAxis + aPhi * aCircumferential;
+    if (theDegree == 3)
+    {
+      return RevolvedContactSample{theT, aPoint, aV * aTangent};
+    }
+    const double aV1            = theT == 0.0 || theT == 1.0 ? 0.0 : aV;
+    const double aV2            = aSpan * aPi * aPi * std::cos(aPi * theT) / 2.0;
+    const gp_Vec aRadialXY      = aRadial.Dot(anX) * anX + aRadial.Dot(aY) * aY;
+    const double aPhi2          = -2.0 * aPhi * (aW / anAmplitude).Dot(aSlope / anAmplitude);
+    const gp_Vec anAcceleration = aPhi2 * aCircumferential - (aPhi * aPhi) * aRadialXY;
+    return RevolvedContactSample{theT,
+                                 aPoint,
+                                 aV1 * aTangent,
+                                 (aV1 * aV1) * anAcceleration + aV2 * aTangent};
   };
   const auto anErrorBound = [&](double theLo, double theHi) {
     // For a regular affine complex velocity w, phi=Im(log(w)) plus a
@@ -725,6 +849,14 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
     const double aM2 = 2.0 * aRadius * aQ * aQ;
     const double aM3 = 3.0 * aQ * aM2;
     const double aM4 = 4.0 * aQ * aM3;
+    if (theDegree == 5)
+    {
+      const double aM5 = 5.0 * aQ * aM4;
+      return EasedQuinticContactBound(aSpan,
+                                      theLo,
+                                      theHi,
+                                      {0.0, aM1, aM2, aM3, aM4, aM5, 6.0 * aQ * aM5});
+    }
     return EasedContactHermiteBound(aSpan, theLo, theHi, aM1, aM2, aM3, aM4);
   };
   return FitRegularContactGenerator(thePointAt,
@@ -735,7 +867,9 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
                                     theRange,
                                     "Cylindrical contact exceeded fitting capacity",
                                     "Non-finite cylindrical contact fit bound",
-                                    "Cylindrical contact generator missed the fit tolerance");
+                                    "Cylindrical contact generator missed the fit tolerance",
+                                    false,
+                                    theDegree);
 }
 
 //! Fit a regular cone contact branch using its signed slant meridian.
@@ -748,8 +882,13 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
                                                        const PointEvaluator&        thePointAt,
                                                        double                       theTolerance,
                                                        int                          theMaxSamples,
-                                                       const Message_ProgressRange& theRange)
+                                                       const Message_ProgressRange& theRange,
+                                                       int                          theDegree = 3)
 {
+  if (theDegree != 3 && theDegree != 5)
+  {
+    throw Standard_ConstructionError("Unsupported contact generator degree");
+  }
   const gp_Ax3& aFrame = theCone.Position();
   const gp_Vec  anX(aFrame.XDirection()), aY(aFrame.YDirection()), anAxis(aFrame.Direction());
   const double  aSin = std::sin(theCone.SemiAngle()), aCos = std::cos(theCone.SemiAngle());
@@ -800,7 +939,7 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
   const gp_Pnt aCenter    = anOrigin.Translated((aCos * theFirst) * anAxis);
   const auto   aSampleAt  = [&](double theT) {
     const gp_Pnt aPoint = thePointAt(theT);
-    if (theT == 0.0 || theT == 1.0)
+    if (theDegree == 3 && (theT == 0.0 || theT == 1.0))
     {
       return RevolvedContactSample{theT, aPoint, gp_Vec()};
     }
@@ -819,7 +958,20 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
     const gp_Vec aTangent = aCos * anAxis + aSin * (anE.X() * anX + anE.Y() * aY)
                             + (aRadius * aPhi) * (aT.X() * anX + aT.Y() * aY);
     const double aV       = aSpan * aPi * std::sin(aPi * theT) / 2.0;
-    return RevolvedContactSample{theT, aPoint, aV * aTangent};
+    if (theDegree == 3)
+    {
+      return RevolvedContactSample{theT, aPoint, aV * aTangent};
+    }
+    const double aV1   = theT == 0.0 || theT == 1.0 ? 0.0 : aV;
+    const double aV2   = aSpan * aPi * aPi * std::cos(aPi * theT) / 2.0;
+    const double aPhi2 = -(2.0 * aPhi * aSlope.Dot(aT) - aPhi * aPhi * aW.Dot(anE)) / aDenominator;
+    const gp_Vec anAcceleration =
+      (-aRadius * aPhi * aPhi) * (anE.X() * anX + anE.Y() * aY)
+      + (2.0 * aSin * aPhi + aRadius * aPhi2) * (aT.X() * anX + aT.Y() * aY);
+    return RevolvedContactSample{theT,
+                                 aPoint,
+                                 aV1 * aTangent,
+                                 (aV1 * aV1) * anAcceleration + aV2 * aTangent};
   };
   const auto anErrorBound = [&](double theLo, double theHi) {
     const double aLo = anOffsetAt(theLo), aHi = anOffsetAt(theHi);
@@ -828,9 +980,15 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
       std::max(aFirstRadius + aSin * aLo, aFirstRadius + aSin * aHi) + aRadiusMargin;
     // From e.e=1, bound the radial component of each derivative e^(k).
     // W.e=-D and affine W give its tangential component via the root gap.
-    constexpr int         aBinomial[5][5] = {{1}, {1, 1}, {1, 2, 1}, {1, 3, 3, 1}, {1, 4, 6, 4, 1}};
-    std::array<double, 5> anE{1.0};
-    for (int aK = 1; aK <= 4; ++aK)
+    constexpr int         aBinomial[7][7] = {{1},
+                                             {1, 1},
+                                             {1, 2, 1},
+                                             {1, 3, 3, 1},
+                                             {1, 4, 6, 4, 1},
+                                             {1, 5, 10, 10, 5, 1},
+                                             {1, 6, 15, 20, 15, 6, 1}};
+    std::array<double, 7> anE{1.0};
+    for (int aK = 1; aK <= theDegree + 1; ++aK)
     {
       double aRadial = 0.0;
       for (int aJ = 1; aJ < aK; ++aJ)
@@ -845,6 +1003,19 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
     const double aM2      = aMaxRadius * anE[2] + 2.0 * anAbsSin * anE[1];
     const double aM3      = aMaxRadius * anE[3] + 3.0 * anAbsSin * anE[2];
     const double aM4      = aMaxRadius * anE[4] + 4.0 * anAbsSin * anE[3];
+    if (theDegree == 5)
+    {
+      return EasedQuinticContactBound(aSpan,
+                                      theLo,
+                                      theHi,
+                                      {0.0,
+                                       aM1,
+                                       aM2,
+                                       aM3,
+                                       aM4,
+                                       aMaxRadius * anE[5] + 5.0 * anAbsSin * anE[4],
+                                       aMaxRadius * anE[6] + 6.0 * anAbsSin * anE[5]});
+    }
     return EasedContactHermiteBound(aSpan, theLo, theHi, aM1, aM2, aM3, aM4);
   };
   return FitRegularContactGenerator(thePointAt,
@@ -855,7 +1026,9 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
                                     theRange,
                                     "Conical contact exceeded fitting capacity",
                                     "Non-finite conical contact fit bound",
-                                    "Conical contact generator missed the fit tolerance");
+                                    "Conical contact generator missed the fit tolerance",
+                                    false,
+                                    theDegree);
 }
 
 //! Range of a constant plus one harmonic on an angular interval.
@@ -955,42 +1128,47 @@ inline Interval operator/(Interval theA, Interval theB)
 }
 
 //! Taylor coefficients enclose derivatives divided by their factorials.
-using Series = std::array<Interval, 5>;
+template <std::size_t N>
+using Series = std::array<Interval, N>;
 
-inline Series operator+(const Series& theA, const Series& theB)
+template <std::size_t N>
+inline Series<N> operator+(const Series<N>& theA, const Series<N>& theB)
 {
-  Series aResult;
-  for (int aK = 0; aK < 5; ++aK)
+  Series<N> aResult;
+  for (int aK = 0; aK < static_cast<int>(N); ++aK)
   {
     aResult[aK] = theA[aK] + theB[aK];
   }
   return aResult;
 }
 
-inline Series operator-(const Series& theA, const Series& theB)
+template <std::size_t N>
+inline Series<N> operator-(const Series<N>& theA, const Series<N>& theB)
 {
-  Series aResult;
-  for (int aK = 0; aK < 5; ++aK)
+  Series<N> aResult;
+  for (int aK = 0; aK < static_cast<int>(N); ++aK)
   {
     aResult[aK] = theA[aK] - theB[aK];
   }
   return aResult;
 }
 
-inline Series operator*(Interval theScale, const Series& theSeries)
+template <std::size_t N>
+inline Series<N> operator*(Interval theScale, const Series<N>& theSeries)
 {
-  Series aResult;
-  for (int aK = 0; aK < 5; ++aK)
+  Series<N> aResult;
+  for (int aK = 0; aK < static_cast<int>(N); ++aK)
   {
     aResult[aK] = theScale * theSeries[aK];
   }
   return aResult;
 }
 
-inline Series operator*(const Series& theA, const Series& theB)
+template <std::size_t N>
+inline Series<N> operator*(const Series<N>& theA, const Series<N>& theB)
 {
-  Series aResult{};
-  for (int aK = 0; aK < 5; ++aK)
+  Series<N> aResult{};
+  for (int aK = 0; aK < static_cast<int>(N); ++aK)
   {
     for (int aJ = 0; aJ <= aK; ++aJ)
     {
@@ -1000,10 +1178,11 @@ inline Series operator*(const Series& theA, const Series& theB)
   return aResult;
 }
 
-inline Series Divide(const Series& theA, const Series& theB)
+template <std::size_t N>
+inline Series<N> Divide(const Series<N>& theA, const Series<N>& theB)
 {
-  Series aResult{};
-  for (int aK = 0; aK < 5; ++aK)
+  Series<N> aResult{};
+  for (int aK = 0; aK < static_cast<int>(N); ++aK)
   {
     Interval aRemainder = theA[aK];
     for (int aJ = 1; aJ <= aK; ++aJ)
@@ -1015,15 +1194,16 @@ inline Series Divide(const Series& theA, const Series& theB)
   return aResult;
 }
 
-inline Series SquareRoot(const Series& theSeries)
+template <std::size_t N>
+inline Series<N> SquareRoot(const Series<N>& theSeries)
 {
-  Series aResult{};
+  Series<N> aResult{};
   if (!(theSeries[0].Low > 0.0))
   {
     throw Standard_ConstructionError("Unresolved toroidal contact interval discriminant");
   }
   aResult[0] = Enclose(std::sqrt(theSeries[0].Low), std::sqrt(theSeries[0].High));
-  for (int aK = 1; aK < 5; ++aK)
+  for (int aK = 1; aK < static_cast<int>(N); ++aK)
   {
     Interval aRemainder = theSeries[aK];
     for (int aJ = 1; aJ < aK; ++aJ)
@@ -1036,15 +1216,16 @@ inline Series SquareRoot(const Series& theSeries)
 }
 
 // Derive sin(v(u)) and cos(v(u)) from S'=C*v' and C'=-S*v'.
-inline std::pair<Series, Series> SinCos(const Series& theV)
+template <std::size_t N>
+inline std::pair<Series<N>, Series<N>> SinCos(const Series<N>& theV)
 {
-  Series       aSin{}, aCos{};
+  Series<N>    aSin{}, aCos{};
   const double aMargin = 64.0 * std::numeric_limits<double>::epsilon() * (1.0 + theV[0].AbsMax());
   const auto   aS      = ContactHarmonicRange(0.0, 0.0, 1.0, theV[0].Low, theV[0].High);
   const auto   aC      = ContactHarmonicRange(0.0, 1.0, 0.0, theV[0].Low, theV[0].High);
   aSin[0]              = Enclose(aS.first - aMargin, aS.second + aMargin);
   aCos[0]              = Enclose(aC.first - aMargin, aC.second + aMargin);
-  for (int aK = 1; aK < 5; ++aK)
+  for (int aK = 1; aK < static_cast<int>(N); ++aK)
   {
     Interval aSine{}, aCosine{};
     for (int aJ = 1; aJ <= aK; ++aJ)
@@ -1069,8 +1250,13 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
                                                         const PointEvaluator&        thePointAt,
                                                         double                       theTolerance,
                                                         int                          theMaxSamples,
-                                                        const Message_ProgressRange& theRange)
+                                                        const Message_ProgressRange& theRange,
+                                                        int                          theDegree = 3)
 {
+  if (theDegree != 3 && theDegree != 5)
+  {
+    throw Standard_ConstructionError("Unsupported contact generator degree");
+  }
   const gp_Ax3& aFrame = theTorus.Position();
   const gp_Vec  anX(aFrame.XDirection()), aY(aFrame.YDirection()), anAxis(aFrame.Direction());
   const double  aMajor = theTorus.MajorRadius(), aMinor = theTorus.MinorRadius();
@@ -1173,7 +1359,7 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
   const double aRootSign = std::copysign(1.0, aMidDet);
   const auto   aSampleAt = [&](double theT) {
     const gp_Pnt aPoint = thePointAt(theT);
-    if (theT == 0.0 || theT == 1.0)
+    if (theDegree == 3 && (theT == 0.0 || theT == 1.0))
     {
       return RevolvedContactSample{theT, aPoint, gp_Vec()};
     }
@@ -1193,15 +1379,31 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
     const gp_Vec aTangent = (-aMinor * aSin) * (anE.X() * anX + anE.Y() * aY)
                             + (aRadius * aPhi) * (aT.X() * anX + aT.Y() * aY)
                             + (aMinor * aCos) * anAxis;
+    const double aV1 = theT == 0.0 || theT == 1.0 ? 0.0 : aSpan * aPi * std::sin(aPi * theT) / 2.0;
+    if (theDegree == 3)
+    {
+      return RevolvedContactSample{theT, aPoint, aV1 * aTangent};
+    }
+    const double aV2 = aSpan * aPi * aPi * std::cos(aPi * theT) / 2.0;
+    const double aPhi2 =
+      -(-aW.Dot(anE) + 2.0 * aPhi * aWV.Dot(aT) - aPhi * aPhi * aW.Dot(anE) - aC * aSin)
+      / aDenominator;
+    const gp_Vec anAcceleration =
+      (-aMinor * aCos - aRadius * aPhi * aPhi) * (anE.X() * anX + anE.Y() * aY)
+      + (-2.0 * aMinor * aSin * aPhi + aRadius * aPhi2) * (aT.X() * anX + aT.Y() * aY)
+      - (aMinor * aSin) * anAxis;
     return RevolvedContactSample{theT,
                                  aPoint,
-                                 (aSpan * aPi * std::sin(aPi * theT) / 2.0) * aTangent};
+                                 aV1 * aTangent,
+                                 (aV1 * aV1) * anAcceleration + aV2 * aTangent};
   };
 
   // The norm recurrence below is inexpensive but can lose cancellations
   // between large harmonic terms. Enclose the fourth Taylor coefficient of
   // the explicit root in the actual eased parameter when it needs tightening.
-  const auto aTaylorCoefficientBound = [&](double theLo, double theHi) {
+  const auto aTaylorCoefficientBound = [&](double theLo, double theHi, auto theOrder) {
+    constexpr int anOrder = decltype(theOrder)::value;
+    using ContactSeries   = TorusContactFit::Series<anOrder + 1>;
     using namespace TorusContactFit;
     const auto aURange = [&](double theCos, double theSin) {
       const auto aLimits = ContactHarmonicRange(0.0, theCos, theSin, aPi * theLo, aPi * theHi);
@@ -1209,31 +1411,38 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
     };
     const Interval aSinU = aURange(0.0, 1.0), aCosU = aURange(1.0, 0.0);
     const double   aLo = aMeridianAt(theLo), aHi = aMeridianAt(theHi);
-    const Series   aV{Enclose(aLo, aHi),
+    ContactSeries  aV{Enclose(aLo, aHi),
                       Interval(aSpan * aPi / 2.0) * aSinU,
                       Interval(aSpan * aPi * aPi / 4.0) * aCosU,
                       Interval(-aSpan * aPi * aPi * aPi / 12.0) * aSinU,
                       Interval(-aSpan * aPi * aPi * aPi * aPi / 48.0) * aCosU};
+    if constexpr (anOrder == 6)
+    {
+      aV[5] = Interval(aSpan * std::pow(aPi, 5) / 240.0) * aSinU;
+      aV[6] = Interval(aSpan * std::pow(aPi, 6) / 1440.0) * aCosU;
+    }
     const auto [aSinV, aCosV] = SinCos(aV);
     const auto aCoefficient   = [&](double theValue) {
       return Enclose(theValue - aMargin, theValue + aMargin);
     };
-    const Series aWX     = aCoefficient(anA.X()) * aCosV + aCoefficient(aB.X()) * aSinV;
-    const Series aWY     = aCoefficient(anA.Y()) * aCosV + aCoefficient(aB.Y()) * aSinV;
-    const Series aD      = aCoefficient(aC) * aSinV;
-    Series       aH      = aWX * aWX + aWY * aWY;
-    Series       aG      = aH - aD * aD;
-    const auto   aHRange = ContactHarmonicRange(aW0, aWC, aWS, 2.0 * aLo, 2.0 * aHi);
-    const auto   aGRange = ContactHarmonicRange(aG0, aGC, aWS, 2.0 * aLo, 2.0 * aHi);
-    aH[0]                = Enclose(aHRange.first - aSquareMargin, aHRange.second + aSquareMargin);
-    aG[0]                = Enclose(aGRange.first - aSquareMargin, aGRange.second + aSquareMargin);
-    const Series aSignedGap = Interval(aRootSign) * SquareRoot(aG);
-    const Series anEX       = Divide(Interval(-1.0) * (aD * aWX) - aSignedGap * aWY, aH);
-    const Series anEY       = Divide(Interval(-1.0) * (aD * aWY) + aSignedGap * aWX, aH);
-    Series       aRho       = Enclose(aMinor - aRadiusMargin, aMinor + aRadiusMargin) * aCosV;
-    aRho[0]                 = aRho[0] + Interval(aMajor);
-    const Series aZ         = Enclose(aMinor - aRadiusMargin, aMinor + aRadiusMargin) * aSinV;
-    return std::hypot((aRho * anEX)[4].AbsMax(), (aRho * anEY)[4].AbsMax(), aZ[4].AbsMax());
+    const ContactSeries aWX     = aCoefficient(anA.X()) * aCosV + aCoefficient(aB.X()) * aSinV;
+    const ContactSeries aWY     = aCoefficient(anA.Y()) * aCosV + aCoefficient(aB.Y()) * aSinV;
+    const ContactSeries aD      = aCoefficient(aC) * aSinV;
+    ContactSeries       aH      = aWX * aWX + aWY * aWY;
+    ContactSeries       aG      = aH - aD * aD;
+    const auto          aHRange = ContactHarmonicRange(aW0, aWC, aWS, 2.0 * aLo, 2.0 * aHi);
+    const auto          aGRange = ContactHarmonicRange(aG0, aGC, aWS, 2.0 * aLo, 2.0 * aHi);
+    aH[0] = Enclose(aHRange.first - aSquareMargin, aHRange.second + aSquareMargin);
+    aG[0] = Enclose(aGRange.first - aSquareMargin, aGRange.second + aSquareMargin);
+    const ContactSeries aSignedGap = Interval(aRootSign) * SquareRoot(aG);
+    const ContactSeries anEX       = Divide(Interval(-1.0) * (aD * aWX) - aSignedGap * aWY, aH);
+    const ContactSeries anEY       = Divide(Interval(-1.0) * (aD * aWY) + aSignedGap * aWX, aH);
+    ContactSeries       aRho = Enclose(aMinor - aRadiusMargin, aMinor + aRadiusMargin) * aCosV;
+    aRho[0]                  = aRho[0] + Interval(aMajor);
+    const ContactSeries aZ   = Enclose(aMinor - aRadiusMargin, aMinor + aRadiusMargin) * aSinV;
+    return std::hypot((aRho * anEX)[anOrder].AbsMax(),
+                      (aRho * anEY)[anOrder].AbsMax(),
+                      aZ[anOrder].AbsMax());
   };
   const auto anErrorBound = [&](double theLo, double theHi) {
     const double aLo = aMeridianAt(theLo), aHi = aMeridianAt(theHi);
@@ -1245,9 +1454,15 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
     const std::array<double, 2> aDB{(std::abs(aC) + aMargin) * aSin,
                                     (std::abs(aC) + aMargin) * aCos};
     const std::array<double, 2> aRhoB{aMinor * aCos, aMinor * aSin};
-    constexpr int         aBinomial[5][5] = {{1}, {1, 1}, {1, 2, 1}, {1, 3, 3, 1}, {1, 4, 6, 4, 1}};
-    std::array<double, 5> anE{1.0}, aM{};
-    for (int aK = 1; aK <= 4; ++aK)
+    constexpr int               aBinomial[7][7] = {{1},
+                                                   {1, 1},
+                                                   {1, 2, 1},
+                                                   {1, 3, 3, 1},
+                                                   {1, 4, 6, 4, 1},
+                                                   {1, 5, 10, 10, 5, 1},
+                                                   {1, 6, 15, 20, 15, 6, 1}};
+    std::array<double, 7>       anE{1.0}, aM{};
+    for (int aK = 1; aK <= theDegree + 1; ++aK)
     {
       double aRadial  = 0.0;
       double aTangent = aDB[aK % 2];
@@ -1268,14 +1483,20 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
       }
     }
     const double aCoarseBound =
-      EasedContactHermiteBound(aSpan, theLo, theHi, aM[1], aM[2], aM[3], aM[4]);
+      theDegree == 5 ? EasedQuinticContactBound(aSpan, theLo, theHi, aM)
+                     : EasedContactHermiteBound(aSpan, theLo, theHi, aM[1], aM[2], aM[3], aM[4]);
     if (aCoarseBound <= 0.5 * theTolerance)
     {
       return aCoarseBound;
     }
     const double aH = theHi - theLo, aH2 = aH * aH;
-    const double aFactor = aH2 * aH2 / 16.0;
-    double       aBound  = std::min(aCoarseBound, aFactor * aTaylorCoefficientBound(theLo, theHi));
+    const double aFactor        = theDegree == 5 ? aH2 * aH2 * aH2 / 64.0 : aH2 * aH2 / 16.0;
+    const auto   aCoefficientAt = [&](double theFirst, double theLast) {
+      return theDegree == 5
+               ? aTaylorCoefficientBound(theFirst, theLast, std::integral_constant<int, 6>{})
+               : aTaylorCoefficientBound(theFirst, theLast, std::integral_constant<int, 4>{});
+    };
+    double aBound = std::min(aCoarseBound, aFactor * aCoefficientAt(theLo, theHi));
     // Subdivide the derivative enclosure only. The Hermite span and its
     // width remain unchanged, and these subcells do not introduce knots.
     for (int aCount : {2, 4})
@@ -1290,7 +1511,7 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
       {
         const double aSubLo    = theLo + aH * anIndex / aCount;
         const double aSubHi    = theLo + aH * (anIndex + 1) / aCount;
-        const double aSubBound = aFactor * aTaylorCoefficientBound(aSubLo, aSubHi);
+        const double aSubBound = aFactor * aCoefficientAt(aSubLo, aSubHi);
         if (!(aSubBound <= 0.5 * theTolerance))
         {
           isAccurate = false;
@@ -1314,7 +1535,8 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
                                     "Toroidal contact exceeded fitting capacity",
                                     "Non-finite toroidal contact fit bound",
                                     "Toroidal contact generator missed the fit tolerance",
-                                    true);
+                                    true,
+                                    theDegree);
 }
 
 //! Fit contact generators on trimmed analytic surfaces of revolution.
@@ -1324,9 +1546,14 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
   const TopoDS_Face&           theFace,
   const ContactVelocity&       theVelocity,
   double                       theTolerance,
-  int                          theMaxSamples = 257,
-  const Message_ProgressRange& theRange      = {})
+  int                          theMaxSamples      = 257,
+  const Message_ProgressRange& theRange           = {},
+  int                          theGeneratorDegree = 3)
 {
+  if (theGeneratorDegree != 3 && theGeneratorDegree != 5)
+  {
+    throw Standard_ConstructionError("Unsupported contact generator degree");
+  }
   if (!std::isfinite(theTolerance) || theTolerance <= 0.0)
   {
     throw Standard_ConstructionError("Invalid revolved contact fit tolerance");
@@ -1465,7 +1692,8 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
                                              aPointAt,
                                              theTolerance,
                                              theMaxSamples,
-                                             theRange);
+                                             theRange,
+                                             theGeneratorDegree);
         if (theRange.UserBreak())
         {
           return {};
@@ -1486,7 +1714,8 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
                                          aPointAt,
                                          theTolerance,
                                          theMaxSamples,
-                                         theRange);
+                                         theRange,
+                                         theGeneratorDegree);
         if (theRange.UserBreak())
         {
           return {};
@@ -1507,7 +1736,8 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
                                           aPointAt,
                                           theTolerance,
                                           theMaxSamples,
-                                          theRange);
+                                          theRange,
+                                          theGeneratorDegree);
         if (theRange.UserBreak())
         {
           return {};

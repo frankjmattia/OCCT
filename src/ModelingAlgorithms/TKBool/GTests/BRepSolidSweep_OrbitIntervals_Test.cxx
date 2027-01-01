@@ -4385,6 +4385,200 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RevolvedContactSatisfiesNormalVelocityOn
   }
 }
 
+// Compare both representations against the existing independent closed-form
+// contact root and its derivatives at identical off-knot parameters.
+template <class Expected>
+void CompareRegularContactDegrees(const TopoDS_Face&                     theFace,
+                                  const BRepSolidSweep::ContactVelocity& theVelocity,
+                                  const Expected&                        theExpected,
+                                  const char*                            theFamily)
+{
+  const BRepAdaptor_Surface aSupport(theFace);
+  const double aRadius = aSupport.GetType() == GeomAbs_Torus      ? aSupport.Torus().MajorRadius()
+                         : aSupport.GetType() == GeomAbs_Cylinder ? aSupport.Cylinder().Radius()
+                                                                  : aSupport.Cone().RefRadius();
+  const std::array<double, 6> aNormalStations =
+    aSupport.GetType() == GeomAbs_Torus      ? std::array<double, 6>{.001, .01, .2, .48, .75, .999}
+    : aSupport.GetType() == GeomAbs_Cylinder ? std::array<double, 6>{.001, .01, .2, .5, .9, .999}
+                                             : std::array<double, 6>{.001, .01, .2, .4, .75, .999};
+  for (double aTolerance : {1.e-4, 1.e-6})
+  {
+    const auto aCubic =
+      BRepSolidSweep::FitRevolvedGenerators(theFace, theVelocity, aTolerance, 513, {}, 3);
+    const auto aQuintic =
+      BRepSolidSweep::FitRevolvedGenerators(theFace, theVelocity, aTolerance, 513, {}, 5);
+    ASSERT_EQ(aCubic.size(), 2u);
+    ASSERT_EQ(aQuintic.size(), 2u);
+    for (double aSign : {-1., 1.})
+    {
+      gp_Pnt aStart;
+      gp_Vec aUnused;
+      theExpected(0., aSign, aStart, aUnused);
+      const auto aBranch = [&](const auto& theCurves) {
+        return theCurves[0]->StartPoint().Distance(aStart)
+                   < theCurves[1]->StartPoint().Distance(aStart)
+                 ? theCurves[0]
+                 : theCurves[1];
+      };
+      const auto aC = aBranch(aCubic), aD = aBranch(aQuintic);
+      ASSERT_EQ(aD->Degree(), 5);
+      ASSERT_EQ(aD->Continuity(), GeomAbs_C2);
+      EXPECT_EQ(aD->NbPoles(), 3 * aD->NbKnots());
+      EXPECT_LT(aD->NbPoles(), aC->NbPoles());
+      for (int aKnot = 1; aKnot <= aD->NbKnots(); ++aKnot)
+      {
+        const double aU    = aD->Knot(aKnot);
+        const int    aLast = aD->NbKnots();
+        EXPECT_EQ(aD->Multiplicity(aKnot), aKnot == 1 || aKnot == aLast ? 6 : 3);
+        gp_Pnt aReference;
+        gp_Vec anExpectedD1, anExpectedD2;
+        theExpected(aU, aSign, aReference, anExpectedD1, &anExpectedD2);
+        for (int aSpan : {std::max(1, aKnot - 1), std::min(aKnot, aLast - 1)})
+        {
+          gp_Pnt aPoint;
+          gp_Vec aD1, aD2;
+          aD->LocalD2(aU, aSpan, aSpan + 1, aPoint, aD1, aD2);
+          EXPECT_LE(aPoint.Distance(aReference), 1.e-10);
+          EXPECT_LE((aD1 - anExpectedD1).Magnitude(),
+                    1.e-8 * std::max(1., anExpectedD1.Magnitude()));
+          EXPECT_LE((aD2 - anExpectedD2).Magnitude(),
+                    1.e-6 * std::max(1., anExpectedD2.Magnitude()));
+        }
+      }
+      std::array<std::array<double, 7>, 2> anErrors{};
+      for (int aDegreeIndex = 0; aDegreeIndex < 2; ++aDegreeIndex)
+      {
+        const auto&   aCurve  = aDegreeIndex == 0 ? aC : aD;
+        auto&         anError = anErrors[aDegreeIndex];
+        constexpr int aCount  = 1021;
+        for (int aIndex = 0; aIndex < aCount; ++aIndex)
+        {
+          const double aU = (aIndex + .371) / aCount;
+          gp_Pnt       aPoint, anExpectedPoint;
+          gp_Vec       aD1, aD2, anExpectedD1, anExpectedD2;
+          theExpected(aU, aSign, anExpectedPoint, anExpectedD1, &anExpectedD2);
+          aCurve->D2(aU, aPoint, aD1, aD2);
+          const double aPosition = aPoint.Distance(anExpectedPoint);
+          ASSERT_TRUE(std::isfinite(aPosition));
+          anError[0] = std::max(anError[0], aPosition);
+          anError[1] += aPosition * aPosition;
+          if (aU > .005 && aU < .995)
+          {
+            const double aTangentError = aD1.Angle(anExpectedD1);
+            const double aD2Error      = (aD2 - anExpectedD2).Magnitude();
+            ASSERT_TRUE(std::isfinite(aTangentError));
+            ASSERT_TRUE(std::isfinite(aD2Error));
+            anError[2]              = std::max(anError[2], aTangentError);
+            anError[3]              = std::max(anError[3], aD2Error);
+            const double aCurvature = aD1.Crossed(aD2).Magnitude() / std::pow(aD1.Magnitude(), 3);
+            const double anExpectedCurvature = anExpectedD1.Crossed(anExpectedD2).Magnitude()
+                                               / std::pow(anExpectedD1.Magnitude(), 3);
+            ASSERT_TRUE(std::isfinite(aCurvature));
+            ASSERT_TRUE(std::isfinite(anExpectedCurvature));
+            anError[4] = std::max(anError[4], std::abs(aCurvature - anExpectedCurvature));
+          }
+          const gp_Vec aNormal        = anExpectedD1.Crossed(theVelocity.At(anExpectedPoint));
+          const gp_Vec anActualNormal = aD1.Crossed(theVelocity.At(aPoint));
+          if (aNormal.Magnitude() > 1.e-10)
+          {
+            ASSERT_GT(anActualNormal.Magnitude(), 1.e-10);
+            const double aNormalError = aNormal.Angle(anActualNormal);
+            ASSERT_TRUE(std::isfinite(aNormalError));
+            anError[5] = std::max(anError[5], aNormalError);
+          }
+        }
+        anError[1] = std::sqrt(anError[1] / aCount);
+        EXPECT_LE(anError[0], aTolerance);
+        const gp_Ax1 anAxis(theVelocity.Origin, gp_Dir(theVelocity.Angular));
+        const double aRise = theVelocity.Linear.Dot(gp_Vec(anAxis.Direction()));
+        const auto   aRibbon =
+          BRepSolidSweep::FitScrewContactRibbon(aCurve, anAxis, aRise, .35, aTolerance);
+        ASSERT_FALSE(aRibbon.IsNull());
+        EXPECT_TRUE(BRepCheck_Analyzer(BRepBuilderAPI_MakeFace(aRibbon, 1.e-7).Face()).IsValid());
+        for (double aU : aNormalStations)
+        {
+          gp_Pnt aReference;
+          gp_Vec anExpectedD1;
+          theExpected(aU, aSign, aReference, anExpectedD1);
+          const gp_Vec aReferenceNormal = anExpectedD1.Crossed(theVelocity.At(aReference));
+          for (double anAngle : {.0, .175, .35})
+          {
+            gp_Pnt aPoint;
+            gp_Vec aDU, aDV;
+            aRibbon->D1(aU, anAngle, aPoint, aDU, aDV);
+            ASSERT_GT(aDU.Crossed(aDV).Magnitude(), gp::Resolution());
+            ASSERT_GT(aReferenceNormal.Magnitude(), gp::Resolution());
+            const double aNormalError =
+              aDU.Crossed(aDV).Angle(aReferenceNormal.Rotated(anAxis, anAngle));
+            ASSERT_TRUE(std::isfinite(aNormalError));
+            anError[6] = std::max(anError[6], aNormalError);
+          }
+        }
+        EXPECT_LE(anError[6], 10.0 * std::sqrt(aTolerance / aRadius));
+        std::cout << theFamily << " degree=" << aCurve->Degree() << " tolerance=" << aTolerance
+                  << " sign=" << aSign << " knots=" << aCurve->NbKnots()
+                  << " poles=" << aCurve->NbPoles() << " pos=" << anError[0]
+                  << " rms=" << anError[1] << " tangent=" << anError[2] << " D2=" << anError[3]
+                  << " curvature=" << anError[4] << " normal=" << anError[5]
+                  << " ribbonNormal=" << anError[6] << std::endl;
+      }
+      // The quintic representation is expected to improve derivative fidelity.
+      EXPECT_LT(anErrors[1][2], anErrors[0][2]);
+      EXPECT_LT(anErrors[1][3], anErrors[0][3]);
+      EXPECT_LT(anErrors[1][4], anErrors[0][4]);
+      EXPECT_LT(anErrors[1][5], anErrors[0][5]);
+      if (BRepAdaptor_Surface(theFace).GetType() == GeomAbs_Cylinder && aTolerance == 1.e-6
+          && aSign == 1.)
+      {
+        const TopoDS_Edge         anEdge = BRepBuilderAPI_MakeEdge(aD, .13, .89).Edge();
+        const BRepAdaptor_Surface aFullSurface(theFace);
+        const TopoDS_Face         aSkin = BRepBuilderAPI_MakeFace(aFullSurface.Cylinder(),
+                                                                  0.,
+                                                                  1.6,
+                                                                  aFullSurface.FirstVParameter(),
+                                                                  aFullSurface.LastVParameter())
+                                            .Face();
+        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge, aSkin, 2.e-5));
+        double     aFirst, aLast;
+        const auto aPCurve = BRep_Tool::CurveOnSurface(anEdge, aSkin, aFirst, aLast);
+        ASSERT_FALSE(aPCurve.IsNull());
+        const BRepAdaptor_Surface aSurface(aSkin);
+        for (int aSample = 0; aSample < 257; ++aSample)
+        {
+          const double   aU  = aFirst + (aLast - aFirst) * (aSample + .371) / 257.;
+          const gp_Pnt2d aUV = aPCurve->Value(aU);
+          EXPECT_LE(aD->Value(aU).Distance(aSurface.Value(aUV.X(), aUV.Y())), 2.e-5);
+        }
+      }
+    }
+  }
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, QuinticBoundaryBoundsInteriorSecondDerivative)
+{
+  NCollection_Array1<gp_Pnt> aPoles(1, 6);
+  for (int aPole = 1; aPole <= 6; ++aPole)
+  {
+    aPoles(aPole) = gp_Pnt(.2 * aPole, std::max(0, aPole - 3), 0.);
+  }
+  const occ::handle<Geom_BezierCurve> anArc = new Geom_BezierCurve(aPoles);
+  gp_Pnt                              aPoint;
+  gp_Vec                              aD1, aD2;
+  anArc->D2(0., aPoint, aD1, aD2);
+  const double aFirst = aD2.Magnitude();
+  anArc->D2(1., aPoint, aD1, aD2);
+  const double aLast  = aD2.Magnitude();
+  const double aBound = BRepSolidSweep::TorusPlaneTrim::BezierSecondDerivativeBound(anArc, 1.);
+  double       aMax   = 0.;
+  for (int aSample = 0; aSample <= 100; ++aSample)
+  {
+    anArc->D2(aSample / 100., aPoint, aD1, aD2);
+    aMax = std::max(aMax, aD2.Magnitude());
+  }
+  EXPECT_GT(aMax, std::max(aFirst, aLast));
+  EXPECT_LE(aMax, aBound);
+}
+
 TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingTorusRefinesLocalizedContactCurvature)
 {
   constexpr double  aMajor = 3.0, aMinor = 0.5, aRise = 0.4;
@@ -4396,7 +4590,11 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingTorusRefinesLocalizedContactCurv
   const double aFirst = aSurface.FirstVParameter(), aSpan = aSurface.LastVParameter() - aFirst;
   const gp_Ax1 anAxis(gp_Pnt(0.0, 0.5, 0.2), gp::DX());
   const auto   aVelocity  = BRepSolidSweep::ContactVelocity::Screw(anAxis, aRise);
-  const auto   anExpected = [&](double theU, double theSign, gp_Pnt& thePoint, gp_Vec& theTangent) {
+  const auto   anExpected = [&](double  theU,
+                                double  theSign,
+                                gp_Pnt& thePoint,
+                                gp_Vec& theTangent,
+                                gp_Vec* theAcceleration = nullptr) {
     const double   aV   = aFirst + aSpan * (1.0 - std::cos(aPi * theU)) / 2.0;
     const double   aDV  = aSpan * aPi * std::sin(aPi * theU) / 2.0;
     const double   aCos = std::cos(aV), aSin = std::sin(aV);
@@ -4414,7 +4612,21 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingTorusRefinesLocalizedContactCurv
     theTangent.SetCoord(aDV * (aRhoV * anE.X() + aRho * anEV.X()),
                         aDV * (aRhoV * anE.Y() + aRho * anEV.Y()),
                         aDV * aMinor * aCos);
+    if (theAcceleration != nullptr)
+    {
+      const double   aDDV   = aSpan * aPi * aPi * std::cos(aPi * theU) / 2.;
+      const double   aLVV   = 2. * (aWV.SquareMagnitude() - aL);
+      const double   aGapVV = (aLVV / 2. - aDVSpeed * aDVSpeed + aD * aD - aGapV * aGapV) / aGap;
+      const gp_Vec2d anEVV =
+        (2. * aD * aW - 2. * aDVSpeed * aWV + theSign * ((aGapVV - aGap) * aJW + 2. * aGapV * aJWV)
+         - aLVV * anE - 2. * aLV * anEV)
+        / aL;
+      const gp_Vec2d anXY = aDDV * (aRhoV * anE + aRho * anEV)
+                            + aDV * aDV * (-aMinor * aCos * anE + 2. * aRhoV * anEV + aRho * anEVV);
+      theAcceleration->SetCoord(anXY.X(), anXY.Y(), aMinor * (aDDV * aCos - aDV * aDV * aSin));
+    }
   };
+  CompareRegularContactDegrees(aFace, aVelocity, anExpected, "Torus");
   int    aPreviousKnots = 0;
   double aPreviousError = std::numeric_limits<double>::infinity();
   for (double aTolerance : {1.0e-4, 1.0e-6})
@@ -4785,7 +4997,11 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingCylinderRefinesLocalizedContactC
   const double      aPi = std::acos(-1.0);
   const TopoDS_Face aFace =
     BRepBuilderAPI_MakeFace(gp_Cylinder(gp_Ax3(), aRadius), 0.0, 2.0 * aPi, aFirst, aLast).Face();
-  const auto anExpected = [&](double theT, double theSign, gp_Pnt& thePoint, gp_Vec& theTangent) {
+  const auto anExpected = [&](double  theT,
+                              double  theSign,
+                              gp_Pnt& thePoint,
+                              gp_Vec& theTangent,
+                              gp_Vec* theAcceleration = nullptr) {
     const double aV  = aFirst + (aLast - aFirst) * (1.0 - std::cos(aPi * theT)) / 2.0;
     const double aD  = std::hypot(aV, aRise);
     const double aDV = (aLast - aFirst) * aPi * std::sin(aPi * theT) / 2.0;
@@ -4793,7 +5009,21 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingCylinderRefinesLocalizedContactC
     theTangent.SetCoord(theSign * aRadius * aRise * aRise * aDV / (aD * aD * aD),
                         -theSign * aRadius * aRise * aV * aDV / (aD * aD * aD),
                         aDV);
+    if (theAcceleration != nullptr)
+    {
+      const double aDDV = (aLast - aFirst) * aPi * aPi * std::cos(aPi * theT) / 2.;
+      const double aD3 = aD * aD * aD, aD5 = aD3 * aD * aD;
+      theAcceleration->SetCoord(theSign * aRadius * aRise * aRise
+                                  * (aDDV / aD3 - 3. * aV * aDV * aDV / aD5),
+                                -theSign * aRadius * aRise
+                                  * (aV * aDDV / aD3 + aDV * aDV * (1. / aD3 - 3. * aV * aV / aD5)),
+                                aDDV);
+    }
   };
+  CompareRegularContactDegrees(aFace,
+                               BRepSolidSweep::ContactVelocity::Screw(gp::OX(), aRise),
+                               anExpected,
+                               "Cylinder");
   int    aPreviousKnots = 0;
   double aPreviousError = std::numeric_limits<double>::infinity();
   for (double aTolerance : {1.0e-4, 1.0e-6})
@@ -4907,6 +5137,15 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingCylinderRefinesLocalizedContactC
                                           2),
     Standard_ConstructionError);
 
+  EXPECT_THROW(
+    BRepSolidSweep::FitRevolvedGenerators(aFace,
+                                          BRepSolidSweep::ContactVelocity::Screw(gp::OX(), aRise),
+                                          1.e-6,
+                                          2,
+                                          {},
+                                          5),
+    Standard_ConstructionError);
+
   class CancelAtEvaluation : public Message_ProgressIndicator
   {
   public:
@@ -4921,29 +5160,33 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingCylinderRefinesLocalizedContactC
     bool myCancelled = false;
   };
 
-  const occ::handle<CancelAtEvaluation> aCancellation = new CancelAtEvaluation;
-  int                                   anEvaluations = 0;
-  const auto                            aPointAt      = [&](double theT) {
-    if (++anEvaluations == 5)
-    {
-      aCancellation->Cancel();
-    }
-    gp_Pnt aPoint;
-    gp_Vec aTangent;
-    anExpected(theT, 1.0, aPoint, aTangent);
-    return aPoint;
-  };
-  EXPECT_TRUE(BRepSolidSweep::FitRegularCylinderGenerator(
-                gp_Cylinder(gp_Ax3(), aRadius),
-                BRepSolidSweep::ContactVelocity::Screw(gp::OX(), aRise),
-                aFirst,
-                aLast,
-                aPointAt,
-                1.0e-6,
-                513,
-                aCancellation->Start())
-                .IsNull());
-  EXPECT_EQ(anEvaluations, 5);
+  for (int aDegree : {3, 5})
+  {
+    const occ::handle<CancelAtEvaluation> aCancellation = new CancelAtEvaluation;
+    int                                   anEvaluations = 0;
+    const auto                            aPointAt      = [&](double theT) {
+      if (++anEvaluations == 5)
+      {
+        aCancellation->Cancel();
+      }
+      gp_Pnt aPoint;
+      gp_Vec aTangent;
+      anExpected(theT, 1.0, aPoint, aTangent);
+      return aPoint;
+    };
+    EXPECT_TRUE(BRepSolidSweep::FitRegularCylinderGenerator(
+                  gp_Cylinder(gp_Ax3(), aRadius),
+                  BRepSolidSweep::ContactVelocity::Screw(gp::OX(), aRise),
+                  aFirst,
+                  aLast,
+                  aPointAt,
+                  1.0e-6,
+                  513,
+                  aCancellation->Start(),
+                  aDegree)
+                  .IsNull());
+    EXPECT_EQ(anEvaluations, 5);
+  }
 }
 
 TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingConeRefinesLocalizedContactCurvature)
@@ -4952,9 +5195,13 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingConeRefinesLocalizedContactCurva
   const double      aPi = std::acos(-1.0), aCos = std::sqrt(1.0 - aSlope * aSlope);
   const gp_Ax1      anAxis(gp::Origin(), gp_Dir(1.0, 0.0, 0.5));
   const gp_Cone     aCone(gp_Ax3(), std::asin(aSlope), aRadius);
-  const TopoDS_Face aFace     = BRepBuilderAPI_MakeFace(aCone, 0.0, 2.0 * aPi, 0.0, aLast).Face();
-  const auto        aVelocity = BRepSolidSweep::ContactVelocity::Screw(anAxis, aRise);
-  const auto anExpected = [&](double theT, double theSign, gp_Pnt& thePoint, gp_Vec& theTangent) {
+  const TopoDS_Face aFace      = BRepBuilderAPI_MakeFace(aCone, 0.0, 2.0 * aPi, 0.0, aLast).Face();
+  const auto        aVelocity  = BRepSolidSweep::ContactVelocity::Screw(anAxis, aRise);
+  const auto        anExpected = [&](double  theT,
+                                     double  theSign,
+                                     gp_Pnt& thePoint,
+                                     gp_Vec& theTangent,
+                                     gp_Vec* theAcceleration = nullptr) {
     const double   aV       = aLast * (1.0 - std::cos(aPi * theT)) / 2.0;
     const double   aDV      = aLast * aPi * std::sin(aPi * theT) / 2.0;
     const double   anOmegaX = anAxis.Direction().X();
@@ -4970,7 +5217,19 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingConeRefinesLocalizedContactCurva
     theTangent.SetCoord(aDV * (aSlope * anE.X() + aRho * anEV.X()),
                         aDV * (aSlope * anE.Y() + aRho * anEV.Y()),
                         aDV * aCos);
+    if (theAcceleration != nullptr)
+    {
+      const double   aDDV   = aLast * aPi * aPi * std::cos(aPi * theT) / 2.;
+      const double   aLVV   = 2. * aWV.SquareMagnitude();
+      const double   aGapVV = (aLVV / 2. - aGapV * aGapV) / aGap;
+      const gp_Vec2d anEVV =
+        (theSign * (aGapVV * aJW + 2. * aGapV * aJWV) - aLVV * anE - 2. * aLV * anEV) / aL;
+      const gp_Vec2d anXY =
+        aDDV * (aSlope * anE + aRho * anEV) + aDV * aDV * (2. * aSlope * anEV + aRho * anEVV);
+      theAcceleration->SetCoord(anXY.X(), anXY.Y(), aCos * aDDV);
+    }
   };
+  CompareRegularContactDegrees(aFace, aVelocity, anExpected, "Cone");
   int    aPreviousKnots = 0;
   double aPreviousError = std::numeric_limits<double>::infinity();
   for (double aTolerance : {1.0e-4, 1.0e-6})

@@ -483,10 +483,11 @@ inline std::vector<double> RevolvedTrimContactStations(const TopoDS_Face&       
 //! Contact birth and exit events are bracketed in the meridian parameter.
 //! Surface fitting is checked between knots against the analytic roots.
 inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
-  const TopoDS_Face&     theFace,
-  const ContactVelocity& theVelocity,
-  double                 theTolerance,
-  int                    theMaxSamples = 257)
+  const TopoDS_Face&           theFace,
+  const ContactVelocity&       theVelocity,
+  double                       theTolerance,
+  int                          theMaxSamples = 257,
+  const Message_ProgressRange& theRange      = {})
 {
   if (!std::isfinite(theTolerance) || theTolerance <= 0.0)
   {
@@ -512,6 +513,10 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
   std::vector<occ::handle<Geom_BSplineCurve>> aGenerators;
   for (int aBranch = 0; aBranch < 2; ++aBranch)
   {
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
     const auto aRoot = [&](double theV) {
       return RevolvedContactRoots(theFace, theVelocity, theV)[aBranch];
     };
@@ -551,6 +556,10 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
 
     for (std::size_t anIndex = 1; anIndex < aLimits.size(); ++anIndex)
     {
+      if (theRange.UserBreak())
+      {
+        return {};
+      }
       const double anA = aLimits[anIndex - 1], aB = aLimits[anIndex];
       if (aB - anA <= Precision::PConfusion() || !aRoot(0.5 * (anA + aB)))
       {
@@ -610,6 +619,10 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
       occ::handle<Geom_BSplineCurve> aCurve;
       for (int aCount = 17; aCount <= theMaxSamples; aCount = 2 * aCount - 1)
       {
+        if (theRange.UserBreak())
+        {
+          return {};
+        }
         const auto aPoints =
           occ::handle<NCollection_HArray1<gp_Pnt>>(new NCollection_HArray1<gp_Pnt>(1, aCount));
         const auto aParameters =
@@ -650,6 +663,10 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
         }
         while (aKnots.size() <= static_cast<size_t>(theMaxSamples))
         {
+          if (theRange.UserBreak())
+          {
+            return {};
+          }
           const int  aCount = static_cast<int>(aKnots.size());
           const auto aPoints =
             occ::handle<NCollection_HArray1<gp_Pnt>>(new NCollection_HArray1<gp_Pnt>(1, aCount));
@@ -856,8 +873,13 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
   const gp_Ax1&                  theAxis,
   double                         theRise,
   double                         theAngle,
-  double                         theTolerance)
+  double                         theTolerance,
+  const Message_ProgressRange&   theRange = {})
 {
+  if (theRange.UserBreak())
+  {
+    return {};
+  }
   if (theGenerator.IsNull() || !std::isfinite(theRise) || !std::isfinite(theAngle)
       || theAngle <= Precision::Angular() || !std::isfinite(theTolerance) || theTolerance <= 0.0)
   {
@@ -873,6 +895,10 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
   double       aRadius = 0.0;
   for (int anIndex = 1; anIndex <= aGenerator->NbPoles(); ++anIndex)
   {
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
     const gp_Vec aDisplacement(theAxis.Location(), aGenerator->Pole(anIndex));
     aRadius = std::max(aRadius, anOmega.Crossed(aDisplacement).Magnitude());
   }
@@ -901,6 +927,10 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
   NCollection_Array2<double> aWeights(1, aGenerator->NbPoles(), 1, 3 * aCount + 1);
   for (int anIndex = 1; anIndex <= aGenerator->NbPoles(); ++anIndex)
   {
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
     const gp_Pnt aPole     = aGenerator->Pole(anIndex);
     gp_Pnt       aPrevious = aPole;
     const auto   aVelocity = [&](const gp_Pnt& thePoint) {

@@ -12,6 +12,8 @@
 // Alternatively, this file may be used under the terms of Open CASCADE
 // commercial license or contractual agreement.
 
+#include "../BRepSolidSweep/BRepSolidSweep_FiniteTopology.hxx"
+#include "../BRepSolidSweep/BRepSolidSweep_RoundedSector.hxx"
 #include "../BRepSolidSweep/BRepSolidSweep_MovingRibbons.hxx"
 #include "../BRepSolidSweep/BRepSolidSweep_OrbitIntervals.hxx"
 #include "../BRepSolidSweep/BRepSolidSweep_RevolvingMotion.hxx"
@@ -29,6 +31,7 @@
 #include <GProp_GProps.hxx>
 #include <BRepLib.hxx>
 #include <BRepAlgoAPI_Check.hxx>
+#include <BRepOffsetAPI_MakeSolidSweep.hxx>
 #include <BRep_Builder.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <Geom2d_Line.hxx>
@@ -80,6 +83,8 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+
+namespace FiniteTopology = BRepSolidSweep::FiniteTopology;
 
 TEST(BRepSolidSweep_OrbitIntervalsTest, OverlapRetainsExteriorSources)
 {
@@ -159,7 +164,66 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, StrictInteriorExcludesStationaryBoundary
   EXPECT_DOUBLE_EQ(anInterior[0].Last, 1.0);
 }
 
-TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
+TEST(BRepSolidSweep_OrbitIntervalsTest, RoundedSectorReadsSharedTopology)
+{
+  const double aPi          = std::acos(-1.0);
+  const double aFrontRadius = 2.0, aBackRadius = 2.5;
+  const double aLength = 0.9, aBackFillet = 0.05, aFrontFillet = 0.08;
+  const auto   aRim = [](double theX, double theRadius, double theFillet, double theV) {
+    return gp_Pnt(theX + theFillet * std::cos(theV), theRadius + theFillet * std::sin(theV), 0.0);
+  };
+  // Solve the common external tangent of the two fillet circles in the profile.
+  const double            aDX = aLength - aFrontFillet - aBackFillet;
+  const double            aDR = aFrontRadius - aBackRadius;
+  const double            aV  = std::atan2(aDR, aDX) + aPi / 2.0
+                                + std::asin((aFrontFillet - aBackFillet) / std::hypot(aDX, aDR));
+  const gp_Pnt            aBackCap(0.0, aBackRadius, 0.0);
+  const gp_Pnt            aFrontCap(aLength, aFrontRadius, 0.0);
+  const gp_Pnt            aBackJoin  = aRim(aBackFillet, aBackRadius, aBackFillet, aV);
+  const gp_Pnt            aFrontJoin = aRim(aLength - aFrontFillet, aFrontRadius, aFrontFillet, aV);
+  BRepBuilderAPI_MakeWire aWire;
+  aWire.Add(BRepBuilderAPI_MakeEdge(gp::Origin(), aBackCap).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(
+              GC_MakeArcOfCircle(aBackCap,
+                                 aRim(aBackFillet, aBackRadius, aBackFillet, 0.5 * (aPi + aV)),
+                                 aBackJoin)
+                .Value())
+              .Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(aBackJoin, aFrontJoin).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(
+              GC_MakeArcOfCircle(aFrontJoin,
+                                 aRim(aLength - aFrontFillet, aFrontRadius, aFrontFillet, 0.5 * aV),
+                                 aFrontCap)
+                .Value())
+              .Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(aFrontCap, gp_Pnt(aLength, 0.0, 0.0)).Edge());
+  aWire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(aLength, 0.0, 0.0), gp::Origin()).Edge());
+  ASSERT_TRUE(aWire.IsDone());
+  BRepPrimAPI_MakeRevol aSector(BRepBuilderAPI_MakeFace(aWire.Wire(), true).Face(),
+                                gp_Ax1(gp::Origin(), gp::DX()),
+                                0.8,
+                                true);
+  ASSERT_TRUE(aSector.IsDone());
+  gp_Trsf aPlacement;
+  aPlacement.SetRotation(gp_Ax1(gp::Origin(), gp_Dir(1., 2., 3.)), 0.6);
+  aPlacement.SetTranslationPart(gp_Vec(1.0, -4.0, 2.0));
+  const TopoDS_Shape aPlaced = BRepBuilderAPI_Transform(aSector.Shape(), aPlacement, true).Shape();
+  TopExp_Explorer    anIt(aPlaced, TopAbs_SOLID);
+  ASSERT_TRUE(anIt.More());
+  const auto aDescriptor = BRepSolidSweep::ReadRoundedSector(TopoDS::Solid(anIt.Current()));
+  EXPECT_NEAR(aDescriptor.Front.Radius, aFrontRadius, Precision::Confusion());
+  EXPECT_NEAR(aDescriptor.Back.Radius, aBackRadius, Precision::Confusion());
+  EXPECT_LT(aDescriptor.Back.Center.Distance(gp::Origin().Transformed(aPlacement)),
+            Precision::Confusion());
+  EXPECT_LT(aDescriptor.Front.Center.Distance(gp_Pnt(aLength, 0., 0.).Transformed(aPlacement)),
+            Precision::Confusion());
+  EXPECT_THROW(BRepSolidSweep::ReadRoundedSector(BRepPrimAPI_MakeBox(1., 2., 3.).Solid()),
+               Standard_ConstructionError);
+}
+
+namespace
+{
+TopoDS_Solid makeObliqueRoundedSector(gp_Trsf& thePlacement)
 {
   // Rounded frustum sector and exact screw placement of a folded planar cap.
   const double aPi    = std::acos(-1.0);
@@ -187,19 +251,25 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       .Edge());
   aWire.Add(BRepBuilderAPI_MakeEdge(aFrontPlane, gp_Pnt(0.5, 0.0, 0.0)).Edge());
   aWire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0.5, 0.0, 0.0), gp::Origin()).Edge());
-  ASSERT_TRUE(aWire.IsDone());
+  if (!(aWire.IsDone()))
+  {
+    throw Standard_ConstructionError("Could not construct oblique rounded sector fixture");
+  }
   BRepPrimAPI_MakeRevol aSector(BRepBuilderAPI_MakeFace(aWire.Wire(), true).Face(),
                                 gp_Ax1(gp::Origin(), gp::DX()),
                                 0.5560373448622036,
                                 true);
-  ASSERT_TRUE(aSector.IsDone());
+  if (!(aSector.IsDone()))
+  {
+    throw Standard_ConstructionError("Could not construct oblique rounded sector fixture");
+  }
   gp_Trsf aStart;
   aStart.SetRotation(gp_Ax1(gp::Origin(), gp::DX()), 0.07652811280175946);
   const gp_Pnt aBase(-0.60255619697036633, 2.0356984177067137, -2.0895493800196627);
   const gp_Dir aSpindle(-0.51503807491005427, 0.42238133763397023, 0.74587518192488711);
   const gp_Dir aRadial(0.0, -0.87016289738763375, 0.49276417484427426);
-  const gp_Dir aThird = aSpindle.Crossed(aRadial);
-  gp_Trsf      aPlacement;
+  const gp_Dir aThird     = aSpindle.Crossed(aRadial);
+  gp_Trsf&     aPlacement = thePlacement;
   aPlacement.SetValues(aSpindle.X(),
                        aRadial.X(),
                        aThird.X(),
@@ -215,9 +285,317 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
   const TopoDS_Shape aPlaced =
     BRepBuilderAPI_Transform(aSector.Shape(), aPlacement * aStart, true).Shape();
   TopExp_Explorer anIt(aPlaced, TopAbs_SOLID);
-  ASSERT_TRUE(anIt.More());
+  if (!(anIt.More()))
+  {
+    throw Standard_ConstructionError("Could not construct oblique rounded sector fixture");
+  }
   const TopoDS_Solid aSource = TopoDS::Solid(anIt.Current());
-  ASSERT_TRUE(BRepCheck_Analyzer(aSource).IsValid());
+  if (!(BRepCheck_Analyzer(aSource).IsValid()))
+  {
+    throw Standard_ConstructionError("Could not construct oblique rounded sector fixture");
+  }
+  return aSource;
+}
+} // namespace
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, RoundedSectorFindsFrontEvents)
+{
+  gp_Trsf            aPlacement;
+  const TopoDS_Solid aSource = makeObliqueRoundedSector(aPlacement);
+  const auto         aSector = BRepSolidSweep::ReadRoundedSector(aSource);
+  const gp_Ax1       anAxis(gp::Origin(), gp::DX());
+  const double       anAngle = 3.1869734859267345;
+  const double       aRise   = 1.38 / anAngle;
+  const auto         aChords =
+    BRepSolidSweep::PlanarContact(aSector.FrontCap,
+                                  BRepSolidSweep::ContactVelocity::Screw(anAxis, aRise));
+  ASSERT_EQ(aChords.size(), 1u);
+  const BRepAdaptor_Curve aCurve(aChords.front());
+  const gp_Pnt            aFirst  = aCurve.Value(aCurve.FirstParameter());
+  const gp_Pnt            aLast   = aCurve.Value(aCurve.LastParameter());
+  const double            aRimLag = BRepSolidSweep::FindRoundedSectorFrontRim(aSector,
+                                                                              aFirst,
+                                                                              aLast,
+                                                                              anAxis,
+                                                                              aRise,
+                                                                              anAngle,
+                                                                              1.e-7);
+  EXPECT_NEAR(aRimLag, 0.4850390072217181, 1.e-8);
+  EXPECT_NEAR(BRepSolidSweep::FindRoundedSectorFrontRim(aSector,
+                                                        aFirst,
+                                                        aLast,
+                                                        anAxis,
+                                                        aRise,
+                                                        2.0 * aRimLag,
+                                                        1.e-7),
+              aRimLag,
+              1.e-8);
+  const auto aTangency = BRepSolidSweep::FindRoundedSectorFrontTangency(aSource,
+                                                                        aSector,
+                                                                        aFirst,
+                                                                        aLast,
+                                                                        anAxis,
+                                                                        aRise,
+                                                                        aRimLag,
+                                                                        anAngle,
+                                                                        1.e-7);
+  ASSERT_TRUE(aTangency.has_value());
+  EXPECT_NEAR(aTangency->Lag, 0.4865546306, 1.e-7);
+  EXPECT_NEAR(aTangency->Root.TemporalDerivative, 0., 1.e-6);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, RoundedSectorFindsBackPlaneEvents)
+{
+  gp_Trsf            aPlacement;
+  const TopoDS_Solid aSource = makeObliqueRoundedSector(aPlacement);
+  const auto         aSector = BRepSolidSweep::ReadRoundedSector(aSource);
+  const gp_Ax1       anAxis(gp::Origin(), gp::DX());
+  const double       anAngle   = 3.1869734859267345;
+  const double       aRise     = 1.38 / anAngle;
+  const auto         aVelocity = BRepSolidSweep::ContactVelocity::Screw(anAxis, aRise);
+  const gp_Torus     aTorus    = BRepAdaptor_Surface(aSector.BackTorus).Torus();
+  const auto&        aDomain   = aSector.BackDomain;
+  const double       aLowV     = BRepSolidSweep::RoundedSectorTorusSideContact(aSector.BackTorus,
+                                                                               aDomain,
+                                                                               aVelocity,
+                                                                               aDomain.U0);
+  const double       aHighV    = BRepSolidSweep::RoundedSectorTorusSideContact(aSector.BackTorus,
+                                                                               aDomain,
+                                                                               aVelocity,
+                                                                               aDomain.U1);
+  EXPECT_NEAR(aLowV - aDomain.V0, 0.518450222184, 1.e-8);
+  EXPECT_NEAR(aHighV - aDomain.V0, 0.250230135699, 1.e-8);
+  const gp_Circ aLowCircle =
+    ElSLib::TorusUIso(aTorus.Position(), aTorus.MajorRadius(), aTorus.MinorRadius(), aDomain.U0);
+  const gp_Circ aHighCircle =
+    ElSLib::TorusUIso(aTorus.Position(), aTorus.MajorRadius(), aTorus.MinorRadius(), aDomain.U1);
+  const BRepSolidSweep::SharpPlaneTrim::CircleGenerator aLowArc(aLowCircle, aDomain.V0, aLowV),
+    aHighArc(aHighCircle, aDomain.V0, aHighV);
+  BRepSolidSweep::OrbitIntersector anOracle(aSource, 1.e-7);
+  const auto   aLowVisit  = BRepSolidSweep::RoundedSectorArcVisit(anOracle,
+                                                                  aSector.BackCap,
+                                                                  aLowArc,
+                                                                  aDomain.V0,
+                                                                  aLowV,
+                                                                  anAxis,
+                                                                  aRise,
+                                                                  anAngle,
+                                                                  1.e-7,
+                                                                  true);
+  const auto   aHighVisit = BRepSolidSweep::RoundedSectorArcVisit(anOracle,
+                                                                  aSector.BackCap,
+                                                                  aHighArc,
+                                                                  aDomain.V0,
+                                                                  aHighV,
+                                                                  anAxis,
+                                                                  aRise,
+                                                                  anAngle,
+                                                                  1.e-7,
+                                                                  false);
+  const gp_Pln aPlane     = BRepAdaptor_Surface(aSector.BackCap).Plane();
+  const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch aLow(aLowArc,
+                                                                 aPlane,
+                                                                 anAxis,
+                                                                 aRise,
+                                                                 aLowVisit.First,
+                                                                 aLowVisit.Last);
+  const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch aHigh(aHighArc,
+                                                                  aPlane,
+                                                                  anAxis,
+                                                                  aRise,
+                                                                  aHighVisit.First,
+                                                                  aHighVisit.Last);
+  EXPECT_NEAR(aLow.Root(aDomain.V0), 1.31907811665, 1.e-8);
+  EXPECT_NEAR(aLow.Root(aLowV), 1.32368603528, 1.e-8);
+  EXPECT_NEAR(aHigh.Root(aDomain.V0), -1.89411110451, 1.e-8);
+  EXPECT_NEAR(aHigh.Root(aHighV), -1.89285108317, 1.e-8);
+  const BRepSolidSweep::SharpPlaneTrim::BackTorusGenerator aHighGenerator(aTorus,
+                                                                          anAxis,
+                                                                          aRise,
+                                                                          true);
+  const auto aRimVisit = BRepSolidSweep::RoundedSectorPlaneVisit(
+    anOracle,
+    aSector.BackCap,
+    BRepSolidSweep::TorusPlaneTrim::Point(
+      aHighGenerator.Evaluate(BRepSolidSweep::TorusPlaneTrim::Jet(0.))),
+    anAxis,
+    aRise,
+    anAngle,
+    1.e-7,
+    false);
+  const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch aRim(aHighGenerator,
+                                                                 aPlane,
+                                                                 anAxis,
+                                                                 aRise,
+                                                                 aRimVisit.First,
+                                                                 aRimVisit.Last);
+  EXPECT_NEAR(aRim.Root(0.), -0.02851085069, 1.e-8);
+  const BRepSolidSweep::SharpPlaneTrim::BackTorusGenerator aLowGenerator(aTorus,
+                                                                         anAxis,
+                                                                         aRise,
+                                                                         false);
+  const double aLowD = aLowV - aDomain.V0, aConeD = aDomain.V1 - aDomain.V0;
+  const double aPad = 4.0 * Precision::Confusion() / aTorus.MinorRadius();
+  const BRepSolidSweep::SharpPlaneTrim::LagPlaneBranch
+               aLowBranch(aLowGenerator, aPlane, anAxis, aRise, aLowD - aPad, aConeD, false);
+  const gp_Pln aSidePlane    = BRepAdaptor_Surface(aSector.HighSide).Plane();
+  const auto   aSideDistance = [&](double theLag) {
+    const double aD = aLowBranch.Root(theLag);
+    using BRepSolidSweep::TorusPlaneTrim::Point;
+    using BRepSolidSweep::TorusPlaneTrim::Jet;
+    return gp_Vec(aSidePlane.Location(), Point(aLowBranch.Evaluate(Jet(theLag), Jet(aD)).Recontact))
+      .Dot(gp_Vec(aSidePlane.Axis().Direction()));
+  };
+  double       aJLo = aLow.Root(aLowV), aJHi = std::min(1.99, anAngle);
+  const double aJSign = aSideDistance(aJLo);
+  ASSERT_LT(aJSign * aSideDistance(aJHi), 0.);
+  for (int anIndex = 0; anIndex < 60; ++anIndex)
+  {
+    const double aMid = 0.5 * (aJLo + aJHi);
+    if (aJSign * aSideDistance(aMid) > 0.)
+    {
+      aJLo = aMid;
+    }
+    else
+    {
+      aJHi = aMid;
+    }
+  }
+  const double aJLag = 0.5 * (aJLo + aJHi), aJD = aLowBranch.Root(aJLag);
+  EXPECT_NEAR(aJLag, 1.97620802530427, 1.e-8);
+  EXPECT_NEAR(aJD, 0.734823835911563, 1.e-8);
+  const double aHighArcStart = aHigh.Root(aDomain.V0);
+  const double aLagPad       = 0.1 * (aHighArcStart + aJLag);
+  const gp_Pnt aHighRim      = ElSLib::Value(aDomain.U1, aDomain.V0, aTorus);
+  const gp_Dir aHighRadial(gp_Vec(aSector.Back.Center, aHighRim));
+  const BRepSolidSweep::SharpPlaneTrim::RadialTorusBranch aRadialBranch(
+    aSector.Back.Center,
+    aHighRadial,
+    aTorus,
+    anAxis,
+    aRise,
+    std::max(-2.0, -aJLag - aLagPad),
+    aHighArcStart + aLagPad);
+  EXPECT_NEAR(aRadialBranch.Root(aJD), -aJLag, 1.e-8);
+  EXPECT_NEAR(aRadialBranch.Root(0.), -1.971002002048315, 1.e-8);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, RoundedSectorBuildsClosedEnvelope)
+{
+  gp_Trsf                      aPlacement;
+  const TopoDS_Solid           aSource = makeObliqueRoundedSector(aPlacement);
+  const gp_Ax1                 anAxis(gp::Origin(), gp::DX());
+  const double                 anAngle = 3.1869734859267345, aRise = 1.38 / anAngle;
+  const double                 aPi = std::acos(-1.0);
+  BRepOffsetAPI_MakeSolidSweep aSweep(
+    aSource,
+    BRepOffsetAPI_MakeSolidSweep::ScrewMotion{anAxis, anAngle, 2.0 * aPi * aRise, 1.e-4});
+  aSweep.Build();
+  ASSERT_TRUE(aSweep.IsDone());
+  const TopoDS_Solid aClosedCutter = aSweep.Solid();
+  ASSERT_FALSE(aClosedCutter.IsNull());
+  EXPECT_TRUE(BRepCheck_Analyzer(aClosedCutter).IsValid());
+  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces, anEdges, aVertices;
+  TopExp::MapShapes(aClosedCutter, TopAbs_FACE, aFaces);
+  TopExp::MapShapes(aClosedCutter, TopAbs_EDGE, anEdges);
+  TopExp::MapShapes(aClosedCutter, TopAbs_VERTEX, aVertices);
+  EXPECT_EQ(aFaces.Extent(), 24);
+  EXPECT_EQ(anEdges.Extent(), 58);
+  EXPECT_EQ(aVertices.Extent(), 36);
+  BRepClass3d_SolidClassifier      aClassifier(aSource);
+  BRepSolidSweep::OrbitIntersector anOracle(aSource, 1.e-7);
+  BRepAlgoAPI_Check                aClosedCheck;
+  aClosedCheck.SetData(aClosedCutter, false, true);
+  aClosedCheck.SetRunParallel(true);
+  aClosedCheck.Perform();
+  ASSERT_TRUE(aClosedCheck.IsValid());
+  GProp_GProps aCutterProperties;
+  BRepGProp::VolumeProperties(aClosedCutter, aCutterProperties);
+  EXPECT_GT(aCutterProperties.Mass(), 0.);
+  BRepClass3d_SolidClassifier aCutterClassifier(aClosedCutter);
+  for (double anAxial : {0.05, 0.25, 0.45})
+  {
+    for (double aRadius : {0.5, 1.5, 2.5, 2.65})
+    {
+      for (double aPhiFraction : {0.1, 0.5, 0.9})
+      {
+        const double aPhi      = 0.07652811280175946 + aPhiFraction * 0.5560373448622036;
+        const gp_Pnt aInterior = gp_Pnt(anAxial, aRadius * std::cos(aPhi), aRadius * std::sin(aPhi))
+                                   .Transformed(aPlacement);
+        aClassifier.Perform(aInterior, Precision::Confusion());
+        ASSERT_EQ(aClassifier.State(), TopAbs_IN);
+        for (double aTime : {0., 0.25 * anAngle, 0.5 * anAngle, 0.75 * anAngle, anAngle})
+        {
+          const gp_Pnt aMoved = aInterior.Rotated(anAxis, aTime)
+                                  .Translated((aTime * aRise) * gp_Vec(anAxis.Direction()));
+          aCutterClassifier.Perform(aMoved, Precision::Confusion());
+          EXPECT_EQ(aCutterClassifier.State(), TopAbs_IN);
+        }
+      }
+    }
+  }
+  const TopoDS_Solid aStock =
+    BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-0.01, 0., 0.), gp::DX()), 0.25, 3.).Solid();
+  BRepAlgoAPI_Common             aStockCommon;
+  NCollection_List<TopoDS_Shape> aStockArguments, aCutterTools;
+  aStockArguments.Append(aStock);
+  aCutterTools.Append(aClosedCutter);
+  aStockCommon.SetArguments(aStockArguments);
+  aStockCommon.SetTools(aCutterTools);
+  aStockCommon.SetNonDestructive(true);
+  aStockCommon.SetRunParallel(true);
+  aStockCommon.Build();
+  ASSERT_TRUE(aStockCommon.IsDone());
+  ASSERT_FALSE(aStockCommon.HasErrors());
+  ASSERT_TRUE(BRepCheck_Analyzer(aStockCommon.Shape()).IsValid());
+  GProp_GProps aCommonProperties;
+  BRepGProp::VolumeProperties(aStockCommon.Shape(), aCommonProperties);
+  EXPECT_GT(aCommonProperties.Mass(), 0.);
+  EXPECT_LT(aCommonProperties.Mass(), 3. * aPi * 0.25 * 0.25);
+  BRepClass3d_SolidClassifier aCommonClassifier(aStockCommon.Shape());
+  int                         anOccupiedWitnessCount = 0, anExteriorWitnessCount = 0;
+  for (double anX : {0.1, 0.5, 1., 1.5, 2., 2.5})
+  {
+    for (double aRadius : {0.10, 0.20, 0.24})
+    {
+      for (int anIndex = 0; anIndex < 8; ++anIndex)
+      {
+        const double aPhi = 2. * aPi * anIndex / 8.;
+        const gp_Pnt aPoint(anX, aRadius * std::cos(aPhi), aRadius * std::sin(aPhi));
+        const auto   aVisits    = anOracle.Occupied(aPoint, anAxis, aRise, -anAngle, 0., true);
+        const bool   isOccupied = !aVisits.empty();
+        aCutterClassifier.Perform(aPoint, Precision::Confusion());
+        aCommonClassifier.Perform(aPoint, Precision::Confusion());
+        EXPECT_EQ(aCutterClassifier.State(), isOccupied ? TopAbs_IN : TopAbs_OUT)
+          << anX << ' ' << aRadius << ' ' << aPhi;
+        EXPECT_EQ(aCommonClassifier.State(), isOccupied ? TopAbs_IN : TopAbs_OUT)
+          << anX << ' ' << aRadius << ' ' << aPhi;
+        if (isOccupied)
+        {
+          ++anOccupiedWitnessCount;
+        }
+        else
+        {
+          ++anExteriorWitnessCount;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(anOccupiedWitnessCount, 28);
+  EXPECT_EQ(anExteriorWitnessCount, 116);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
+{
+  const double       aPi    = std::acos(-1.0);
+  const double       aBack  = 2.996;
+  const double       aFront = 2.7096342664819448;
+  gp_Trsf            aPlacement;
+  const TopoDS_Solid aSource           = makeObliqueRoundedSector(aPlacement);
+  const gp_Pnt       aBase             = gp::Origin().Transformed(aPlacement);
+  const gp_Dir       aSpindle          = gp::DX().Transformed(aPlacement);
+  const auto         aSectorDescriptor = BRepSolidSweep::ReadRoundedSector(aSource);
+  EXPECT_TRUE(aSectorDescriptor.Spindle.Direction().IsEqual(aSpindle, Precision::Angular()));
   const gp_Ax1 anAxis(gp::Origin(), gp::DX());
   const double anAngle = 3.1869734859267345;
   const double aRise   = 1.38 / anAngle;
@@ -263,15 +641,13 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
     }
   }
   EXPECT_TRUE(isInteriorFound);
-  const auto   aVelocity   = BRepSolidSweep::ContactVelocity::Screw(anAxis, aRise);
-  const gp_Pnt aCapCenter  = gp_Pnt(0.5, 0.0, 0.0).Transformed(aPlacement);
-  bool         isFoldFound = false;
+  const auto aVelocity   = BRepSolidSweep::ContactVelocity::Screw(anAxis, aRise);
+  bool       isFoldFound = false;
   for (TopExp_Explorer aFaces(aSource, TopAbs_FACE); aFaces.More(); aFaces.Next())
   {
     const TopoDS_Face         aFace = TopoDS::Face(aFaces.Current());
     const BRepAdaptor_Surface aSurface(aFace);
-    if (aSurface.GetType() != GeomAbs_Plane || aSurface.Plane().Distance(aCapCenter) > 1.0e-7
-        || std::abs(aSurface.Plane().Axis().Direction().Dot(aSpindle)) < 1.0 - 1.0e-12)
+    if (!aFace.IsSame(aSectorDescriptor.FrontCap))
     {
       continue;
     }
@@ -487,7 +863,15 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         }
       }
       EXPECT_TRUE(isPlanarRoot);
-      const auto aSeamRoots = aRootsAt(0.4850390072217181);
+      const double aDetectedRimLag = BRepSolidSweep::FindRoundedSectorFrontRim(aSectorDescriptor,
+                                                                               aFirst,
+                                                                               aLast,
+                                                                               anAxis,
+                                                                               aRise,
+                                                                               anAngle,
+                                                                               1.0e-7);
+      EXPECT_NEAR(aDetectedRimLag, 0.4850390072217181, 1.0e-8);
+      const auto aSeamRoots = aRootsAt(aDetectedRimLag);
       bool       isCapHit = false, isFilletHit = false;
       for (const BRepSolidSweep::ChordRecontactRoot& aRoot : aSeamRoots)
       {
@@ -631,14 +1015,15 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         }
       }
       EXPECT_TRUE(isCertified);
-      const auto aTangency = BRepSolidSweep::RefineChordTemporalTangency(aSource,
-                                                                         aFirst,
-                                                                         aLast,
-                                                                         anAxis,
-                                                                         aRise,
-                                                                         *anEntryRoot,
-                                                                         {0.4865, 0.4866},
-                                                                         1.0e-7);
+      const auto aTangency = BRepSolidSweep::FindRoundedSectorFrontTangency(aSource,
+                                                                            aSectorDescriptor,
+                                                                            aFirst,
+                                                                            aLast,
+                                                                            anAxis,
+                                                                            aRise,
+                                                                            aDetectedRimLag,
+                                                                            anAngle,
+                                                                            1.0e-7);
       ASSERT_TRUE(aTangency.has_value());
       EXPECT_NEAR(aTangency->Lag, 0.4865546306, 1.0e-7);
       EXPECT_NEAR(aTangency->Root.TemporalDerivative, 0.0, 1.0e-6);
@@ -977,7 +1362,7 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                   aJoinTolerance);
         EXPECT_LT(aPoint.Distance(aTorusRibbon->Value(aTorusUV.X(), aTorusUV.Y())), aJoinTolerance);
       }
-      const double      aRimLagAtJoin = 0.4850390072217181;
+      const double      aRimLagAtJoin = aDetectedRimLag;
       const TopoDS_Edge aPlanarRecontact =
         BRepSolidSweep::MakePlanarRecontactEdge(anEdge,
                                                 aTightPlanarFace,
@@ -1041,63 +1426,33 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         BRepBuilderAPI_MakeVertex(aTightPlanarRibbon->Value(anEndU, 0.0)).Vertex();
       const TopoDS_Vertex aTerminalCorner =
         BRepBuilderAPI_MakeVertex(aTightPlanarRibbon->Value(anEndU, anAngle)).Vertex();
-      const auto anIsoEdge = [&](const occ::handle<Geom_BSplineSurface>& theSurface,
-                                 const TopoDS_Face&                      theFace,
-                                 bool                                    isConstantU,
-                                 double                                  theFixed,
-                                 double                                  theFrom,
-                                 double                                  theTo,
-                                 const TopoDS_Vertex&                    theFromVertex,
-                                 const TopoDS_Vertex&                    theToVertex) {
-        const bool isForward = theFrom < theTo;
-        const auto aCurve = isConstantU ? theSurface->UIso(theFixed) : theSurface->VIso(theFixed);
-        const occ::handle<Geom2d_Line> aPCurve =
-          isConstantU ? new Geom2d_Line(gp_Pnt2d(theFixed, 0.0), gp_Dir2d(0.0, 1.0))
-                      : new Geom2d_Line(gp_Pnt2d(0.0, theFixed), gp_Dir2d(1.0, 0.0));
-        const double            aLow = std::min(theFrom, theTo), aHigh = std::max(theFrom, theTo);
-        BRepBuilderAPI_MakeEdge aBuilder(aCurve,
-                                         isForward ? theFromVertex : theToVertex,
-                                         isForward ? theToVertex : theFromVertex,
-                                         aLow,
-                                         aHigh);
-        if (!aBuilder.IsDone())
-        {
-          throw Standard_ConstructionError("Could not construct planar ribbon iso edge");
-        }
-        TopoDS_Edge  aResult = aBuilder.Edge();
-        BRep_Builder aBRep;
-        aBRep.UpdateEdge(aResult, aPCurve, theFace, aJoinTolerance);
-        aBRep.Range(aResult, theFace, aLow, aHigh);
-        aBRep.SameParameter(aResult, true);
-        aBRep.SameRange(aResult, true);
-        aBRep.UpdateVertex(theFromVertex, aJoinTolerance);
-        aBRep.UpdateVertex(theToVertex, aJoinTolerance);
-        return isForward ? aResult : TopoDS::Edge(aResult.Reversed());
-      };
-      const TopoDS_Edge       aTerminalEdge = anIsoEdge(aTightPlanarRibbon,
-                                                        aTightPlanarFace,
-                                                        false,
-                                                        anAngle,
-                                                        aPlanarU,
-                                                        anEndU,
-                                                        aTerminalVertex,
-                                                        aTerminalCorner);
-      const TopoDS_Edge       anOuterEdge   = anIsoEdge(aTightPlanarRibbon,
-                                                        aTightPlanarFace,
-                                                        true,
-                                                        anEndU,
-                                                        anAngle,
-                                                        0.0,
-                                                        aTerminalCorner,
-                                                        aStartCorner);
-      const TopoDS_Edge       anInitialEdge = anIsoEdge(aTightPlanarRibbon,
-                                                        aTightPlanarFace,
-                                                        false,
-                                                        0.0,
-                                                        anEndU,
-                                                        aFoldU,
-                                                        aStartCorner,
-                                                        aFoldVertex);
+      const TopoDS_Edge       aTerminalEdge = FiniteTopology::MakeIsoEdge(aTightPlanarRibbon,
+                                                                          aTightPlanarFace,
+                                                                          false,
+                                                                          anAngle,
+                                                                          aPlanarU,
+                                                                          anEndU,
+                                                                          aTerminalVertex,
+                                                                          aTerminalCorner,
+                                                                          aJoinTolerance);
+      const TopoDS_Edge       anOuterEdge   = FiniteTopology::MakeIsoEdge(aTightPlanarRibbon,
+                                                                          aTightPlanarFace,
+                                                                          true,
+                                                                          anEndU,
+                                                                          anAngle,
+                                                                          0.0,
+                                                                          aTerminalCorner,
+                                                                          aStartCorner,
+                                                                          aJoinTolerance);
+      const TopoDS_Edge       anInitialEdge = FiniteTopology::MakeIsoEdge(aTightPlanarRibbon,
+                                                                          aTightPlanarFace,
+                                                                          false,
+                                                                          0.0,
+                                                                          anEndU,
+                                                                          aFoldU,
+                                                                          aStartCorner,
+                                                                          aFoldVertex,
+                                                                          aJoinTolerance);
       BRepBuilderAPI_MakeWire aTrimWire;
       for (const TopoDS_Edge& aBoundary :
            {aPlanarRecontact, aFullFilletEdge, aJoin, aTerminalEdge, anOuterEdge, anInitialEdge})
@@ -1173,24 +1528,33 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         BRepBuilderAPI_MakeVertex(aTorusRibbon->Value(0.0, 0.0)).Vertex();
       const TopoDS_Vertex aConeEnd =
         BRepBuilderAPI_MakeVertex(aTorusRibbon->Value(0.0, anAngle)).Vertex();
-      const TopoDS_Edge aTorusInitial = anIsoEdge(aTorusRibbon,
-                                                  aTorusRibbonFace,
-                                                  false,
-                                                  0.0,
-                                                  aTorusU,
-                                                  0.0,
-                                                  aJoinVertex,
-                                                  aConeStart);
-      const TopoDS_Edge aConeJoin =
-        anIsoEdge(aTorusRibbon, aTorusRibbonFace, true, 0.0, 0.0, anAngle, aConeStart, aConeEnd);
-      const TopoDS_Edge       aTorusTerminal = anIsoEdge(aTorusRibbon,
-                                                         aTorusRibbonFace,
-                                                         false,
-                                                         anAngle,
-                                                         0.0,
-                                                         1.0,
-                                                         aConeEnd,
-                                                         aTorusRimTerminal);
+      const TopoDS_Edge       aTorusInitial  = FiniteTopology::MakeIsoEdge(aTorusRibbon,
+                                                                           aTorusRibbonFace,
+                                                                           false,
+                                                                           0.0,
+                                                                           aTorusU,
+                                                                           0.0,
+                                                                           aJoinVertex,
+                                                                           aConeStart,
+                                                                           aJoinTolerance);
+      const TopoDS_Edge       aConeJoin      = FiniteTopology::MakeIsoEdge(aTorusRibbon,
+                                                                           aTorusRibbonFace,
+                                                                           true,
+                                                                           0.0,
+                                                                           0.0,
+                                                                           anAngle,
+                                                                           aConeStart,
+                                                                           aConeEnd,
+                                                                           aJoinTolerance);
+      const TopoDS_Edge       aTorusTerminal = FiniteTopology::MakeIsoEdge(aTorusRibbon,
+                                                                           aTorusRibbonFace,
+                                                                           false,
+                                                                           anAngle,
+                                                                           0.0,
+                                                                           1.0,
+                                                                           aConeEnd,
+                                                                           aTorusRimTerminal,
+                                                                           aJoinTolerance);
       BRepBuilderAPI_MakeWire aTorusWire;
       for (const TopoDS_Edge& aBoundary : {TopoDS::Edge(aJoin.Reversed()),
                                            aTorusInitial,
@@ -1299,7 +1663,8 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       ASSERT_TRUE(aTerminalCap.IsDone());
       EXPECT_TRUE(BRepCheck_Analyzer(aTerminalCap.Face()).IsValid());
       EXPECT_TRUE(BRepAlgoAPI_Check(aTerminalCap.Face(), false, true).IsValid());
-      const TopoDS_Face aSourceTorusFace = aTangency->Root.Face;
+      const TopoDS_Face aSourceTorusFace = aSectorDescriptor.FrontTorus;
+      ASSERT_TRUE(aSourceTorusFace.IsSame(aTangency->Root.Face));
       const TopoDS_Face aTerminalTorusFace =
         TopoDS::Face(aSourceTorusFace.Moved(TopLoc_Location(aTerminalPlacement)));
       const auto     aDomain     = BRepSolidSweep::RectangularTorusTrim(aSourceTorusFace);
@@ -1393,17 +1758,10 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       }
       ASSERT_TRUE(anInitialTorusWire.Wire().Closed());
       ASSERT_TRUE(aTerminalTorusWire.Wire().Closed());
-      const auto aMakeSkin = [&](const TopoDS_Face& theSupport, const TopoDS_Wire& theWire) {
-        TopLoc_Location aLocation;
-        const auto      aSurface = BRep_Tool::Surface(theSupport, aLocation);
-        BRep_Builder    aBuilder;
-        TopoDS_Face     aSkin;
-        aBuilder.MakeFace(aSkin, aSurface, aLocation, aJoinTolerance);
-        aBuilder.Add(aSkin, theWire);
-        return aSkin;
-      };
-      const TopoDS_Face anInitialSkin = aMakeSkin(aSourceTorusFace, anInitialTorusWire.Wire());
-      const TopoDS_Face aTerminalSkin = aMakeSkin(aTerminalTorusFace, aTerminalTorusWire.Wire());
+      const TopoDS_Face anInitialSkin =
+        FiniteTopology::MakeSkin(aSourceTorusFace, anInitialTorusWire.Wire(), aJoinTolerance);
+      const TopoDS_Face aTerminalSkin =
+        FiniteTopology::MakeSkin(aTerminalTorusFace, aTerminalTorusWire.Wire(), aJoinTolerance);
       EXPECT_TRUE(BRepCheck_Analyzer(anInitialSkin).IsValid());
       EXPECT_TRUE(BRepCheck_Analyzer(aTerminalSkin).IsValid());
       EXPECT_TRUE(BRepAlgoAPI_Check(anInitialSkin, false, true).IsValid());
@@ -1417,25 +1775,15 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       TopoDS_Face anOrientedInitialSkin = anInitialSkin, anOrientedTerminalSkin = aTerminalSkin;
       anOrientedInitialSkin.Orientation(aSourceTorusFace.Orientation());
       anOrientedTerminalSkin.Orientation(aSourceTorusFace.Orientation());
-      const auto anEdgeUse = [](const TopoDS_Face& theFace, const TopoDS_Edge& theEdge) {
-        for (TopExp_Explorer anExplorer(theFace, TopAbs_EDGE); anExplorer.More(); anExplorer.Next())
-        {
-          if (anExplorer.Current().IsSame(theEdge))
-          {
-            return anExplorer.Current().Orientation();
-          }
-        }
-        throw Standard_ConstructionError(
-          "Shared endpoint edge disappeared during face construction");
-      };
       TopoDS_Face anOrientedPlanarRibbon = aTrimmedFace.Face(),
                   anOrientedTorusRibbon  = aTrimmedTorus.Face();
-      if (anEdgeUse(anOrientedPlanarRibbon, aPlanarRecontact)
-          == anEdgeUse(anOrientedInitialCap, aPlanarRecontact))
+      if (FiniteTopology::EdgeUse(anOrientedPlanarRibbon, aPlanarRecontact)
+          == FiniteTopology::EdgeUse(anOrientedInitialCap, aPlanarRecontact))
       {
         anOrientedPlanarRibbon.Reverse();
       }
-      if (anEdgeUse(anOrientedTorusRibbon, aJoin) == anEdgeUse(anOrientedPlanarRibbon, aJoin))
+      if (FiniteTopology::EdgeUse(anOrientedTorusRibbon, aJoin)
+          == FiniteTopology::EdgeUse(anOrientedPlanarRibbon, aJoin))
       {
         anOrientedTorusRibbon.Reverse();
       }
@@ -1508,18 +1856,7 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       EXPECT_TRUE(anOuterPatchWire.Wire().Closed());
       EXPECT_TRUE(BRepCheck_Analyzer(aPatch).IsValid());
       // Extend the patch across the smooth cone and its exact endpoint skins.
-      TopoDS_Face aConeSource;
-      for (TopExp_Explorer aSourceFaces(aSource, TopAbs_FACE); aSourceFaces.More();
-           aSourceFaces.Next())
-      {
-        const TopoDS_Face aCandidate = TopoDS::Face(aSourceFaces.Current());
-        if (BRepAdaptor_Surface(aCandidate).GetType() == GeomAbs_Cone)
-        {
-          ASSERT_TRUE(aConeSource.IsNull());
-          aConeSource = aCandidate;
-        }
-      }
-      ASSERT_FALSE(aConeSource.IsNull());
+      const TopoDS_Face aConeSource = aSectorDescriptor.Cone;
       const TopoDS_Face aConeMoved =
         TopoDS::Face(aConeSource.Moved(TopLoc_Location(aTerminalPlacement)));
       const auto    aConeDomain       = BRepSolidSweep::RectangularRevolvedTrim(aConeSource);
@@ -1542,73 +1879,42 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         BRepBuilderAPI_MakeFace(aConeRibbon, Precision::Confusion()).Face();
       // Synchronize an existing boundary with a second ribbon iso. The two
       // Hermite fits use the same exact screw trajectory and bounded error.
-      const auto anAttachIso = [&](const TopoDS_Edge& theEdge,
-                                   const TopoDS_Face& theSupport,
-                                   const gp_Pnt2d&    theFirst,
-                                   const gp_Pnt2d&    theLast) {
-        const BRepAdaptor_Curve   aCurve(theEdge);
-        const BRepAdaptor_Surface aSupport(theSupport);
-        const double              aFirst = aCurve.FirstParameter(), aLast = aCurve.LastParameter();
-        NCollection_Array1<gp_Pnt2d> aPoles(1, 2);
-        NCollection_Array1<double>   aKnots(1, 2);
-        NCollection_Array1<int>      aMults(1, 2);
-        aPoles(1) = theFirst;
-        aPoles(2) = theLast;
-        aKnots(1) = aFirst;
-        aKnots(2) = aLast;
-        aMults(1) = 2;
-        aMults(2) = 2;
-        const occ::handle<Geom2d_BSplineCurve> aPCurve =
-          new Geom2d_BSplineCurve(aPoles, aKnots, aMults, 1);
-        for (int anIndex = 0; anIndex <= 29; ++anIndex)
-        {
-          const double   aParameter = aFirst + (aLast - aFirst) * anIndex / 29.;
-          const gp_Pnt2d aUV        = aPCurve->Value(aParameter);
-          EXPECT_LT(aCurve.Value(aParameter).Distance(aSupport.Value(aUV.X(), aUV.Y())),
-                    aJoinTolerance);
-        }
-        BRep_Builder aBuilder;
-        aBuilder.UpdateEdge(theEdge, aPCurve, theSupport, aJoinTolerance);
-        aBuilder.Range(theEdge, theSupport, aFirst, aLast);
-        aBuilder.SameParameter(theEdge, true);
-        aBuilder.SameRange(theEdge, true);
-        for (TopExp_Explorer aVertices(theEdge, TopAbs_VERTEX); aVertices.More(); aVertices.Next())
-        {
-          aBuilder.UpdateVertex(TopoDS::Vertex(aVertices.Current()), aJoinTolerance);
-        }
-      };
-      anAttachIso(aConeJoin,
-                  aConeRibbonSupport,
-                  gp_Pnt2d(aConeFrontU, 0.),
-                  gp_Pnt2d(aConeFrontU, anAngle));
+      FiniteTopology::AttachIso(aConeJoin,
+                                aConeRibbonSupport,
+                                gp_Pnt2d(aConeFrontU, 0.),
+                                gp_Pnt2d(aConeFrontU, anAngle),
+                                aJoinTolerance);
       const TopoDS_Vertex aBackGeneratorStart =
         BRepBuilderAPI_MakeVertex(aConeRibbon->Value(aConeBackU, 0.)).Vertex();
       const TopoDS_Vertex aBackGeneratorEnd =
         BRepBuilderAPI_MakeVertex(aConeRibbon->Value(aConeBackU, anAngle)).Vertex();
-      const TopoDS_Edge       aConeInitial  = anIsoEdge(aConeRibbon,
-                                                        aConeRibbonSupport,
-                                                        false,
-                                                        0.,
-                                                        aConeFrontU,
-                                                        aConeBackU,
-                                                        aConeStart,
-                                                        aBackGeneratorStart);
-      const TopoDS_Edge       aConeBackJoin = anIsoEdge(aConeRibbon,
-                                                        aConeRibbonSupport,
-                                                        true,
-                                                        aConeBackU,
-                                                        0.,
-                                                        anAngle,
-                                                        aBackGeneratorStart,
-                                                        aBackGeneratorEnd);
-      const TopoDS_Edge       aConeTerminal = anIsoEdge(aConeRibbon,
-                                                        aConeRibbonSupport,
-                                                        false,
-                                                        anAngle,
-                                                        aConeBackU,
-                                                        aConeFrontU,
-                                                        aBackGeneratorEnd,
-                                                        aConeEnd);
+      const TopoDS_Edge       aConeInitial  = FiniteTopology::MakeIsoEdge(aConeRibbon,
+                                                                          aConeRibbonSupport,
+                                                                          false,
+                                                                          0.,
+                                                                          aConeFrontU,
+                                                                          aConeBackU,
+                                                                          aConeStart,
+                                                                          aBackGeneratorStart,
+                                                                          aJoinTolerance);
+      const TopoDS_Edge       aConeBackJoin = FiniteTopology::MakeIsoEdge(aConeRibbon,
+                                                                          aConeRibbonSupport,
+                                                                          true,
+                                                                          aConeBackU,
+                                                                          0.,
+                                                                          anAngle,
+                                                                          aBackGeneratorStart,
+                                                                          aBackGeneratorEnd,
+                                                                          aJoinTolerance);
+      const TopoDS_Edge       aConeTerminal = FiniteTopology::MakeIsoEdge(aConeRibbon,
+                                                                          aConeRibbonSupport,
+                                                                          false,
+                                                                          anAngle,
+                                                                          aConeBackU,
+                                                                          aConeFrontU,
+                                                                          aBackGeneratorEnd,
+                                                                          aConeEnd,
+                                                                          aJoinTolerance);
       BRepBuilderAPI_MakeWire aConeRibbonWire;
       for (const TopoDS_Edge& aBoundary :
            {aConeInitial, aConeBackJoin, aConeTerminal, TopoDS::Edge(aConeJoin.Reversed())})
@@ -1620,7 +1926,8 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       BRepBuilderAPI_MakeFace aConeFace(aConeRibbon, aConeRibbonWire.Wire(), true);
       ASSERT_TRUE(aConeFace.IsDone());
       TopoDS_Face anOrientedCone = aConeFace.Face();
-      if (anEdgeUse(anOrientedCone, aConeJoin) == anEdgeUse(anOrientedTorusRibbon, aConeJoin))
+      if (FiniteTopology::EdgeUse(anOrientedCone, aConeJoin)
+          == FiniteTopology::EdgeUse(anOrientedTorusRibbon, aConeJoin))
       {
         anOrientedCone.Reverse();
       }
@@ -1683,32 +1990,20 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         ASSERT_TRUE(
           BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge, aConeMoved, aJoinTolerance));
       }
-      const auto aClosedWire = [](const std::initializer_list<TopoDS_Edge>& theEdges) {
-        BRepBuilderAPI_MakeWire aWireBuilder;
-        for (const TopoDS_Edge& anEdge : theEdges)
-        {
-          aWireBuilder.Add(anEdge);
-          if (!aWireBuilder.IsDone())
-          {
-            throw Standard_ConstructionError("Could not join endpoint skin boundaries");
-          }
-        }
-        if (!aWireBuilder.Wire().Closed())
-        {
-          throw Standard_ConstructionError("Endpoint skin boundaries did not close");
-        }
-        return aWireBuilder.Wire();
-      };
-      const TopoDS_Wire anInitialConeWire = aClosedWire({anInitialBackArc,
-                                                         TopoDS::Edge(aConeInitial.Reversed()),
-                                                         TopoDS::Edge(anInitialConeArc.Reversed()),
-                                                         anInitialConeSide});
-      const TopoDS_Wire aTerminalConeWire = aClosedWire({aTerminalBackArc,
-                                                         aTerminalConeSide,
-                                                         TopoDS::Edge(aTerminalConeArc.Reversed()),
-                                                         TopoDS::Edge(aConeTerminal.Reversed())});
-      TopoDS_Face       anInitialConeSkin = aMakeSkin(aConeSource, anInitialConeWire),
-                        aTerminalConeSkin = aMakeSkin(aConeMoved, aTerminalConeWire);
+      const TopoDS_Wire anInitialConeWire =
+        FiniteTopology::MakeClosedWire({anInitialBackArc,
+                                        TopoDS::Edge(aConeInitial.Reversed()),
+                                        TopoDS::Edge(anInitialConeArc.Reversed()),
+                                        anInitialConeSide});
+      const TopoDS_Wire aTerminalConeWire =
+        FiniteTopology::MakeClosedWire({aTerminalBackArc,
+                                        aTerminalConeSide,
+                                        TopoDS::Edge(aTerminalConeArc.Reversed()),
+                                        TopoDS::Edge(aConeTerminal.Reversed())});
+      TopoDS_Face anInitialConeSkin =
+                    FiniteTopology::MakeSkin(aConeSource, anInitialConeWire, aJoinTolerance),
+                  aTerminalConeSkin =
+                    FiniteTopology::MakeSkin(aConeMoved, aTerminalConeWire, aJoinTolerance);
       anInitialConeSkin.Orientation(aConeSource.Orientation());
       aTerminalConeSkin.Orientation(aConeMoved.Orientation());
       EXPECT_TRUE(BRepCheck_Analyzer(anInitialConeSkin).IsValid());
@@ -1761,39 +2056,44 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                                        0.05 * aJoinTolerance);
       const TopoDS_Face aRadialSupport =
         BRepBuilderAPI_MakeFace(aRadialRibbon, Precision::Confusion()).Face();
-      anAttachIso(anOuterEdge,
-                  aRadialSupport,
-                  gp_Pnt2d(aRadialLast, 0.),
-                  gp_Pnt2d(aRadialLast, anAngle));
-      anAttachIso(aTerminalRadial,
-                  aRadialSupport,
-                  gp_Pnt2d(aRadialFirst, anAngle),
-                  gp_Pnt2d(aRadialLast, anAngle));
-      const TopoDS_Edge       aRadialInitial = anIsoEdge(aRadialRibbon,
-                                                         aRadialSupport,
-                                                         false,
-                                                         0.,
-                                                         aRadialFirst,
-                                                         aRadialLast,
-                                                         aCenterInitial,
-                                                         aStartCorner);
-      const TopoDS_Edge       aCenterJoin    = anIsoEdge(aRadialRibbon,
-                                                         aRadialSupport,
-                                                         true,
-                                                         aRadialFirst,
-                                                         0.,
-                                                         anAngle,
-                                                         aCenterInitial,
-                                                         aCenterTerminal);
-      const TopoDS_Wire       aRadialWire = aClosedWire({aRadialInitial,
-                                                         TopoDS::Edge(anOuterEdge.Reversed()),
-                                                         TopoDS::Edge(aTerminalRadial.Reversed()),
-                                                         TopoDS::Edge(aCenterJoin.Reversed())});
+      FiniteTopology::AttachIso(anOuterEdge,
+                                aRadialSupport,
+                                gp_Pnt2d(aRadialLast, 0.),
+                                gp_Pnt2d(aRadialLast, anAngle),
+                                aJoinTolerance);
+      FiniteTopology::AttachIso(aTerminalRadial,
+                                aRadialSupport,
+                                gp_Pnt2d(aRadialFirst, anAngle),
+                                gp_Pnt2d(aRadialLast, anAngle),
+                                aJoinTolerance);
+      const TopoDS_Edge aRadialInitial = FiniteTopology::MakeIsoEdge(aRadialRibbon,
+                                                                     aRadialSupport,
+                                                                     false,
+                                                                     0.,
+                                                                     aRadialFirst,
+                                                                     aRadialLast,
+                                                                     aCenterInitial,
+                                                                     aStartCorner,
+                                                                     aJoinTolerance);
+      const TopoDS_Edge aCenterJoin    = FiniteTopology::MakeIsoEdge(aRadialRibbon,
+                                                                     aRadialSupport,
+                                                                     true,
+                                                                     aRadialFirst,
+                                                                     0.,
+                                                                     anAngle,
+                                                                     aCenterInitial,
+                                                                     aCenterTerminal,
+                                                                     aJoinTolerance);
+      const TopoDS_Wire aRadialWire =
+        FiniteTopology::MakeClosedWire({aRadialInitial,
+                                        TopoDS::Edge(anOuterEdge.Reversed()),
+                                        TopoDS::Edge(aTerminalRadial.Reversed()),
+                                        TopoDS::Edge(aCenterJoin.Reversed())});
       BRepBuilderAPI_MakeFace aRadialFace(aRadialRibbon, aRadialWire, true);
       ASSERT_TRUE(aRadialFace.IsDone());
       TopoDS_Face anOrientedRadial = aRadialFace.Face();
-      if (anEdgeUse(anOrientedRadial, anOuterEdge)
-          == anEdgeUse(anOrientedPlanarRibbon, anOuterEdge))
+      if (FiniteTopology::EdgeUse(anOrientedRadial, anOuterEdge)
+          == FiniteTopology::EdgeUse(anOrientedPlanarRibbon, anOuterEdge))
       {
         anOrientedRadial.Reverse();
       }
@@ -1811,42 +2111,48 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                                           0.05 * aJoinTolerance);
       const TopoDS_Face aSpindleRibbonSupport =
         BRepBuilderAPI_MakeFace(aSpindleRibbon, Precision::Confusion()).Face();
-      anAttachIso(aCenterJoin,
-                  aSpindleRibbonSupport,
-                  gp_Pnt2d(aSpindleFirst, 0.),
-                  gp_Pnt2d(aSpindleFirst, anAngle));
-      const TopoDS_Edge       aSpindleInitial  = anIsoEdge(aSpindleRibbon,
-                                                           aSpindleRibbonSupport,
-                                                           false,
-                                                           0.,
-                                                           aSpindleFirst,
-                                                           aSpindleLast,
-                                                           aCenterInitial,
-                                                           aBackCenterInitial);
-      const TopoDS_Edge       aSpindleBackJoin = anIsoEdge(aSpindleRibbon,
-                                                           aSpindleRibbonSupport,
-                                                           true,
-                                                           aSpindleLast,
-                                                           0.,
-                                                           anAngle,
-                                                           aBackCenterInitial,
-                                                           aBackCenterTerminal);
-      const TopoDS_Edge       aSpindleTerminal = anIsoEdge(aSpindleRibbon,
-                                                           aSpindleRibbonSupport,
-                                                           false,
-                                                           anAngle,
-                                                           aSpindleLast,
-                                                           aSpindleFirst,
-                                                           aBackCenterTerminal,
-                                                           aCenterTerminal);
-      const TopoDS_Wire       aSpindleWire = aClosedWire({aSpindleInitial,
-                                                          aSpindleBackJoin,
-                                                          aSpindleTerminal,
-                                                          TopoDS::Edge(aCenterJoin.Reversed())});
+      FiniteTopology::AttachIso(aCenterJoin,
+                                aSpindleRibbonSupport,
+                                gp_Pnt2d(aSpindleFirst, 0.),
+                                gp_Pnt2d(aSpindleFirst, anAngle),
+                                aJoinTolerance);
+      const TopoDS_Edge aSpindleInitial  = FiniteTopology::MakeIsoEdge(aSpindleRibbon,
+                                                                       aSpindleRibbonSupport,
+                                                                       false,
+                                                                       0.,
+                                                                       aSpindleFirst,
+                                                                       aSpindleLast,
+                                                                       aCenterInitial,
+                                                                       aBackCenterInitial,
+                                                                       aJoinTolerance);
+      const TopoDS_Edge aSpindleBackJoin = FiniteTopology::MakeIsoEdge(aSpindleRibbon,
+                                                                       aSpindleRibbonSupport,
+                                                                       true,
+                                                                       aSpindleLast,
+                                                                       0.,
+                                                                       anAngle,
+                                                                       aBackCenterInitial,
+                                                                       aBackCenterTerminal,
+                                                                       aJoinTolerance);
+      const TopoDS_Edge aSpindleTerminal = FiniteTopology::MakeIsoEdge(aSpindleRibbon,
+                                                                       aSpindleRibbonSupport,
+                                                                       false,
+                                                                       anAngle,
+                                                                       aSpindleLast,
+                                                                       aSpindleFirst,
+                                                                       aBackCenterTerminal,
+                                                                       aCenterTerminal,
+                                                                       aJoinTolerance);
+      const TopoDS_Wire aSpindleWire =
+        FiniteTopology::MakeClosedWire({aSpindleInitial,
+                                        aSpindleBackJoin,
+                                        aSpindleTerminal,
+                                        TopoDS::Edge(aCenterJoin.Reversed())});
       BRepBuilderAPI_MakeFace aSpindleFace(aSpindleRibbon, aSpindleWire, true);
       ASSERT_TRUE(aSpindleFace.IsDone());
       TopoDS_Face anOrientedSpindle = aSpindleFace.Face();
-      if (anEdgeUse(anOrientedSpindle, aCenterJoin) == anEdgeUse(anOrientedRadial, aCenterJoin))
+      if (FiniteTopology::EdgeUse(anOrientedSpindle, aCenterJoin)
+          == FiniteTopology::EdgeUse(anOrientedRadial, aCenterJoin))
       {
         anOrientedSpindle.Reverse();
       }
@@ -1873,51 +2179,11 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       // Both radial side planes keep the complete source region at one end.
       // Split their back edges at the actual normal-velocity roots so the
       // next contact patches can reuse these boundaries without sewing.
-      TopoDS_Face  aBackTorusFace, aBackPlaneFace, aLowSideFace, aHighSideFace;
-      const gp_Pnt aLowRimPoint = BRep_Tool::Pnt(aLowInitial);
-      const gp_Pnt aHighRimPoint =
-        BRep_Tool::Pnt(aHighTerminal).Transformed(aTerminalPlacement.Inverted());
-      for (TopExp_Explorer aSourceFaces(aSource, TopAbs_FACE); aSourceFaces.More();
-           aSourceFaces.Next())
-      {
-        const TopoDS_Face         aCandidate = TopoDS::Face(aSourceFaces.Current());
-        const BRepAdaptor_Surface aSupport(aCandidate);
-        if (aSupport.GetType() == GeomAbs_Torus
-            && std::abs(aSupport.Torus().MajorRadius() - aBack) < Precision::Confusion())
-        {
-          ASSERT_TRUE(aBackTorusFace.IsNull());
-          aBackTorusFace = aCandidate;
-        }
-        if (aSupport.GetType() != GeomAbs_Plane)
-        {
-          continue;
-        }
-        const gp_Pln aPlane = aSupport.Plane();
-        if (aPlane.Distance(aBase) > Precision::Confusion())
-        {
-          continue;
-        }
-        if (aPlane.Distance(aCenter) > Precision::Confusion())
-        {
-          ASSERT_TRUE(aBackPlaneFace.IsNull());
-          aBackPlaneFace = aCandidate;
-        }
-        else if (aPlane.Distance(aLowRimPoint) < Precision::Confusion())
-        {
-          ASSERT_TRUE(aLowSideFace.IsNull());
-          aLowSideFace = aCandidate;
-        }
-        else if (aPlane.Distance(aHighRimPoint) < Precision::Confusion())
-        {
-          ASSERT_TRUE(aHighSideFace.IsNull());
-          aHighSideFace = aCandidate;
-        }
-      }
-      ASSERT_FALSE(aBackTorusFace.IsNull());
-      ASSERT_FALSE(aBackPlaneFace.IsNull());
-      ASSERT_FALSE(aLowSideFace.IsNull());
-      ASSERT_FALSE(aHighSideFace.IsNull());
-      const TopoDS_Face aBackTorusMoved =
+      const TopoDS_Face& aBackTorusFace = aSectorDescriptor.BackTorus;
+      const TopoDS_Face& aBackPlaneFace = aSectorDescriptor.BackCap;
+      const TopoDS_Face& aLowSideFace   = aSectorDescriptor.LowSide;
+      const TopoDS_Face& aHighSideFace  = aSectorDescriptor.HighSide;
+      const TopoDS_Face  aBackTorusMoved =
         TopoDS::Face(aBackTorusFace.Moved(TopLoc_Location(aTerminalPlacement)));
       const TopoDS_Face aHighSideMoved =
         TopoDS::Face(aHighSideFace.Moved(TopLoc_Location(aTerminalPlacement)));
@@ -1930,45 +2196,14 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       ASSERT_LT(ElSLib::Value(aBackDomain.U1, aBackDomain.V1, aBackMovedTorus)
                   .Distance(BRep_Tool::Pnt(aHighBackCone)),
                 aJoinTolerance);
-      const auto aBackNormalSpeed = [&](double theU, double theV) {
-        gp_Pnt aPoint;
-        gp_Vec aDU, aDV;
-        ElSLib::D1(theU, theV, aBackTorus, aPoint, aDU, aDV);
-        gp_Vec aNormal = aDU.Crossed(aDV).Normalized();
-        if (aBackTorusFace.Orientation() == TopAbs_REVERSED)
-        {
-          aNormal.Reverse();
-        }
-        return aNormal.Dot(aVelocity.At(aPoint));
-      };
-      const auto aBackFilletStation = [&](double theU) {
-        double       aFirst = aBackDomain.V0, aLast = aBackDomain.V1;
-        const double aStartSpeed = aBackNormalSpeed(theU, aFirst),
-                     anEndSpeed  = aBackNormalSpeed(theU, aLast);
-        if (aStartSpeed * anEndSpeed >= 0.)
-        {
-          throw Standard_ConstructionError("Back torus side has no isolated contact root");
-        }
-        for (int anIndex = 0; anIndex < 64; ++anIndex)
-        {
-          const double aMid = 0.5 * (aFirst + aLast);
-          if (aMid == aFirst || aMid == aLast)
-          {
-            break;
-          }
-          if (aBackNormalSpeed(theU, aMid) * aStartSpeed > 0.)
-          {
-            aFirst = aMid;
-          }
-          else
-          {
-            aLast = aMid;
-          }
-        }
-        return 0.5 * (aFirst + aLast);
-      };
-      const double aLowBackFilletV  = aBackFilletStation(aBackDomain.U0),
-                   aHighBackFilletV = aBackFilletStation(aBackDomain.U1);
+      const double aLowBackFilletV  = BRepSolidSweep::RoundedSectorTorusSideContact(aBackTorusFace,
+                                                                                    aBackDomain,
+                                                                                    aVelocity,
+                                                                                    aBackDomain.U0),
+                   aHighBackFilletV = BRepSolidSweep::RoundedSectorTorusSideContact(aBackTorusFace,
+                                                                                    aBackDomain,
+                                                                                    aVelocity,
+                                                                                    aBackDomain.U1);
       EXPECT_NEAR(aLowBackFilletV - aBackDomain.V0, 0.518450222184, 1.e-8);
       EXPECT_NEAR(aHighBackFilletV - aBackDomain.V0, 0.250230135699, 1.e-8);
       const TopoDS_Vertex aLowBackFillet =
@@ -2031,22 +2266,24 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                              aHighBackFillet);
       const TopoDS_Edge aTerminalBackRadial =
         BRepBuilderAPI_MakeEdge(aBackCenterTerminal, aHighBackRim).Edge();
-      const TopoDS_Wire aLowSideWire  = aClosedWire({aRadialInitial,
-                                                     anInitialRadial,
-                                                     anInitialSideArc,
-                                                     anInitialConeSide,
-                                                     anInitialBackFilletSide,
-                                                     anInitialBackFilletSharp,
-                                                     anInitialBackRadialSharp,
-                                                     anInitialBackRadial,
-                                                     TopoDS::Edge(aSpindleInitial.Reversed())});
-      const TopoDS_Wire aHighSideWire = aClosedWire({aTerminalBackRadial,
-                                                     aTerminalBackFilletSharp,
-                                                     aTerminalBackFilletSide,
-                                                     aTerminalConeSide,
-                                                     aTerminalSideArc,
-                                                     aTerminalHighRadial,
-                                                     TopoDS::Edge(aSpindleTerminal.Reversed())});
+      const TopoDS_Wire aLowSideWire =
+        FiniteTopology::MakeClosedWire({aRadialInitial,
+                                        anInitialRadial,
+                                        anInitialSideArc,
+                                        anInitialConeSide,
+                                        anInitialBackFilletSide,
+                                        anInitialBackFilletSharp,
+                                        anInitialBackRadialSharp,
+                                        anInitialBackRadial,
+                                        TopoDS::Edge(aSpindleInitial.Reversed())});
+      const TopoDS_Wire aHighSideWire =
+        FiniteTopology::MakeClosedWire({aTerminalBackRadial,
+                                        aTerminalBackFilletSharp,
+                                        aTerminalBackFilletSide,
+                                        aTerminalConeSide,
+                                        aTerminalSideArc,
+                                        aTerminalHighRadial,
+                                        TopoDS::Edge(aSpindleTerminal.Reversed())});
       BRepBuilderAPI_MakeFace aLowSide(BRepAdaptor_Surface(aLowSideFace).Plane(),
                                        aLowSideWire,
                                        true);
@@ -2111,17 +2348,17 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       EXPECT_EQ(anExtendedShared, 27);
       EXPECT_EQ(anExtendedBoundary, 11);
       const TopoDS_Wire aRemainingWire =
-        aClosedWire({TopoDS::Edge(anInitialBackRadial.Reversed()),
-                     TopoDS::Edge(anInitialBackRadialSharp.Reversed()),
-                     TopoDS::Edge(anInitialBackFilletSharp.Reversed()),
-                     TopoDS::Edge(anInitialBackFilletSide.Reversed()),
-                     anInitialBackArc,
-                     aConeBackJoin,
-                     aTerminalBackArc,
-                     TopoDS::Edge(aTerminalBackFilletSide.Reversed()),
-                     TopoDS::Edge(aTerminalBackFilletSharp.Reversed()),
-                     TopoDS::Edge(aTerminalBackRadial.Reversed()),
-                     TopoDS::Edge(aSpindleBackJoin.Reversed())});
+        FiniteTopology::MakeClosedWire({TopoDS::Edge(anInitialBackRadial.Reversed()),
+                                        TopoDS::Edge(anInitialBackRadialSharp.Reversed()),
+                                        TopoDS::Edge(anInitialBackFilletSharp.Reversed()),
+                                        TopoDS::Edge(anInitialBackFilletSide.Reversed()),
+                                        anInitialBackArc,
+                                        aConeBackJoin,
+                                        aTerminalBackArc,
+                                        TopoDS::Edge(aTerminalBackFilletSide.Reversed()),
+                                        TopoDS::Edge(aTerminalBackFilletSharp.Reversed()),
+                                        TopoDS::Edge(aTerminalBackRadial.Reversed()),
+                                        TopoDS::Edge(aSpindleBackJoin.Reversed())});
       EXPECT_TRUE(aRemainingWire.Closed());
       EXPECT_TRUE(BRepCheck_Analyzer(aPatch).IsValid());
       // Verify both exact cone sector skins at stations on either side of
@@ -2243,7 +2480,15 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       ASSERT_TRUE(aBackRimBand.has_value());
       ASSERT_NEAR(aBackRimBand->First, 0., 1.e-7);
       EXPECT_NEAR(aBackRimBand->Last, 1.31907811665, 1.e-8);
-      double aLo = aBackRimBand->Last - 1.e-5, aHi = aBackRimBand->Last + 1.e-5;
+      const auto aBackRimVisit = BRepSolidSweep::RoundedSectorPlaneVisit(anOracle,
+                                                                         aBackPlaneFace,
+                                                                         aBackRim,
+                                                                         anAxis,
+                                                                         aRise,
+                                                                         anAngle,
+                                                                         1.e-7,
+                                                                         true);
+      double     aLo = aBackRimVisit.First, aHi = aBackRimVisit.Last;
       using BRepSolidSweep::TorusPlaneTrim::Jet;
       ASSERT_LT(aBackLine.Evaluate(Jet(aLo)).Fraction.Value.High, 1.);
       ASSERT_GT(aBackLine.Evaluate(Jet(aHi)).Fraction.Value.Low, 1.);
@@ -2271,22 +2516,24 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                                            0.05 * aJoinTolerance);
       const TopoDS_Face aBackLineRibbonSupport =
         BRepBuilderAPI_MakeFace(aBackLineRibbon, Precision::Confusion()).Face();
-      anAttachIso(anInitialBackRadialSharp,
-                  aBackLineRibbonSupport,
-                  gp_Pnt2d(aBackU1, 0.),
-                  gp_Pnt2d(aBackU0, 0.));
+      FiniteTopology::AttachIso(anInitialBackRadialSharp,
+                                aBackLineRibbonSupport,
+                                gp_Pnt2d(aBackU1, 0.),
+                                gp_Pnt2d(aBackU0, 0.),
+                                aJoinTolerance);
       const TopoDS_Vertex aBackRimEntry =
         BRepBuilderAPI_MakeVertex(aBackRim.Rotated(anAxis, aBackEntry)
                                     .Translated((aBackEntry * aRise) * gp_Vec(anAxis.Direction())))
           .Vertex();
-      const TopoDS_Edge aBackRimHelix = anIsoEdge(aBackLineRibbon,
-                                                  aBackLineRibbonSupport,
-                                                  true,
-                                                  aBackU1,
-                                                  0.,
-                                                  aBackEntry,
-                                                  aLowBackRim,
-                                                  aBackRimEntry);
+      const TopoDS_Edge aBackRimHelix = FiniteTopology::MakeIsoEdge(aBackLineRibbon,
+                                                                    aBackLineRibbonSupport,
+                                                                    true,
+                                                                    aBackU1,
+                                                                    0.,
+                                                                    aBackEntry,
+                                                                    aLowBackRim,
+                                                                    aBackRimEntry,
+                                                                    aJoinTolerance);
       const TopoDS_Edge aBackLineRecontact =
         BRepSolidSweep::SharpPlaneTrim::MakeLineEntryEdge(aBackLine,
                                                           aBackLineRibbonSupport,
@@ -2299,13 +2546,13 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                           aJoinTolerance);
       ASSERT_FALSE(aBackLineRecontact.IsNull());
       EXPECT_TRUE(BRepCheck_Analyzer(aBackLineRecontact).IsValid());
-      const TopoDS_Wire aBackLineWire = aClosedWire(
+      const TopoDS_Wire aBackLineWire = FiniteTopology::MakeClosedWire(
         {anInitialBackRadialSharp, aBackLineRecontact, TopoDS::Edge(aBackRimHelix.Reversed())});
       BRepBuilderAPI_MakeFace aBackLineFace(aBackLineRibbon, aBackLineWire, true);
       ASSERT_TRUE(aBackLineFace.IsDone());
       TopoDS_Face anOrientedBackLine = aBackLineFace.Face();
-      if (anEdgeUse(anOrientedBackLine, anInitialBackRadialSharp)
-          == anEdgeUse(anOrientedLowSide, anInitialBackRadialSharp))
+      if (FiniteTopology::EdgeUse(anOrientedBackLine, anInitialBackRadialSharp)
+          == FiniteTopology::EdgeUse(anOrientedLowSide, anInitialBackRadialSharp))
       {
         anOrientedBackLine.Reverse();
       }
@@ -2381,21 +2628,21 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       }
       EXPECT_EQ(aBackSharedCount, 28);
       EXPECT_EQ(aBackBoundaryCount, 12);
-      EXPECT_NE(anEdgeUse(anOrientedBackLine, anInitialBackRadialSharp),
-                anEdgeUse(anOrientedLowSide, anInitialBackRadialSharp));
+      EXPECT_NE(FiniteTopology::EdgeUse(anOrientedBackLine, anInitialBackRadialSharp),
+                FiniteTopology::EdgeUse(anOrientedLowSide, anInitialBackRadialSharp));
       const TopoDS_Wire aBackRemainingWire =
-        aClosedWire({TopoDS::Edge(anInitialBackRadial.Reversed()),
-                     aBackLineRecontact,
-                     TopoDS::Edge(aBackRimHelix.Reversed()),
-                     TopoDS::Edge(anInitialBackFilletSharp.Reversed()),
-                     TopoDS::Edge(anInitialBackFilletSide.Reversed()),
-                     anInitialBackArc,
-                     aConeBackJoin,
-                     aTerminalBackArc,
-                     TopoDS::Edge(aTerminalBackFilletSide.Reversed()),
-                     TopoDS::Edge(aTerminalBackFilletSharp.Reversed()),
-                     TopoDS::Edge(aTerminalBackRadial.Reversed()),
-                     TopoDS::Edge(aSpindleBackJoin.Reversed())});
+        FiniteTopology::MakeClosedWire({TopoDS::Edge(anInitialBackRadial.Reversed()),
+                                        aBackLineRecontact,
+                                        TopoDS::Edge(aBackRimHelix.Reversed()),
+                                        TopoDS::Edge(anInitialBackFilletSharp.Reversed()),
+                                        TopoDS::Edge(anInitialBackFilletSide.Reversed()),
+                                        anInitialBackArc,
+                                        aConeBackJoin,
+                                        aTerminalBackArc,
+                                        TopoDS::Edge(aTerminalBackFilletSide.Reversed()),
+                                        TopoDS::Edge(aTerminalBackFilletSharp.Reversed()),
+                                        TopoDS::Edge(aTerminalBackRadial.Reversed()),
+                                        TopoDS::Edge(aSpindleBackJoin.Reversed())});
       EXPECT_TRUE(aBackRemainingWire.Closed());
       // Both short back fillet contacts have isolated nonzero plane visits.
       // Preserve their original angle as the ribbon's first parameter.
@@ -2410,10 +2657,40 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                                     aBackV0,
                                                                     aLowBackFilletV),
         aHighArc(aHighCircle, aBackV0, aHighBackFilletV);
-      const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch
-        aLowArcBranch(aLowArc, aBackPlaneSupport.Plane(), anAxis, aRise, 1.30, 1.34);
-      const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch
-                   aHighArcBranch(aHighArc, aBackPlaneSupport.Plane(), anAxis, aRise, -1.91, -1.88);
+      const auto aLowArcVisit  = BRepSolidSweep::RoundedSectorArcVisit(anOracle,
+                                                                       aBackPlaneFace,
+                                                                       aLowArc,
+                                                                       aBackV0,
+                                                                       aLowBackFilletV,
+                                                                       anAxis,
+                                                                       aRise,
+                                                                       anAngle,
+                                                                       1.e-7,
+                                                                       true);
+      const auto aHighArcVisit = BRepSolidSweep::RoundedSectorArcVisit(anOracle,
+                                                                       aBackPlaneFace,
+                                                                       aHighArc,
+                                                                       aBackV0,
+                                                                       aHighBackFilletV,
+                                                                       anAxis,
+                                                                       aRise,
+                                                                       anAngle,
+                                                                       1.e-7,
+                                                                       false);
+      const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch aLowArcBranch(
+        aLowArc,
+        aBackPlaneSupport.Plane(),
+        anAxis,
+        aRise,
+        aLowArcVisit.First,
+        aLowArcVisit.Last);
+      const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch aHighArcBranch(
+        aHighArc,
+        aBackPlaneSupport.Plane(),
+        anAxis,
+        aRise,
+        aHighArcVisit.First,
+        aHighArcVisit.Last);
       const double aLowArcEnd    = aLowArcBranch.Root(aLowBackFilletV),
                    aHighArcStart = aHighArcBranch.Root(aBackV0),
                    aHighArcEnd   = aHighArcBranch.Root(aHighBackFilletV);
@@ -2437,18 +2714,21 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                           BRepBuilderAPI_MakeFace(aLowArcRibbon, Precision::Confusion()).Face(),
                         aHighArcSupport =
                           BRepBuilderAPI_MakeFace(aHighArcRibbon, Precision::Confusion()).Face();
-      anAttachIso(anInitialBackFilletSharp,
-                  aLowArcSupport,
-                  gp_Pnt2d(aBackV0, 0.),
-                  gp_Pnt2d(aLowBackFilletV, 0.));
-      anAttachIso(aBackRimHelix,
-                  aLowArcSupport,
-                  gp_Pnt2d(aBackV0, 0.),
-                  gp_Pnt2d(aBackV0, aBackEntry));
-      anAttachIso(aTerminalBackFilletSharp,
-                  aHighArcSupport,
-                  gp_Pnt2d(aBackV0, anAngle),
-                  gp_Pnt2d(aHighBackFilletV, anAngle));
+      FiniteTopology::AttachIso(anInitialBackFilletSharp,
+                                aLowArcSupport,
+                                gp_Pnt2d(aBackV0, 0.),
+                                gp_Pnt2d(aLowBackFilletV, 0.),
+                                aJoinTolerance);
+      FiniteTopology::AttachIso(aBackRimHelix,
+                                aLowArcSupport,
+                                gp_Pnt2d(aBackV0, 0.),
+                                gp_Pnt2d(aBackV0, aBackEntry),
+                                aJoinTolerance);
+      FiniteTopology::AttachIso(aTerminalBackFilletSharp,
+                                aHighArcSupport,
+                                gp_Pnt2d(aBackV0, anAngle),
+                                gp_Pnt2d(aHighBackFilletV, anAngle),
+                                aJoinTolerance);
       const auto aMakeMovedVertex = [&](const gp_Pnt& thePoint, double theTime) {
         return BRepBuilderAPI_MakeVertex(
                  thePoint.Rotated(anAxis, theTime)
@@ -2463,30 +2743,33 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       const TopoDS_Vertex aHighFilletExit =
         aMakeMovedVertex(BRep_Tool::Pnt(aHighBackFillet).Transformed(aTerminalPlacement.Inverted()),
                          anAngle + aHighArcEnd);
-      const TopoDS_Edge aLowFilletHelix  = anIsoEdge(aLowArcRibbon,
-                                                     aLowArcSupport,
-                                                     true,
-                                                     aLowBackFilletV,
-                                                     0.,
-                                                     aLowArcEnd,
-                                                     aLowBackFillet,
-                                                     aLowFilletEntry);
-      const TopoDS_Edge aHighRimHelix    = anIsoEdge(aHighArcRibbon,
-                                                     aHighArcSupport,
-                                                     true,
-                                                     aBackV0,
-                                                     anAngle + aHighArcStart,
-                                                     anAngle,
-                                                     aHighRimExit,
-                                                     aHighBackRim);
-      const TopoDS_Edge aHighFilletHelix = anIsoEdge(aHighArcRibbon,
-                                                     aHighArcSupport,
-                                                     true,
-                                                     aHighBackFilletV,
-                                                     anAngle + aHighArcEnd,
-                                                     anAngle,
-                                                     aHighFilletExit,
-                                                     aHighBackFillet);
+      const TopoDS_Edge aLowFilletHelix  = FiniteTopology::MakeIsoEdge(aLowArcRibbon,
+                                                                       aLowArcSupport,
+                                                                       true,
+                                                                       aLowBackFilletV,
+                                                                       0.,
+                                                                       aLowArcEnd,
+                                                                       aLowBackFillet,
+                                                                       aLowFilletEntry,
+                                                                       aJoinTolerance);
+      const TopoDS_Edge aHighRimHelix    = FiniteTopology::MakeIsoEdge(aHighArcRibbon,
+                                                                       aHighArcSupport,
+                                                                       true,
+                                                                       aBackV0,
+                                                                       anAngle + aHighArcStart,
+                                                                       anAngle,
+                                                                       aHighRimExit,
+                                                                       aHighBackRim,
+                                                                       aJoinTolerance);
+      const TopoDS_Edge aHighFilletHelix = FiniteTopology::MakeIsoEdge(aHighArcRibbon,
+                                                                       aHighArcSupport,
+                                                                       true,
+                                                                       aHighBackFilletV,
+                                                                       anAngle + aHighArcEnd,
+                                                                       anAngle,
+                                                                       aHighFilletExit,
+                                                                       aHighBackFillet,
+                                                                       aJoinTolerance);
       const TopoDS_Edge aLowFilletRecontact =
         BRepSolidSweep::SharpPlaneTrim::MakeImplicitPlaneEdge(aLowArcBranch,
                                                               aBackPlaneFace,
@@ -2511,31 +2794,33 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                               aJoinTolerance);
       ASSERT_FALSE(aLowFilletRecontact.IsNull());
       ASSERT_FALSE(aHighFilletRecontact.IsNull());
-      const TopoDS_Wire aLowArcWire  = aClosedWire({aBackRimHelix,
-                                                    aLowFilletRecontact,
-                                                    TopoDS::Edge(aLowFilletHelix.Reversed()),
-                                                    anInitialBackFilletSharp});
-      const TopoDS_Wire aHighArcWire = aClosedWire({aHighRimHelix,
-                                                    aTerminalBackFilletSharp,
-                                                    TopoDS::Edge(aHighFilletHelix.Reversed()),
-                                                    TopoDS::Edge(aHighFilletRecontact.Reversed())});
+      const TopoDS_Wire aLowArcWire =
+        FiniteTopology::MakeClosedWire({aBackRimHelix,
+                                        aLowFilletRecontact,
+                                        TopoDS::Edge(aLowFilletHelix.Reversed()),
+                                        anInitialBackFilletSharp});
+      const TopoDS_Wire aHighArcWire =
+        FiniteTopology::MakeClosedWire({aHighRimHelix,
+                                        aTerminalBackFilletSharp,
+                                        TopoDS::Edge(aHighFilletHelix.Reversed()),
+                                        TopoDS::Edge(aHighFilletRecontact.Reversed())});
       BRepBuilderAPI_MakeFace aLowArcFace(aLowArcRibbon, aLowArcWire, true),
         aHighArcFace(aHighArcRibbon, aHighArcWire, true);
       ASSERT_TRUE(aLowArcFace.IsDone());
       ASSERT_TRUE(aHighArcFace.IsDone());
       TopoDS_Face anOrientedLowArc = aLowArcFace.Face(), anOrientedHighArc = aHighArcFace.Face();
-      if (anEdgeUse(anOrientedLowArc, anInitialBackFilletSharp)
-          == anEdgeUse(anOrientedLowSide, anInitialBackFilletSharp))
+      if (FiniteTopology::EdgeUse(anOrientedLowArc, anInitialBackFilletSharp)
+          == FiniteTopology::EdgeUse(anOrientedLowSide, anInitialBackFilletSharp))
       {
         anOrientedLowArc.Reverse();
       }
-      if (anEdgeUse(anOrientedHighArc, aTerminalBackFilletSharp)
-          == anEdgeUse(anOrientedHighSide, aTerminalBackFilletSharp))
+      if (FiniteTopology::EdgeUse(anOrientedHighArc, aTerminalBackFilletSharp)
+          == FiniteTopology::EdgeUse(anOrientedHighSide, aTerminalBackFilletSharp))
       {
         anOrientedHighArc.Reverse();
       }
-      EXPECT_NE(anEdgeUse(anOrientedLowArc, aBackRimHelix),
-                anEdgeUse(anOrientedBackLine, aBackRimHelix));
+      EXPECT_NE(FiniteTopology::EdgeUse(anOrientedLowArc, aBackRimHelix),
+                FiniteTopology::EdgeUse(anOrientedBackLine, aBackRimHelix));
       const auto aCheckArc = [&](const auto&        theBranch,
                                  const auto&        theGenerator,
                                  const TopoDS_Face& theFace,
@@ -2597,20 +2882,20 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       EXPECT_EQ(aPatchEdges.Extent(), 45);
       EXPECT_EQ(aPatchVertices.Extent(), 30);
       const TopoDS_Wire aRemainingBackArcs =
-        aClosedWire({TopoDS::Edge(anInitialBackRadial.Reversed()),
-                     aBackLineRecontact,
-                     aLowFilletRecontact,
-                     TopoDS::Edge(aLowFilletHelix.Reversed()),
-                     TopoDS::Edge(anInitialBackFilletSide.Reversed()),
-                     anInitialBackArc,
-                     aConeBackJoin,
-                     aTerminalBackArc,
-                     TopoDS::Edge(aTerminalBackFilletSide.Reversed()),
-                     TopoDS::Edge(aHighFilletHelix.Reversed()),
-                     TopoDS::Edge(aHighFilletRecontact.Reversed()),
-                     aHighRimHelix,
-                     TopoDS::Edge(aTerminalBackRadial.Reversed()),
-                     TopoDS::Edge(aSpindleBackJoin.Reversed())});
+        FiniteTopology::MakeClosedWire({TopoDS::Edge(anInitialBackRadial.Reversed()),
+                                        aBackLineRecontact,
+                                        aLowFilletRecontact,
+                                        TopoDS::Edge(aLowFilletHelix.Reversed()),
+                                        TopoDS::Edge(anInitialBackFilletSide.Reversed()),
+                                        anInitialBackArc,
+                                        aConeBackJoin,
+                                        aTerminalBackArc,
+                                        TopoDS::Edge(aTerminalBackFilletSide.Reversed()),
+                                        TopoDS::Edge(aHighFilletHelix.Reversed()),
+                                        TopoDS::Edge(aHighFilletRecontact.Reversed()),
+                                        aHighRimHelix,
+                                        TopoDS::Edge(aTerminalBackRadial.Reversed()),
+                                        TopoDS::Edge(aSpindleBackJoin.Reversed())});
       EXPECT_TRUE(aRemainingBackArcs.Closed());
       std::clog << "Back reconstruction: circular sharp contacts closed" << std::endl;
       // The low torus recontacts the initial cap up to the high radial
@@ -2681,26 +2966,41 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       ASSERT_NEAR(aLowTorusCurve->LastParameter(), 1., Precision::PConfusion());
       ASSERT_NEAR(aHighTorusCurve->FirstParameter(), 0., Precision::PConfusion());
       ASSERT_NEAR(aHighTorusCurve->LastParameter(), 1., Precision::PConfusion());
+      const double aMeridianPad = 4.0 * Precision::Confusion() / aBackTorus.MinorRadius();
       const BRepSolidSweep::SharpPlaneTrim::LagPlaneBranch aLowTorusBranch(
         aLowTorusGenerator,
         aBackPlaneSupport.Plane(),
         anAxis,
         aRise,
-        aLowD - 0.0001,
-        0.75,
+        aLowD - aMeridianPad,
+        aConeD,
         false);
       const BRepSolidSweep::SharpPlaneTrim::LagPlaneBranch aHighTorusBranch(
         aHighTorusGenerator,
         aBackPlaneSupport.Plane(),
         anAxis,
         aRise,
-        -0.0001,
-        aHighD + 0.01,
+        -aMeridianPad,
+        aHighD + aMeridianPad,
         true);
       EXPECT_NEAR(aLowTorusBranch.Root(aLowArcEnd), aLowD, 1.e-8);
       EXPECT_NEAR(aHighTorusBranch.Root(-aHighArcEnd), aHighD, 1.e-8);
-      const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch
-        aRimExitBranch(aHighTorusGenerator, aBackPlaneSupport.Plane(), anAxis, aRise, -0.04, -0.02);
+      const auto aRimExitVisit =
+        BRepSolidSweep::RoundedSectorPlaneVisit(anOracle,
+                                                aBackPlaneFace,
+                                                Point(aHighTorusGenerator.Evaluate(Jet(0.))),
+                                                anAxis,
+                                                aRise,
+                                                anAngle,
+                                                1.e-7,
+                                                false);
+      const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch aRimExitBranch(
+        aHighTorusGenerator,
+        aBackPlaneSupport.Plane(),
+        anAxis,
+        aRise,
+        aRimExitVisit.First,
+        aRimExitVisit.Last);
       const double aHighRimLag = aRimExitBranch.Root(0.);
       EXPECT_NEAR(aHighRimLag, -0.02851085069, 1.e-8);
       const gp_Pln aHighSourcePlane = BRepAdaptor_Surface(aHighSideFace).Plane();
@@ -2710,7 +3010,7 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                       Point(aLowTorusBranch.Evaluate(Jet(theLag), Jet(aD)).Recontact))
           .Dot(gp_Vec(aHighSourcePlane.Axis().Direction()));
       };
-      double       aJLo = 1.9761, aJHi = 1.9763;
+      double       aJLo = aLowArcEnd, aJHi = std::min(1.99, anAngle);
       const double aJStart = aJunctionSide(aJLo);
       ASSERT_LT(aJStart * aJunctionSide(aJHi), 0.);
       for (int anIndex = 0; anIndex < 60; ++anIndex)
@@ -2744,52 +3044,66 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       const TopoDS_Vertex aHighTorusRimTerminal = aMakeMovedVertex(aHighRimGenerator, anAngle),
                           aHighTorusRimExit =
                             aMakeMovedVertex(aHighRimGenerator, anAngle + aHighRimLag);
-      anAttachIso(aConeBackJoin, aLowTorusSupport, gp_Pnt2d(1., 0.), gp_Pnt2d(1., anAngle));
-      anAttachIso(aLowFilletHelix, aLowTorusSupport, gp_Pnt2d(0., 0.), gp_Pnt2d(0., aLowArcEnd));
-      anAttachIso(aHighFilletHelix,
-                  aHighTorusSupport,
-                  gp_Pnt2d(1., anAngle + aHighArcEnd),
-                  gp_Pnt2d(1., anAngle));
-      const TopoDS_Edge aLowTorusInitial   = anIsoEdge(aLowTorusRibbon,
-                                                       aLowTorusSupport,
-                                                       false,
-                                                       0.,
-                                                       1.,
-                                                       0.,
-                                                       aBackGeneratorStart,
-                                                       aLowBackFillet);
-      const TopoDS_Edge aLowTorusTerminal  = anIsoEdge(aLowTorusRibbon,
-                                                       aLowTorusSupport,
-                                                       false,
-                                                       anAngle,
-                                                       aJU,
-                                                       1.,
-                                                       aJunctionTerminal,
-                                                       aBackGeneratorEnd);
-      const TopoDS_Edge aLowTorusJoin      = anIsoEdge(aLowTorusRibbon,
-                                                       aLowTorusSupport,
-                                                       true,
-                                                       aJU,
-                                                       aJLag,
-                                                       anAngle,
-                                                       aJunctionInitial,
-                                                       aJunctionTerminal);
-      const TopoDS_Edge aHighTorusTerminal = anIsoEdge(aHighTorusRibbon,
-                                                       aHighTorusSupport,
-                                                       false,
-                                                       anAngle,
-                                                       1.,
-                                                       0.,
-                                                       aHighBackFillet,
-                                                       aHighTorusRimTerminal);
-      const TopoDS_Edge aHighTorusRimHelix = anIsoEdge(aHighTorusRibbon,
-                                                       aHighTorusSupport,
-                                                       true,
-                                                       0.,
-                                                       anAngle + aHighRimLag,
-                                                       anAngle,
-                                                       aHighTorusRimExit,
-                                                       aHighTorusRimTerminal);
+      FiniteTopology::AttachIso(aConeBackJoin,
+                                aLowTorusSupport,
+                                gp_Pnt2d(1., 0.),
+                                gp_Pnt2d(1., anAngle),
+                                aJoinTolerance);
+      FiniteTopology::AttachIso(aLowFilletHelix,
+                                aLowTorusSupport,
+                                gp_Pnt2d(0., 0.),
+                                gp_Pnt2d(0., aLowArcEnd),
+                                aJoinTolerance);
+      FiniteTopology::AttachIso(aHighFilletHelix,
+                                aHighTorusSupport,
+                                gp_Pnt2d(1., anAngle + aHighArcEnd),
+                                gp_Pnt2d(1., anAngle),
+                                aJoinTolerance);
+      const TopoDS_Edge aLowTorusInitial   = FiniteTopology::MakeIsoEdge(aLowTorusRibbon,
+                                                                         aLowTorusSupport,
+                                                                         false,
+                                                                         0.,
+                                                                         1.,
+                                                                         0.,
+                                                                         aBackGeneratorStart,
+                                                                         aLowBackFillet,
+                                                                         aJoinTolerance);
+      const TopoDS_Edge aLowTorusTerminal  = FiniteTopology::MakeIsoEdge(aLowTorusRibbon,
+                                                                         aLowTorusSupport,
+                                                                         false,
+                                                                         anAngle,
+                                                                         aJU,
+                                                                         1.,
+                                                                         aJunctionTerminal,
+                                                                         aBackGeneratorEnd,
+                                                                         aJoinTolerance);
+      const TopoDS_Edge aLowTorusJoin      = FiniteTopology::MakeIsoEdge(aLowTorusRibbon,
+                                                                         aLowTorusSupport,
+                                                                         true,
+                                                                         aJU,
+                                                                         aJLag,
+                                                                         anAngle,
+                                                                         aJunctionInitial,
+                                                                         aJunctionTerminal,
+                                                                         aJoinTolerance);
+      const TopoDS_Edge aHighTorusTerminal = FiniteTopology::MakeIsoEdge(aHighTorusRibbon,
+                                                                         aHighTorusSupport,
+                                                                         false,
+                                                                         anAngle,
+                                                                         1.,
+                                                                         0.,
+                                                                         aHighBackFillet,
+                                                                         aHighTorusRimTerminal,
+                                                                         aJoinTolerance);
+      const TopoDS_Edge aHighTorusRimHelix = FiniteTopology::MakeIsoEdge(aHighTorusRibbon,
+                                                                         aHighTorusSupport,
+                                                                         true,
+                                                                         0.,
+                                                                         anAngle + aHighRimLag,
+                                                                         anAngle,
+                                                                         aHighTorusRimExit,
+                                                                         aHighTorusRimTerminal,
+                                                                         aJoinTolerance);
       const TopoDS_Edge aLowTorusRecontact = BRepSolidSweep::SharpPlaneTrim::MakeMappedPlaneEdge(
         aLowTorusBranch,
         aBackPlaneFace,
@@ -2822,29 +3136,31 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         });
       ASSERT_FALSE(aLowTorusRecontact.IsNull());
       ASSERT_FALSE(aHighTorusRecontact.IsNull());
-      const TopoDS_Wire aLowTorusWire  = aClosedWire({aLowTorusInitial,
-                                                      aLowFilletHelix,
-                                                      aLowTorusRecontact,
-                                                      aLowTorusJoin,
-                                                      aLowTorusTerminal,
-                                                      TopoDS::Edge(aConeBackJoin.Reversed())});
-      const TopoDS_Wire aHighTorusWire = aClosedWire({aHighFilletHelix,
-                                                      aHighTorusTerminal,
-                                                      TopoDS::Edge(aHighTorusRimHelix.Reversed()),
-                                                      aHighTorusRecontact});
+      const TopoDS_Wire aLowTorusWire =
+        FiniteTopology::MakeClosedWire({aLowTorusInitial,
+                                        aLowFilletHelix,
+                                        aLowTorusRecontact,
+                                        aLowTorusJoin,
+                                        aLowTorusTerminal,
+                                        TopoDS::Edge(aConeBackJoin.Reversed())});
+      const TopoDS_Wire aHighTorusWire =
+        FiniteTopology::MakeClosedWire({aHighFilletHelix,
+                                        aHighTorusTerminal,
+                                        TopoDS::Edge(aHighTorusRimHelix.Reversed()),
+                                        aHighTorusRecontact});
       BRepBuilderAPI_MakeFace aLowTorusFace(aLowTorusRibbon, aLowTorusWire, true),
         aHighTorusFace(aHighTorusRibbon, aHighTorusWire, true);
       ASSERT_TRUE(aLowTorusFace.IsDone());
       ASSERT_TRUE(aHighTorusFace.IsDone());
       TopoDS_Face anOrientedLowTorus  = aLowTorusFace.Face(),
                   anOrientedHighTorus = aHighTorusFace.Face();
-      if (anEdgeUse(anOrientedLowTorus, aLowFilletHelix)
-          == anEdgeUse(anOrientedLowArc, aLowFilletHelix))
+      if (FiniteTopology::EdgeUse(anOrientedLowTorus, aLowFilletHelix)
+          == FiniteTopology::EdgeUse(anOrientedLowArc, aLowFilletHelix))
       {
         anOrientedLowTorus.Reverse();
       }
-      if (anEdgeUse(anOrientedHighTorus, aHighFilletHelix)
-          == anEdgeUse(anOrientedHighArc, aHighFilletHelix))
+      if (FiniteTopology::EdgeUse(anOrientedHighTorus, aHighFilletHelix)
+          == FiniteTopology::EdgeUse(anOrientedHighArc, aHighFilletHelix))
       {
         anOrientedHighTorus.Reverse();
       }
@@ -2898,14 +3214,15 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       EXPECT_TRUE(BRepCheck_Analyzer(aPatch).IsValid());
       // High radial ribbon: full until D, then the negative-lag exit crosses
       // the terminal torus before continuing on the terminal plane at Q.
+      const double aRearLagPad = 0.1 * (aHighArcStart + aJLag);
       const BRepSolidSweep::SharpPlaneTrim::RadialTorusBranch aRadialTorusBranch(
         aBase,
         gp_Dir(aHighRadialDirection),
         aBackTorus,
         anAxis,
         aRise,
-        -1.977,
-        -1.970);
+        std::max(-2.0, -aJLag - aRearLagPad),
+        aHighArcStart + aRearLagPad);
       const double aQLag    = aRadialTorusBranch.Root(0.);
       const double aQRadius = aRadialTorusBranch.Evaluate(Jet(0.), Jet(aQLag)).Radius.Value.Mid();
       EXPECT_NEAR(aQLag, -1.971002002048315, 1.e-8);
@@ -2922,8 +3239,8 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         aBackPlaneSupport.Plane(),
         anAxis,
         aRise,
-        -1.98,
-        -1.88);
+        std::max(-2.0, aQLag - aRearLagPad),
+        aHighArcStart + aRearLagPad);
       EXPECT_NEAR(aHighRadialPlane.Root(aQRadius), aQLag, 1.e-8);
       EXPECT_NEAR(aHighRadialPlane.Root(aBack), aHighArcStart, 1.e-8);
       const occ::handle<Geom_TrimmedCurve> aHighRadialCurve =
@@ -2936,27 +3253,35 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                                            0.05 * aJoinTolerance);
       const TopoDS_Face aHighRadialSupport =
         BRepBuilderAPI_MakeFace(aHighRadialRibbon, Precision::Confusion()).Face();
-      anAttachIso(aSpindleBackJoin, aHighRadialSupport, gp_Pnt2d(0., 0.), gp_Pnt2d(0., anAngle));
-      anAttachIso(aTerminalBackRadial,
-                  aHighRadialSupport,
-                  gp_Pnt2d(0., anAngle),
-                  gp_Pnt2d(aBack, anAngle));
-      anAttachIso(aHighRimHelix,
-                  aHighRadialSupport,
-                  gp_Pnt2d(aBack, anAngle + aHighArcStart),
-                  gp_Pnt2d(aBack, anAngle));
-      anAttachIso(aLowTorusJoin,
-                  aHighRadialSupport,
-                  gp_Pnt2d(aJRadius, 0.),
-                  gp_Pnt2d(aJRadius, anAngle - aJLag));
-      const TopoDS_Edge aHighRadialInitial = anIsoEdge(aHighRadialRibbon,
-                                                       aHighRadialSupport,
-                                                       false,
-                                                       0.,
-                                                       0.,
-                                                       aJRadius,
-                                                       aBackCenterInitial,
-                                                       aJunctionInitial);
+      FiniteTopology::AttachIso(aSpindleBackJoin,
+                                aHighRadialSupport,
+                                gp_Pnt2d(0., 0.),
+                                gp_Pnt2d(0., anAngle),
+                                aJoinTolerance);
+      FiniteTopology::AttachIso(aTerminalBackRadial,
+                                aHighRadialSupport,
+                                gp_Pnt2d(0., anAngle),
+                                gp_Pnt2d(aBack, anAngle),
+                                aJoinTolerance);
+      FiniteTopology::AttachIso(aHighRimHelix,
+                                aHighRadialSupport,
+                                gp_Pnt2d(aBack, anAngle + aHighArcStart),
+                                gp_Pnt2d(aBack, anAngle),
+                                aJoinTolerance);
+      FiniteTopology::AttachIso(aLowTorusJoin,
+                                aHighRadialSupport,
+                                gp_Pnt2d(aJRadius, 0.),
+                                gp_Pnt2d(aJRadius, anAngle - aJLag),
+                                aJoinTolerance);
+      const TopoDS_Edge aHighRadialInitial = FiniteTopology::MakeIsoEdge(aHighRadialRibbon,
+                                                                         aHighRadialSupport,
+                                                                         false,
+                                                                         0.,
+                                                                         0.,
+                                                                         aJRadius,
+                                                                         aBackCenterInitial,
+                                                                         aJunctionInitial,
+                                                                         aJoinTolerance);
       const TopoDS_Edge aHighRadialTorusRecontact =
         BRepSolidSweep::SharpPlaneTrim::MakeRadialTorusEdge(aRadialTorusBranch,
                                                             aBackTorusFace,
@@ -2981,18 +3306,18 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       ASSERT_FALSE(aHighRadialTorusRecontact.IsNull());
       ASSERT_FALSE(aHighRadialPlaneRecontact.IsNull());
       const TopoDS_Wire aHighRadialWire =
-        aClosedWire({aSpindleBackJoin,
-                     aTerminalBackRadial,
-                     TopoDS::Edge(aHighRimHelix.Reversed()),
-                     TopoDS::Edge(aHighRadialPlaneRecontact.Reversed()),
-                     aHighRadialTorusRecontact,
-                     TopoDS::Edge(aLowTorusJoin.Reversed()),
-                     TopoDS::Edge(aHighRadialInitial.Reversed())});
+        FiniteTopology::MakeClosedWire({aSpindleBackJoin,
+                                        aTerminalBackRadial,
+                                        TopoDS::Edge(aHighRimHelix.Reversed()),
+                                        TopoDS::Edge(aHighRadialPlaneRecontact.Reversed()),
+                                        aHighRadialTorusRecontact,
+                                        TopoDS::Edge(aLowTorusJoin.Reversed()),
+                                        TopoDS::Edge(aHighRadialInitial.Reversed())});
       BRepBuilderAPI_MakeFace aHighRadialFace(aHighRadialRibbon, aHighRadialWire, true);
       ASSERT_TRUE(aHighRadialFace.IsDone());
       TopoDS_Face anOrientedHighRadial = aHighRadialFace.Face();
-      if (anEdgeUse(anOrientedHighRadial, aTerminalBackRadial)
-          == anEdgeUse(anOrientedHighSide, aTerminalBackRadial))
+      if (FiniteTopology::EdgeUse(anOrientedHighRadial, aTerminalBackRadial)
+          == FiniteTopology::EdgeUse(anOrientedHighSide, aTerminalBackRadial))
       {
         anOrientedHighRadial.Reverse();
       }
@@ -3062,20 +3387,22 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                                            0.05 * aJoinTolerance);
       const TopoDS_Face aBackPlanarSupport =
         BRepBuilderAPI_MakeFace(aBackPlanarRibbon, Precision::Confusion()).Face();
-      anAttachIso(aHighTorusRimHelix,
-                  aBackPlanarSupport,
-                  gp_Pnt2d(aBackRimU, anAngle + aHighRimLag),
-                  gp_Pnt2d(aBackRimU, anAngle));
+      FiniteTopology::AttachIso(aHighTorusRimHelix,
+                                aBackPlanarSupport,
+                                gp_Pnt2d(aBackRimU, anAngle + aHighRimLag),
+                                gp_Pnt2d(aBackRimU, anAngle),
+                                aJoinTolerance);
       const TopoDS_Vertex aBackFoldTerminal =
         aMakeMovedVertex(aBackChordAdaptor.Value(aBackFoldU), anAngle);
-      const TopoDS_Edge aBackChordTerminal = anIsoEdge(aBackPlanarRibbon,
-                                                       aBackPlanarSupport,
-                                                       false,
-                                                       anAngle,
-                                                       aBackFoldU,
-                                                       aBackRimU,
-                                                       aBackFoldTerminal,
-                                                       aHighTorusRimTerminal);
+      const TopoDS_Edge aBackChordTerminal = FiniteTopology::MakeIsoEdge(aBackPlanarRibbon,
+                                                                         aBackPlanarSupport,
+                                                                         false,
+                                                                         anAngle,
+                                                                         aBackFoldU,
+                                                                         aBackRimU,
+                                                                         aBackFoldTerminal,
+                                                                         aHighTorusRimTerminal,
+                                                                         aJoinTolerance);
       const TopoDS_Edge aBackPlaneRecontact =
         BRepSolidSweep::MakePlanarRecontactEdge(aBackChord,
                                                 aBackPlanarSupport,
@@ -3089,13 +3416,13 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                 aHighTorusRimExit,
                                                 aBackFoldTerminal);
       ASSERT_FALSE(aBackPlaneRecontact.IsNull());
-      const TopoDS_Wire aBackPlanarWire = aClosedWire(
+      const TopoDS_Wire aBackPlanarWire = FiniteTopology::MakeClosedWire(
         {aBackPlaneRecontact, aBackChordTerminal, TopoDS::Edge(aHighTorusRimHelix.Reversed())});
       BRepBuilderAPI_MakeFace aBackPlanarFace(aBackPlanarRibbon, aBackPlanarWire, true);
       ASSERT_TRUE(aBackPlanarFace.IsDone());
       TopoDS_Face anOrientedBackPlanar = aBackPlanarFace.Face();
-      if (anEdgeUse(anOrientedBackPlanar, aHighTorusRimHelix)
-          == anEdgeUse(anOrientedHighTorus, aHighTorusRimHelix))
+      if (FiniteTopology::EdgeUse(anOrientedBackPlanar, aHighTorusRimHelix)
+          == FiniteTopology::EdgeUse(anOrientedHighTorus, aHighTorusRimHelix))
       {
         anOrientedBackPlanar.Reverse();
       }
@@ -3145,18 +3472,18 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                      aHighTorusRimTerminal,
                                                      aQTerminal);
       const TopoDS_Wire aBackInitialPlaneWire =
-        aClosedWire({aHighRadialInitial,
-                     TopoDS::Edge(aLowTorusRecontact.Reversed()),
-                     TopoDS::Edge(aLowFilletRecontact.Reversed()),
-                     TopoDS::Edge(aBackLineRecontact.Reversed()),
-                     anInitialBackRadial});
+        FiniteTopology::MakeClosedWire({aHighRadialInitial,
+                                        TopoDS::Edge(aLowTorusRecontact.Reversed()),
+                                        TopoDS::Edge(aLowFilletRecontact.Reversed()),
+                                        TopoDS::Edge(aBackLineRecontact.Reversed()),
+                                        anInitialBackRadial});
       const TopoDS_Wire aBackTerminalPlaneWire =
-        aClosedWire({aBackChordTerminal,
-                     aBackTerminalRim,
-                     aHighRadialPlaneRecontact,
-                     aHighFilletRecontact,
-                     TopoDS::Edge(aHighTorusRecontact.Reversed()),
-                     aBackPlaneRecontact});
+        FiniteTopology::MakeClosedWire({aBackChordTerminal,
+                                        aBackTerminalRim,
+                                        aHighRadialPlaneRecontact,
+                                        aHighFilletRecontact,
+                                        TopoDS::Edge(aHighTorusRecontact.Reversed()),
+                                        aBackPlaneRecontact});
       BRepBuilderAPI_MakeFace aBackInitialPlaneSkin(aBackPlaneSupport.Plane(),
                                                     aBackInitialPlaneWire,
                                                     true),
@@ -3187,18 +3514,21 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                                          aJoinTolerance));
       }
       const TopoDS_Wire aBackInitialTorusWire =
-        aClosedWire({TopoDS::Edge(aLowTorusInitial.Reversed()),
-                     TopoDS::Edge(anInitialBackArc.Reversed()),
-                     anInitialBackFilletSide});
+        FiniteTopology::MakeClosedWire({TopoDS::Edge(aLowTorusInitial.Reversed()),
+                                        TopoDS::Edge(anInitialBackArc.Reversed()),
+                                        anInitialBackFilletSide});
       const TopoDS_Wire aBackTerminalTorusWire =
-        aClosedWire({TopoDS::Edge(aBackTerminalRim.Reversed()),
-                     TopoDS::Edge(aHighTorusTerminal.Reversed()),
-                     aTerminalBackFilletSide,
-                     TopoDS::Edge(aTerminalBackArc.Reversed()),
-                     TopoDS::Edge(aLowTorusTerminal.Reversed()),
-                     TopoDS::Edge(aHighRadialTorusRecontact.Reversed())});
-      TopoDS_Face anOrientedBackInitialTorus  = aMakeSkin(aBackTorusFace, aBackInitialTorusWire),
-                  anOrientedBackTerminalTorus = aMakeSkin(aBackTorusMoved, aBackTerminalTorusWire);
+        FiniteTopology::MakeClosedWire({TopoDS::Edge(aBackTerminalRim.Reversed()),
+                                        TopoDS::Edge(aHighTorusTerminal.Reversed()),
+                                        aTerminalBackFilletSide,
+                                        TopoDS::Edge(aTerminalBackArc.Reversed()),
+                                        TopoDS::Edge(aLowTorusTerminal.Reversed()),
+                                        TopoDS::Edge(aHighRadialTorusRecontact.Reversed())});
+      TopoDS_Face anOrientedBackInitialTorus =
+                    FiniteTopology::MakeSkin(aBackTorusFace, aBackInitialTorusWire, aJoinTolerance),
+                  anOrientedBackTerminalTorus = FiniteTopology::MakeSkin(aBackTorusMoved,
+                                                                         aBackTerminalTorusWire,
+                                                                         aJoinTolerance);
       anOrientedBackInitialTorus.Orientation(aBackTorusFace.Orientation());
       anOrientedBackTerminalTorus.Orientation(aBackTorusMoved.Orientation());
       for (const TopoDS_Face& aPatchFace : {anOrientedBackInitialPlane,
@@ -3242,13 +3572,7 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         EXPECT_EQ(aReverseCount, 1) << anIndex;
       }
       ASSERT_TRUE(BRep_Tool::IsClosed(aPatch));
-      aPatch.Closed(true);
-      ASSERT_TRUE(BRepCheck_Analyzer(aPatch).IsValid());
-      TopoDS_Solid aClosedCutter;
-      aPatchBuilder.MakeSolid(aClosedCutter);
-      aPatchBuilder.Add(aClosedCutter, aPatch);
-      ASSERT_TRUE(BRepLib::OrientClosedSolid(aClosedCutter));
-      ASSERT_TRUE(BRepCheck_Analyzer(aClosedCutter).IsValid());
+      const TopoDS_Solid aClosedCutter = FiniteTopology::MakeClosedSolid(aPatch);
       std::clog << "Back reconstruction: closed solid valid, checking self-interference"
                 << std::endl;
       BRepAlgoAPI_Check aClosedCheck;

@@ -483,7 +483,10 @@ public:
     {
       return {myGenerator.PlaneEquation(theU, theLag), aMoved};
     }
-    return {Dot(myNormal, aMoved - myPlaneOrigin), aMoved};
+    else
+    {
+      return {Dot(myNormal, aMoved - myPlaneOrigin), aMoved};
+    }
   }
 
   double Root(double theU) const
@@ -577,6 +580,19 @@ public:
 
   Jet PlaneEquation(const Jet& theD, const Jet& theLag) const
   {
+    // The low branch is separated from the limiting zero-lag rim. The direct
+    // distance avoids the conditioned equation's tangent singularity at
+    // d=pi/2 and permits a bracket extending to the cone junction.
+    if (mySign < 0.)
+    {
+      const Vector aG      = Evaluate(theD) - myOrigin;
+      const Vector anAxial = Dot(aG, myOmega) * myOmega;
+      const Vector aRadial = aG - anAxial;
+      const Vector aMoved  = anAxial + Series(theLag, 0, false) * aRadial
+                             + Series(theLag, 1, true) * Cross(myOmega, aRadial)
+                             + (myRise * theLag) * myOmega;
+      return Dot(mySpindle, aMoved - (myCenter - myOrigin - myMinor * mySpindle));
+    }
     const Jet    aSin = Series(theD, 1, true), aCos = Series(theD, 0, false);
     const Vector aG        = Evaluate(theD) - myOrigin;
     const Vector anE       = (Jet(1.) / (myMajor + myMinor * aSin))

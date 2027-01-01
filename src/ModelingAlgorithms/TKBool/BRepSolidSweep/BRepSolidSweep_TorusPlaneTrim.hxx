@@ -107,13 +107,16 @@ inline Interval SquareRoot(Interval theLeft)
   return Enclose(std::sqrt(theLeft.Low), std::sqrt(theLeft.High));
 }
 
-//! One directional derivative propagated through interval expressions.
+//! Directional derivatives propagated through outward-rounded intervals.
+//! Second derivatives are optional, for bounded interpolation along a span.
 struct Jet
 {
   Interval Value;
   Interval Derivative;
+  Interval Second;
+  bool     HasSecond = false;
 
-  Jet(double theValue = 0.0)
+  Jet(double theValue = 0.)
       : Value(theValue)
   {
   }
@@ -123,40 +126,87 @@ struct Jet
         Derivative(theDerivative)
   {
   }
+
+  Jet(Interval theValue, Interval theDerivative, Interval theSecond)
+      : Value(theValue),
+        Derivative(theDerivative),
+        Second(theSecond),
+        HasSecond(true)
+  {
+  }
 };
 
 inline Jet operator+(Jet theLeft, Jet theRight)
 {
-  return {theLeft.Value + theRight.Value, theLeft.Derivative + theRight.Derivative};
+  Jet aResult(theLeft.Value + theRight.Value, theLeft.Derivative + theRight.Derivative);
+  if (theLeft.HasSecond || theRight.HasSecond)
+  {
+    aResult.Second    = theLeft.Second + theRight.Second;
+    aResult.HasSecond = true;
+  }
+  return aResult;
 }
 
 inline Jet operator-(Jet theLeft, Jet theRight)
 {
-  return {theLeft.Value - theRight.Value, theLeft.Derivative - theRight.Derivative};
+  Jet aResult(theLeft.Value - theRight.Value, theLeft.Derivative - theRight.Derivative);
+  if (theLeft.HasSecond || theRight.HasSecond)
+  {
+    aResult.Second    = theLeft.Second - theRight.Second;
+    aResult.HasSecond = true;
+  }
+  return aResult;
 }
 
 inline Jet operator-(Jet theLeft)
 {
-  return {-theLeft.Value, -theLeft.Derivative};
+  Jet aResult(-theLeft.Value, -theLeft.Derivative);
+  if (theLeft.HasSecond)
+  {
+    aResult.Second    = -theLeft.Second;
+    aResult.HasSecond = true;
+  }
+  return aResult;
 }
 
 inline Jet operator*(Jet theLeft, Jet theRight)
 {
-  return {theLeft.Value * theRight.Value,
-          theLeft.Derivative * theRight.Value + theLeft.Value * theRight.Derivative};
+  Jet aResult(theLeft.Value * theRight.Value,
+              theLeft.Derivative * theRight.Value + theLeft.Value * theRight.Derivative);
+  if (theLeft.HasSecond || theRight.HasSecond)
+  {
+    aResult.Second = theLeft.Second * theRight.Value + 2. * theLeft.Derivative * theRight.Derivative
+                     + theLeft.Value * theRight.Second;
+    aResult.HasSecond = true;
+  }
+  return aResult;
 }
 
 inline Jet operator/(Jet theLeft, Jet theRight)
 {
-  return {theLeft.Value / theRight.Value,
-          (theLeft.Derivative * theRight.Value - theLeft.Value * theRight.Derivative)
-            / (theRight.Value * theRight.Value)};
+  Jet aResult(theLeft.Value / theRight.Value,
+              (theLeft.Derivative * theRight.Value - theLeft.Value * theRight.Derivative)
+                / (theRight.Value * theRight.Value));
+  if (theLeft.HasSecond || theRight.HasSecond)
+  {
+    aResult.Second    = (theLeft.Second - aResult.Value * theRight.Second
+                         - 2. * aResult.Derivative * theRight.Derivative)
+                        / theRight.Value;
+    aResult.HasSecond = true;
+  }
+  return aResult;
 }
 
 inline Jet SquareRoot(Jet theLeft)
 {
   const Interval aRoot = SquareRoot(theLeft.Value);
-  return {aRoot, theLeft.Derivative / (Interval(2.0) * aRoot)};
+  Jet            aResult(aRoot, theLeft.Derivative / (2. * aRoot));
+  if (theLeft.HasSecond)
+  {
+    aResult.Second = (theLeft.Second - 2. * aResult.Derivative * aResult.Derivative) / (2. * aRoot);
+    aResult.HasSecond = true;
+  }
+  return aResult;
 }
 
 //! Eight alternating terms suffice on |x| <= 0.6 and twelve on |x| <= 2.
@@ -168,23 +218,44 @@ inline Jet Series(Jet theX, int theOffset, bool theOdd)
   {
     throw Standard_ConstructionError("Torus plane series argument outside certified range");
   }
-  const auto aCoefficient = [&](int theIndex) {
-    const int aFactorialIndex = 2 * theIndex + theOffset;
-    if (aFactorialIndex <= 17)
+  // Coefficients do not depend on the interval. Keep their outward-rounded
+  // enclosures once rather than rebuilding factorials for every root test.
+  static const auto THE_COEFFICIENTS = []() {
+    std::array<std::array<Interval, 12>, 4> aTable;
+    for (int anOffset = 0; anOffset < 4; ++anOffset)
     {
-      double aFactorial = 1.;
-      for (int anIndex = 2; anIndex <= aFactorialIndex; ++anIndex)
+      for (int anIndex = 0; anIndex < 12; ++anIndex)
       {
-        aFactorial *= anIndex;
+        const int      aFactorialIndex = 2 * anIndex + anOffset;
+        const Interval aSign(anIndex % 2 == 0 ? 1. : -1.);
+        if (aFactorialIndex <= 17)
+        {
+          double aFactorial = 1.;
+          for (int aFactor = 2; aFactor <= aFactorialIndex; ++aFactor)
+          {
+            aFactorial *= aFactor;
+          }
+          aTable[anOffset][anIndex] = aSign / Interval(aFactorial);
+        }
+        else
+        {
+          Interval aFactorial = 1.;
+          for (int aFactor = 2; aFactor <= aFactorialIndex; ++aFactor)
+          {
+            aFactorial = aFactorial * Interval(aFactor);
+          }
+          aTable[anOffset][anIndex] = aSign / aFactorial;
+        }
       }
-      return Jet(Interval(theIndex % 2 == 0 ? 1. : -1.) / Interval(aFactorial));
     }
-    Interval aFactorial = 1.0;
-    for (int anIndex = 2; anIndex <= aFactorialIndex; ++anIndex)
-    {
-      aFactorial = aFactorial * Interval(anIndex);
-    }
-    return Jet(Interval(theIndex % 2 == 0 ? 1.0 : -1.0) / aFactorial);
+    return aTable;
+  }();
+  if (theOffset < 0 || theOffset >= 4)
+  {
+    throw Standard_ConstructionError("Unsupported short trigonometric series");
+  }
+  const auto aCoefficient = [&](int theIndex) {
+    return Jet(THE_COEFFICIENTS[theOffset][theIndex]);
   };
   const Jet aSquare  = theX * theX;
   const int aHighest = theX.Value.AbsMax() <= 0.6 ? 7 : 11;
@@ -198,6 +269,14 @@ inline Jet Series(Jet theX, int theOffset, bool theOdd)
     aResult = aResult * theX;
   }
   const Interval aRemainder(-1.0e-14, 1.0e-14);
+  if (theX.HasSecond)
+  {
+    const Interval aSecondRemainder(-2.e-14, 2.e-14);
+    return {aResult.Value + aRemainder,
+            aResult.Derivative + aRemainder * theX.Derivative,
+            aResult.Second + aSecondRemainder * theX.Derivative * theX.Derivative
+              + aRemainder * theX.Second};
+  }
   return {aResult.Value + aRemainder, aResult.Derivative + aRemainder * theX.Derivative};
 }
 

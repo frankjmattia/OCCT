@@ -1018,7 +1018,9 @@ inline std::optional<double> PlanarRecontactFraction(const gp_Pnt& theFirst,
   {
     throw Standard_ConstructionError("Could not resolve planar screw recontact");
   }
-  return aFraction >= 0.0 && aFraction <= 1.0 ? std::optional<double>(aFraction) : std::nullopt;
+  return aFraction >= -Precision::PConfusion() && aFraction <= 1.0 + Precision::PConfusion()
+           ? std::optional<double>(std::clamp(aFraction, 0., 1.))
+           : std::nullopt;
 }
 
 //! An isolated intersection of the moved contact chord with a stationary face.
@@ -2233,7 +2235,9 @@ inline TopoDS_Edge MakePlanarRecontactEdge(const TopoDS_Edge&           theChord
                                            double                       theFixedAngle,
                                            const OrbitInterval&         theLag,
                                            double                       theTolerance,
-                                           const Message_ProgressRange& theRange = {})
+                                           const Message_ProgressRange& theRange       = {},
+                                           const TopoDS_Vertex&         theFirstVertex = {},
+                                           const TopoDS_Vertex&         theLastVertex  = {})
 {
   if (theRange.UserBreak())
   {
@@ -2381,7 +2385,18 @@ inline TopoDS_Edge MakePlanarRecontactEdge(const TopoDS_Edge&           theChord
     new Geom2d_BSplineCurve(aRibbonPoints, aKnots, aMults, 1);
   const occ::handle<Geom2d_BSplineCurve> anEndpointCurve =
     new Geom2d_BSplineCurve(anEndpointPoints, aKnots, aMults, 1);
-  BRepBuilderAPI_MakeEdge anEdgeBuilder(aCurve);
+  if (theFirstVertex.IsNull() != theLastVertex.IsNull()
+      || (!theFirstVertex.IsNull()
+          && (BRep_Tool::Pnt(theFirstVertex).Distance(aPoints(1)) > theTolerance
+              || BRep_Tool::Pnt(theLastVertex).Distance(aPoints(aCount)) > theTolerance)))
+  {
+    throw Standard_ConstructionError("Planar recontact misses shared endpoints");
+  }
+  BRepBuilderAPI_MakeEdge anEdgeBuilder(aCurve,
+                                        theFirstVertex,
+                                        theLastVertex,
+                                        theLag.First,
+                                        theLag.Last);
   if (!anEdgeBuilder.IsDone())
   {
     throw Standard_ConstructionError("Could not build planar screw recontact edge");

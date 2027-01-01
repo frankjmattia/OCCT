@@ -24,6 +24,10 @@
 #include <Geom2d_Curve.hxx>
 #include <GeomAPI_ProjectPointOnCurve.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Common.hxx>
+#include <BRepGProp.hxx>
+#include <GProp_GProps.hxx>
+#include <BRepLib.hxx>
 #include <BRepAlgoAPI_Check.hxx>
 #include <BRep_Builder.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
@@ -73,6 +77,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <optional>
 
@@ -2392,7 +2397,943 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                      TopoDS::Edge(aTerminalBackRadial.Reversed()),
                      TopoDS::Edge(aSpindleBackJoin.Reversed())});
       EXPECT_TRUE(aBackRemainingWire.Closed());
-      EXPECT_TRUE(BRepAlgoAPI_Check(aPatch, false, true).IsValid());
+      // Both short back fillet contacts have isolated nonzero plane visits.
+      // Preserve their original angle as the ribbon's first parameter.
+      const TopoDS_Face aBackPlaneMoved =
+        TopoDS::Face(aBackPlaneFace.Moved(TopLoc_Location(aTerminalPlacement)));
+      const double  aBackV0     = aBackDomain.V0;
+      const gp_Circ aLowCircle  = BRepAdaptor_Curve(anInitialBackFilletSharp).Circle();
+      const gp_Circ aHighCircle = BRepAdaptor_Curve(aTerminalBackFilletSharp)
+                                    .Circle()
+                                    .Transformed(aTerminalPlacement.Inverted());
+      const BRepSolidSweep::SharpPlaneTrim::CircleGenerator aLowArc(aLowCircle,
+                                                                    aBackV0,
+                                                                    aLowBackFilletV),
+        aHighArc(aHighCircle, aBackV0, aHighBackFilletV);
+      const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch
+        aLowArcBranch(aLowArc, aBackPlaneSupport.Plane(), anAxis, aRise, 1.30, 1.34);
+      const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch
+                   aHighArcBranch(aHighArc, aBackPlaneSupport.Plane(), anAxis, aRise, -1.91, -1.88);
+      const double aLowArcEnd    = aLowArcBranch.Root(aLowBackFilletV),
+                   aHighArcStart = aHighArcBranch.Root(aBackV0),
+                   aHighArcEnd   = aHighArcBranch.Root(aHighBackFilletV);
+      EXPECT_NEAR(aLowArcBranch.Root(aBackV0), aBackEntry, 1.e-8);
+      EXPECT_NEAR(aLowArcEnd, 1.32368603528, 1.e-8);
+      EXPECT_NEAR(aHighArcStart, -1.89411110451, 1.e-8);
+      EXPECT_NEAR(aHighArcEnd, -1.89285108317, 1.e-8);
+      const auto aLowArcRibbon =
+        BRepSolidSweep::FitScrewContactRibbon(aLowArc.Fit(0.05 * aJoinTolerance),
+                                              anAxis,
+                                              aRise,
+                                              anAngle,
+                                              0.05 * aJoinTolerance);
+      const auto aHighArcRibbon =
+        BRepSolidSweep::FitScrewContactRibbon(aHighArc.Fit(0.05 * aJoinTolerance),
+                                              anAxis,
+                                              aRise,
+                                              anAngle,
+                                              0.05 * aJoinTolerance);
+      const TopoDS_Face aLowArcSupport =
+                          BRepBuilderAPI_MakeFace(aLowArcRibbon, Precision::Confusion()).Face(),
+                        aHighArcSupport =
+                          BRepBuilderAPI_MakeFace(aHighArcRibbon, Precision::Confusion()).Face();
+      anAttachIso(anInitialBackFilletSharp,
+                  aLowArcSupport,
+                  gp_Pnt2d(aBackV0, 0.),
+                  gp_Pnt2d(aLowBackFilletV, 0.));
+      anAttachIso(aBackRimHelix,
+                  aLowArcSupport,
+                  gp_Pnt2d(aBackV0, 0.),
+                  gp_Pnt2d(aBackV0, aBackEntry));
+      anAttachIso(aTerminalBackFilletSharp,
+                  aHighArcSupport,
+                  gp_Pnt2d(aBackV0, anAngle),
+                  gp_Pnt2d(aHighBackFilletV, anAngle));
+      const auto aMakeMovedVertex = [&](const gp_Pnt& thePoint, double theTime) {
+        return BRepBuilderAPI_MakeVertex(
+                 thePoint.Rotated(anAxis, theTime)
+                   .Translated((theTime * aRise) * gp_Vec(anAxis.Direction())))
+          .Vertex();
+      };
+      const TopoDS_Vertex aLowFilletEntry =
+        aMakeMovedVertex(BRep_Tool::Pnt(aLowBackFillet), aLowArcEnd);
+      const TopoDS_Vertex aHighRimExit =
+        aMakeMovedVertex(BRep_Tool::Pnt(aHighBackRim).Transformed(aTerminalPlacement.Inverted()),
+                         anAngle + aHighArcStart);
+      const TopoDS_Vertex aHighFilletExit =
+        aMakeMovedVertex(BRep_Tool::Pnt(aHighBackFillet).Transformed(aTerminalPlacement.Inverted()),
+                         anAngle + aHighArcEnd);
+      const TopoDS_Edge aLowFilletHelix  = anIsoEdge(aLowArcRibbon,
+                                                     aLowArcSupport,
+                                                     true,
+                                                     aLowBackFilletV,
+                                                     0.,
+                                                     aLowArcEnd,
+                                                     aLowBackFillet,
+                                                     aLowFilletEntry);
+      const TopoDS_Edge aHighRimHelix    = anIsoEdge(aHighArcRibbon,
+                                                     aHighArcSupport,
+                                                     true,
+                                                     aBackV0,
+                                                     anAngle + aHighArcStart,
+                                                     anAngle,
+                                                     aHighRimExit,
+                                                     aHighBackRim);
+      const TopoDS_Edge aHighFilletHelix = anIsoEdge(aHighArcRibbon,
+                                                     aHighArcSupport,
+                                                     true,
+                                                     aHighBackFilletV,
+                                                     anAngle + aHighArcEnd,
+                                                     anAngle,
+                                                     aHighFilletExit,
+                                                     aHighBackFillet);
+      const TopoDS_Edge aLowFilletRecontact =
+        BRepSolidSweep::SharpPlaneTrim::MakeImplicitPlaneEdge(aLowArcBranch,
+                                                              aBackPlaneFace,
+                                                              aBackPlaneFace,
+                                                              aLowArcSupport,
+                                                              aBackV0,
+                                                              aLowBackFilletV,
+                                                              0.,
+                                                              aBackRimEntry,
+                                                              aLowFilletEntry,
+                                                              aJoinTolerance);
+      const TopoDS_Edge aHighFilletRecontact =
+        BRepSolidSweep::SharpPlaneTrim::MakeImplicitPlaneEdge(aHighArcBranch,
+                                                              aBackPlaneFace,
+                                                              aBackPlaneMoved,
+                                                              aHighArcSupport,
+                                                              aBackV0,
+                                                              aHighBackFilletV,
+                                                              anAngle,
+                                                              aHighRimExit,
+                                                              aHighFilletExit,
+                                                              aJoinTolerance);
+      ASSERT_FALSE(aLowFilletRecontact.IsNull());
+      ASSERT_FALSE(aHighFilletRecontact.IsNull());
+      const TopoDS_Wire aLowArcWire  = aClosedWire({aBackRimHelix,
+                                                    aLowFilletRecontact,
+                                                    TopoDS::Edge(aLowFilletHelix.Reversed()),
+                                                    anInitialBackFilletSharp});
+      const TopoDS_Wire aHighArcWire = aClosedWire({aHighRimHelix,
+                                                    aTerminalBackFilletSharp,
+                                                    TopoDS::Edge(aHighFilletHelix.Reversed()),
+                                                    TopoDS::Edge(aHighFilletRecontact.Reversed())});
+      BRepBuilderAPI_MakeFace aLowArcFace(aLowArcRibbon, aLowArcWire, true),
+        aHighArcFace(aHighArcRibbon, aHighArcWire, true);
+      ASSERT_TRUE(aLowArcFace.IsDone());
+      ASSERT_TRUE(aHighArcFace.IsDone());
+      TopoDS_Face anOrientedLowArc = aLowArcFace.Face(), anOrientedHighArc = aHighArcFace.Face();
+      if (anEdgeUse(anOrientedLowArc, anInitialBackFilletSharp)
+          == anEdgeUse(anOrientedLowSide, anInitialBackFilletSharp))
+      {
+        anOrientedLowArc.Reverse();
+      }
+      if (anEdgeUse(anOrientedHighArc, aTerminalBackFilletSharp)
+          == anEdgeUse(anOrientedHighSide, aTerminalBackFilletSharp))
+      {
+        anOrientedHighArc.Reverse();
+      }
+      EXPECT_NE(anEdgeUse(anOrientedLowArc, aBackRimHelix),
+                anEdgeUse(anOrientedBackLine, aBackRimHelix));
+      const auto aCheckArc = [&](const auto&        theBranch,
+                                 const auto&        theGenerator,
+                                 const TopoDS_Face& theFace,
+                                 const TopoDS_Edge& theEdge,
+                                 double             theLast,
+                                 bool               isTerminal) {
+        double     aFirst, aEnd;
+        const auto aCurve = BRep_Tool::Curve(theEdge, aFirst, aEnd);
+        ASSERT_FALSE(aCurve.IsNull());
+        for (int anIndex = 1; anIndex < 19; ++anIndex)
+        {
+          const double aU   = aBackV0 + (theLast - aBackV0) * anIndex / 19.;
+          const double aLag = theBranch.Root(aU);
+          const gp_Pnt aGeneratorPoint =
+            BRepSolidSweep::TorusPlaneTrim::Point(theGenerator.Evaluate(Jet(aU)));
+          const auto aBand = BRepSolidSweep::FiniteContactBand(
+            anOracle.Occupied(aGeneratorPoint, anAxis, aRise, -anAngle, anAngle, true),
+            anAngle);
+          ASSERT_TRUE(aBand.has_value());
+          EXPECT_NEAR(aBand->First, isTerminal ? anAngle + aLag : 0., 1.e-7);
+          EXPECT_NEAR(aBand->Last, isTerminal ? anAngle : aLag, 1.e-7);
+          const gp_Pnt aExact =
+            BRepSolidSweep::TorusPlaneTrim::Point(theBranch.Evaluate(Jet(aU), Jet(aLag)).Recontact);
+          EXPECT_LT(aCurve->Value(aU).Distance(isTerminal ? aExact.Transformed(aTerminalPlacement)
+                                                          : aExact),
+                    aJoinTolerance);
+          EXPECT_EQ(BRepClass_FaceClassifier(theFace,
+                                             gp_Pnt2d(aU, 0.5 * (aBand->First + aBand->Last)),
+                                             Precision::PConfusion())
+                      .State(),
+                    TopAbs_IN);
+          EXPECT_EQ(BRepClass_FaceClassifier(
+                      theFace,
+                      gp_Pnt2d(aU, isTerminal ? 0.5 * aBand->First : 0.5 * (aBand->Last + anAngle)),
+                      Precision::PConfusion())
+                      .State(),
+                    TopAbs_OUT);
+        }
+      };
+      aCheckArc(aLowArcBranch,
+                aLowArc,
+                anOrientedLowArc,
+                aLowFilletRecontact,
+                aLowBackFilletV,
+                false);
+      aCheckArc(aHighArcBranch,
+                aHighArc,
+                anOrientedHighArc,
+                aHighFilletRecontact,
+                aHighBackFilletV,
+                true);
+      aPatchBuilder.Add(aPatch, anOrientedLowArc);
+      aPatchBuilder.Add(aPatch, anOrientedHighArc);
+      EXPECT_TRUE(BRepCheck_Analyzer(aPatch).IsValid());
+      aPatchEdges.Clear();
+      aPatchVertices.Clear();
+      TopExp::MapShapes(aPatch, TopAbs_EDGE, aPatchEdges);
+      TopExp::MapShapes(aPatch, TopAbs_VERTEX, aPatchVertices);
+      EXPECT_EQ(aPatchEdges.Extent(), 45);
+      EXPECT_EQ(aPatchVertices.Extent(), 30);
+      const TopoDS_Wire aRemainingBackArcs =
+        aClosedWire({TopoDS::Edge(anInitialBackRadial.Reversed()),
+                     aBackLineRecontact,
+                     aLowFilletRecontact,
+                     TopoDS::Edge(aLowFilletHelix.Reversed()),
+                     TopoDS::Edge(anInitialBackFilletSide.Reversed()),
+                     anInitialBackArc,
+                     aConeBackJoin,
+                     aTerminalBackArc,
+                     TopoDS::Edge(aTerminalBackFilletSide.Reversed()),
+                     TopoDS::Edge(aHighFilletHelix.Reversed()),
+                     TopoDS::Edge(aHighFilletRecontact.Reversed()),
+                     aHighRimHelix,
+                     TopoDS::Edge(aTerminalBackRadial.Reversed()),
+                     TopoDS::Edge(aSpindleBackJoin.Reversed())});
+      EXPECT_TRUE(aRemainingBackArcs.Closed());
+      std::clog << "Back reconstruction: circular sharp contacts closed" << std::endl;
+      // The low torus recontacts the initial cap up to the high radial
+      // junction, while the high torus leaves from the terminal cap.
+      const double aLowD = aLowBackFilletV - aBackV0, aHighD = aHighBackFilletV - aBackV0,
+                   aConeD = aBackDomain.V1 - aBackV0;
+      const BRepSolidSweep::SharpPlaneTrim::BackTorusGenerator aLowTorusGenerator(aBackTorus,
+                                                                                  anAxis,
+                                                                                  aRise,
+                                                                                  false),
+        aHighTorusGenerator(aBackTorus, anAxis, aRise, true);
+      using BRepSolidSweep::TorusPlaneTrim::Point;
+      EXPECT_LT(
+        Point(aLowTorusGenerator.Evaluate(Jet(aLowD))).Distance(BRep_Tool::Pnt(aLowBackFillet)),
+        aJoinTolerance);
+      EXPECT_LT(Point(aLowTorusGenerator.Evaluate(Jet(aConeD)))
+                  .Distance(BRep_Tool::Pnt(aBackGeneratorStart)),
+                aJoinTolerance);
+      EXPECT_LT(Point(aHighTorusGenerator.Evaluate(Jet(aHighD)))
+                  .Transformed(aTerminalPlacement)
+                  .Distance(BRep_Tool::Pnt(aHighBackFillet)),
+                aJoinTolerance);
+      const auto aBackGenerators = BRepSolidSweep::FitRevolvedGenerators(aBackTorusFace,
+                                                                         aVelocity,
+                                                                         0.05 * aJoinTolerance,
+                                                                         513);
+      ASSERT_EQ(aBackGenerators.size(), 2u);
+      occ::handle<Geom_BSplineCurve> aLowTorusCurve, aHighTorusCurve;
+      for (const auto& aGenerator : aBackGenerators)
+      {
+        if (aGenerator->Value(aGenerator->FirstParameter()).Distance(BRep_Tool::Pnt(aLowBackFillet))
+            < aJoinTolerance)
+        {
+          aLowTorusCurve = aGenerator;
+        }
+        else if (aGenerator->Value(aGenerator->LastParameter())
+                   .Transformed(aTerminalPlacement)
+                   .Distance(BRep_Tool::Pnt(aHighBackFillet))
+                 < aJoinTolerance)
+        {
+          aHighTorusCurve = aGenerator;
+        }
+      }
+      ASSERT_FALSE(aLowTorusCurve.IsNull());
+      ASSERT_FALSE(aHighTorusCurve.IsNull());
+      const auto aLowTorusRibbon  = BRepSolidSweep::FitScrewContactRibbon(aLowTorusCurve,
+                                                                          anAxis,
+                                                                          aRise,
+                                                                          anAngle,
+                                                                          0.05 * aJoinTolerance),
+                 aHighTorusRibbon = BRepSolidSweep::FitScrewContactRibbon(aHighTorusCurve,
+                                                                          anAxis,
+                                                                          aRise,
+                                                                          anAngle,
+                                                                          0.05 * aJoinTolerance);
+      const TopoDS_Face aLowTorusSupport =
+                          BRepBuilderAPI_MakeFace(aLowTorusRibbon, Precision::Confusion()).Face(),
+                        aHighTorusSupport =
+                          BRepBuilderAPI_MakeFace(aHighTorusRibbon, Precision::Confusion()).Face();
+      const auto        aLowMap = [&](double theD) {
+        return 2. * std::asin(std::sqrt(std::clamp((theD - aLowD) / (aConeD - aLowD), 0., 1.)))
+               / aPi;
+      };
+      const auto aHighMap = [&](double theD) {
+        return 2. * std::asin(std::sqrt(std::clamp(theD / aHighD, 0., 1.))) / aPi;
+      };
+      ASSERT_NEAR(aLowTorusCurve->FirstParameter(), 0., Precision::PConfusion());
+      ASSERT_NEAR(aLowTorusCurve->LastParameter(), 1., Precision::PConfusion());
+      ASSERT_NEAR(aHighTorusCurve->FirstParameter(), 0., Precision::PConfusion());
+      ASSERT_NEAR(aHighTorusCurve->LastParameter(), 1., Precision::PConfusion());
+      const BRepSolidSweep::SharpPlaneTrim::LagPlaneBranch aLowTorusBranch(
+        aLowTorusGenerator,
+        aBackPlaneSupport.Plane(),
+        anAxis,
+        aRise,
+        aLowD - 0.0001,
+        0.75,
+        false);
+      const BRepSolidSweep::SharpPlaneTrim::LagPlaneBranch aHighTorusBranch(
+        aHighTorusGenerator,
+        aBackPlaneSupport.Plane(),
+        anAxis,
+        aRise,
+        -0.0001,
+        aHighD + 0.01,
+        true);
+      EXPECT_NEAR(aLowTorusBranch.Root(aLowArcEnd), aLowD, 1.e-8);
+      EXPECT_NEAR(aHighTorusBranch.Root(-aHighArcEnd), aHighD, 1.e-8);
+      const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch
+        aRimExitBranch(aHighTorusGenerator, aBackPlaneSupport.Plane(), anAxis, aRise, -0.04, -0.02);
+      const double aHighRimLag = aRimExitBranch.Root(0.);
+      EXPECT_NEAR(aHighRimLag, -0.02851085069, 1.e-8);
+      const gp_Pln aHighSourcePlane = BRepAdaptor_Surface(aHighSideFace).Plane();
+      const auto   aJunctionSide    = [&](double theLag) {
+        const double aD = aLowTorusBranch.Root(theLag);
+        return gp_Vec(aHighSourcePlane.Location(),
+                      Point(aLowTorusBranch.Evaluate(Jet(theLag), Jet(aD)).Recontact))
+          .Dot(gp_Vec(aHighSourcePlane.Axis().Direction()));
+      };
+      double       aJLo = 1.9761, aJHi = 1.9763;
+      const double aJStart = aJunctionSide(aJLo);
+      ASSERT_LT(aJStart * aJunctionSide(aJHi), 0.);
+      for (int anIndex = 0; anIndex < 60; ++anIndex)
+      {
+        const double aMid = 0.5 * (aJLo + aJHi);
+        if (aJunctionSide(aMid) * aJStart > 0.)
+        {
+          aJLo = aMid;
+        }
+        else
+        {
+          aJHi = aMid;
+        }
+      }
+      const double aJLag = 0.5 * (aJLo + aJHi), aJD = aLowTorusBranch.Root(aJLag),
+                   aJU = aLowMap(aJD);
+      EXPECT_NEAR(aJLag, 1.97620802530427, 1.e-8);
+      EXPECT_NEAR(aJD, 0.734823835911563, 1.e-8);
+      const gp_Pnt aJSource     = Point(aLowTorusGenerator.Evaluate(Jet(aJD)));
+      const gp_Pnt aJStationary = Point(aLowTorusBranch.Evaluate(Jet(aJLag), Jet(aJD)).Recontact);
+      const gp_Pnt aHighRimSource =
+        BRep_Tool::Pnt(aHighBackRim).Transformed(aTerminalPlacement.Inverted());
+      const gp_Vec aHighRadialDirection = gp_Vec(aBase, aHighRimSource).Normalized();
+      const double aJRadius             = gp_Vec(aBase, aJStationary).Dot(aHighRadialDirection);
+      EXPECT_NEAR(aJRadius, 2.92031353544699, 1.e-8);
+      const gp_Pnt aJOnRadial = aBase.Translated(aJRadius * aHighRadialDirection);
+      ASSERT_LT(aJOnRadial.Distance(aJStationary), aJoinTolerance);
+      const TopoDS_Vertex aJunctionInitial      = BRepBuilderAPI_MakeVertex(aJOnRadial).Vertex(),
+                          aJunctionTerminal     = aMakeMovedVertex(aJSource, anAngle);
+      const gp_Pnt        aHighRimGenerator     = Point(aHighTorusGenerator.Evaluate(Jet(0.)));
+      const TopoDS_Vertex aHighTorusRimTerminal = aMakeMovedVertex(aHighRimGenerator, anAngle),
+                          aHighTorusRimExit =
+                            aMakeMovedVertex(aHighRimGenerator, anAngle + aHighRimLag);
+      anAttachIso(aConeBackJoin, aLowTorusSupport, gp_Pnt2d(1., 0.), gp_Pnt2d(1., anAngle));
+      anAttachIso(aLowFilletHelix, aLowTorusSupport, gp_Pnt2d(0., 0.), gp_Pnt2d(0., aLowArcEnd));
+      anAttachIso(aHighFilletHelix,
+                  aHighTorusSupport,
+                  gp_Pnt2d(1., anAngle + aHighArcEnd),
+                  gp_Pnt2d(1., anAngle));
+      const TopoDS_Edge aLowTorusInitial   = anIsoEdge(aLowTorusRibbon,
+                                                       aLowTorusSupport,
+                                                       false,
+                                                       0.,
+                                                       1.,
+                                                       0.,
+                                                       aBackGeneratorStart,
+                                                       aLowBackFillet);
+      const TopoDS_Edge aLowTorusTerminal  = anIsoEdge(aLowTorusRibbon,
+                                                       aLowTorusSupport,
+                                                       false,
+                                                       anAngle,
+                                                       aJU,
+                                                       1.,
+                                                       aJunctionTerminal,
+                                                       aBackGeneratorEnd);
+      const TopoDS_Edge aLowTorusJoin      = anIsoEdge(aLowTorusRibbon,
+                                                       aLowTorusSupport,
+                                                       true,
+                                                       aJU,
+                                                       aJLag,
+                                                       anAngle,
+                                                       aJunctionInitial,
+                                                       aJunctionTerminal);
+      const TopoDS_Edge aHighTorusTerminal = anIsoEdge(aHighTorusRibbon,
+                                                       aHighTorusSupport,
+                                                       false,
+                                                       anAngle,
+                                                       1.,
+                                                       0.,
+                                                       aHighBackFillet,
+                                                       aHighTorusRimTerminal);
+      const TopoDS_Edge aHighTorusRimHelix = anIsoEdge(aHighTorusRibbon,
+                                                       aHighTorusSupport,
+                                                       true,
+                                                       0.,
+                                                       anAngle + aHighRimLag,
+                                                       anAngle,
+                                                       aHighTorusRimExit,
+                                                       aHighTorusRimTerminal);
+      const TopoDS_Edge aLowTorusRecontact = BRepSolidSweep::SharpPlaneTrim::MakeMappedPlaneEdge(
+        aLowTorusBranch,
+        aBackPlaneFace,
+        aBackPlaneFace,
+        aLowTorusSupport,
+        aLowArcEnd,
+        aJLag,
+        0.,
+        aLowFilletEntry,
+        aJunctionInitial,
+        aJoinTolerance,
+        [&](double theLag, double theD) {
+          return gp_Pnt2d(theLag == aLowArcEnd ? 0. : aLowMap(theD), theLag);
+        });
+      const TopoDS_Edge aHighTorusRecontact = BRepSolidSweep::SharpPlaneTrim::MakeMappedPlaneEdge(
+        aHighTorusBranch,
+        aBackPlaneFace,
+        aBackPlaneMoved,
+        aHighTorusSupport,
+        -aHighRimLag,
+        -aHighArcEnd,
+        anAngle,
+        aHighTorusRimExit,
+        aHighFilletExit,
+        aJoinTolerance,
+        [&](double theLag, double theD) {
+          return gp_Pnt2d(theLag == -aHighRimLag ? 0.
+                                                 : (theLag == -aHighArcEnd ? 1. : aHighMap(theD)),
+                          anAngle - theLag);
+        });
+      ASSERT_FALSE(aLowTorusRecontact.IsNull());
+      ASSERT_FALSE(aHighTorusRecontact.IsNull());
+      const TopoDS_Wire aLowTorusWire  = aClosedWire({aLowTorusInitial,
+                                                      aLowFilletHelix,
+                                                      aLowTorusRecontact,
+                                                      aLowTorusJoin,
+                                                      aLowTorusTerminal,
+                                                      TopoDS::Edge(aConeBackJoin.Reversed())});
+      const TopoDS_Wire aHighTorusWire = aClosedWire({aHighFilletHelix,
+                                                      aHighTorusTerminal,
+                                                      TopoDS::Edge(aHighTorusRimHelix.Reversed()),
+                                                      aHighTorusRecontact});
+      BRepBuilderAPI_MakeFace aLowTorusFace(aLowTorusRibbon, aLowTorusWire, true),
+        aHighTorusFace(aHighTorusRibbon, aHighTorusWire, true);
+      ASSERT_TRUE(aLowTorusFace.IsDone());
+      ASSERT_TRUE(aHighTorusFace.IsDone());
+      TopoDS_Face anOrientedLowTorus  = aLowTorusFace.Face(),
+                  anOrientedHighTorus = aHighTorusFace.Face();
+      if (anEdgeUse(anOrientedLowTorus, aLowFilletHelix)
+          == anEdgeUse(anOrientedLowArc, aLowFilletHelix))
+      {
+        anOrientedLowTorus.Reverse();
+      }
+      if (anEdgeUse(anOrientedHighTorus, aHighFilletHelix)
+          == anEdgeUse(anOrientedHighArc, aHighFilletHelix))
+      {
+        anOrientedHighTorus.Reverse();
+      }
+      EXPECT_TRUE(BRepCheck_Analyzer(anOrientedLowTorus).IsValid());
+      EXPECT_TRUE(BRepCheck_Analyzer(anOrientedHighTorus).IsValid());
+      const auto aCheckTorusTrace = [&](const auto&        theBranch,
+                                        const auto&        theGenerator,
+                                        const TopoDS_Edge& theEdge,
+                                        double             theStart,
+                                        double             theEnd,
+                                        bool               isTerminal) {
+        double     aFirst, aLast;
+        const auto aCurve = BRep_Tool::Curve(theEdge, aFirst, aLast);
+        ASSERT_FALSE(aCurve.IsNull());
+        for (int anIndex = 1; anIndex < 19; ++anIndex)
+        {
+          const double aLag  = theStart + (theEnd - theStart) * anIndex / 19.;
+          const double aD    = theBranch.Root(aLag);
+          const auto   aBand = BRepSolidSweep::FiniteContactBand(
+            anOracle.Occupied(Point(theGenerator.Evaluate(Jet(aD))),
+                              anAxis,
+                              aRise,
+                              -anAngle,
+                              anAngle,
+                              true),
+            anAngle);
+          ASSERT_TRUE(aBand.has_value());
+          EXPECT_NEAR(aBand->First, isTerminal ? anAngle - aLag : 0., 1.e-7);
+          EXPECT_NEAR(aBand->Last, isTerminal ? anAngle : aLag, 1.e-7);
+          const gp_Pnt aExact = Point(theBranch.Evaluate(Jet(aLag), Jet(aD)).Recontact);
+          EXPECT_LT(aCurve->Value(aLag).Distance(isTerminal ? aExact.Transformed(aTerminalPlacement)
+                                                            : aExact),
+                    aJoinTolerance);
+        }
+      };
+      aCheckTorusTrace(aLowTorusBranch,
+                       aLowTorusGenerator,
+                       aLowTorusRecontact,
+                       aLowArcEnd,
+                       aJLag,
+                       false);
+      aCheckTorusTrace(aHighTorusBranch,
+                       aHighTorusGenerator,
+                       aHighTorusRecontact,
+                       -aHighRimLag,
+                       -aHighArcEnd,
+                       true);
+      aPatchBuilder.Add(aPatch, anOrientedLowTorus);
+      aPatchBuilder.Add(aPatch, anOrientedHighTorus);
+      std::clog << "Back reconstruction: both torus ribbons closed" << std::endl;
+      EXPECT_TRUE(BRepCheck_Analyzer(aPatch).IsValid());
+      // High radial ribbon: full until D, then the negative-lag exit crosses
+      // the terminal torus before continuing on the terminal plane at Q.
+      const BRepSolidSweep::SharpPlaneTrim::RadialTorusBranch aRadialTorusBranch(
+        aBase,
+        gp_Dir(aHighRadialDirection),
+        aBackTorus,
+        anAxis,
+        aRise,
+        -1.977,
+        -1.970);
+      const double aQLag    = aRadialTorusBranch.Root(0.);
+      const double aQRadius = aRadialTorusBranch.Evaluate(Jet(0.), Jet(aQLag)).Radius.Value.Mid();
+      EXPECT_NEAR(aQLag, -1.971002002048315, 1.e-8);
+      EXPECT_NEAR(aQRadius, 2.92251945184945, 1.e-8);
+      EXPECT_NEAR(aRadialTorusBranch.Root(aJD), -aJLag, 1.e-8);
+      const gp_Pnt aQSource = Point(aRadialTorusBranch.Evaluate(Jet(0.), Jet(aQLag)).Recontact);
+      const TopoDS_Vertex aQTerminal =
+        BRepBuilderAPI_MakeVertex(aQSource.Transformed(aTerminalPlacement)).Vertex();
+      const BRepSolidSweep::SharpPlaneTrim::RadialGenerator aHighRadialGenerator(
+        aBase,
+        gp_Dir(aHighRadialDirection));
+      const BRepSolidSweep::SharpPlaneTrim::ImplicitPlaneBranch aHighRadialPlane(
+        aHighRadialGenerator,
+        aBackPlaneSupport.Plane(),
+        anAxis,
+        aRise,
+        -1.98,
+        -1.88);
+      EXPECT_NEAR(aHighRadialPlane.Root(aQRadius), aQLag, 1.e-8);
+      EXPECT_NEAR(aHighRadialPlane.Root(aBack), aHighArcStart, 1.e-8);
+      const occ::handle<Geom_TrimmedCurve> aHighRadialCurve =
+        GC_MakeSegment(aBase, aHighRimSource).Value();
+      ASSERT_NEAR(aHighRadialCurve->LastParameter(), aBack, 1.e-8);
+      const auto aHighRadialRibbon = BRepSolidSweep::FitScrewContactRibbon(aHighRadialCurve,
+                                                                           anAxis,
+                                                                           aRise,
+                                                                           anAngle,
+                                                                           0.05 * aJoinTolerance);
+      const TopoDS_Face aHighRadialSupport =
+        BRepBuilderAPI_MakeFace(aHighRadialRibbon, Precision::Confusion()).Face();
+      anAttachIso(aSpindleBackJoin, aHighRadialSupport, gp_Pnt2d(0., 0.), gp_Pnt2d(0., anAngle));
+      anAttachIso(aTerminalBackRadial,
+                  aHighRadialSupport,
+                  gp_Pnt2d(0., anAngle),
+                  gp_Pnt2d(aBack, anAngle));
+      anAttachIso(aHighRimHelix,
+                  aHighRadialSupport,
+                  gp_Pnt2d(aBack, anAngle + aHighArcStart),
+                  gp_Pnt2d(aBack, anAngle));
+      anAttachIso(aLowTorusJoin,
+                  aHighRadialSupport,
+                  gp_Pnt2d(aJRadius, 0.),
+                  gp_Pnt2d(aJRadius, anAngle - aJLag));
+      const TopoDS_Edge aHighRadialInitial = anIsoEdge(aHighRadialRibbon,
+                                                       aHighRadialSupport,
+                                                       false,
+                                                       0.,
+                                                       0.,
+                                                       aJRadius,
+                                                       aBackCenterInitial,
+                                                       aJunctionInitial);
+      const TopoDS_Edge aHighRadialTorusRecontact =
+        BRepSolidSweep::SharpPlaneTrim::MakeRadialTorusEdge(aRadialTorusBranch,
+                                                            aBackTorusFace,
+                                                            aBackTorusMoved,
+                                                            aHighRadialSupport,
+                                                            aJD,
+                                                            anAngle,
+                                                            aQTerminal,
+                                                            aJunctionTerminal,
+                                                            aJoinTolerance);
+      const TopoDS_Edge aHighRadialPlaneRecontact =
+        BRepSolidSweep::SharpPlaneTrim::MakeImplicitPlaneEdge(aHighRadialPlane,
+                                                              aBackPlaneFace,
+                                                              aBackPlaneMoved,
+                                                              aHighRadialSupport,
+                                                              aQRadius,
+                                                              aBack,
+                                                              anAngle,
+                                                              aQTerminal,
+                                                              aHighRimExit,
+                                                              aJoinTolerance);
+      ASSERT_FALSE(aHighRadialTorusRecontact.IsNull());
+      ASSERT_FALSE(aHighRadialPlaneRecontact.IsNull());
+      const TopoDS_Wire aHighRadialWire =
+        aClosedWire({aSpindleBackJoin,
+                     aTerminalBackRadial,
+                     TopoDS::Edge(aHighRimHelix.Reversed()),
+                     TopoDS::Edge(aHighRadialPlaneRecontact.Reversed()),
+                     aHighRadialTorusRecontact,
+                     TopoDS::Edge(aLowTorusJoin.Reversed()),
+                     TopoDS::Edge(aHighRadialInitial.Reversed())});
+      BRepBuilderAPI_MakeFace aHighRadialFace(aHighRadialRibbon, aHighRadialWire, true);
+      ASSERT_TRUE(aHighRadialFace.IsDone());
+      TopoDS_Face anOrientedHighRadial = aHighRadialFace.Face();
+      if (anEdgeUse(anOrientedHighRadial, aTerminalBackRadial)
+          == anEdgeUse(anOrientedHighSide, aTerminalBackRadial))
+      {
+        anOrientedHighRadial.Reverse();
+      }
+      EXPECT_TRUE(BRepCheck_Analyzer(anOrientedHighRadial).IsValid());
+      for (int anIndex = 1; anIndex < 19; ++anIndex)
+      {
+        const double aD         = aJD * anIndex / 19.;
+        const double aLag       = aRadialTorusBranch.Root(aD);
+        const auto   aRoot      = aRadialTorusBranch.Evaluate(Jet(aD), Jet(aLag));
+        const double aRadius    = aRoot.Radius.Value.Mid();
+        const gp_Pnt aGenerator = aBase.Translated(aRadius * aHighRadialDirection);
+        const auto   aBand      = BRepSolidSweep::FiniteContactBand(
+          anOracle.Occupied(aGenerator, anAxis, aRise, -anAngle, anAngle, true),
+          anAngle);
+        ASSERT_TRUE(aBand.has_value());
+        EXPECT_NEAR(aBand->First, anAngle + aLag, 1.e-7);
+        EXPECT_NEAR(aBand->Last, anAngle, 1.e-7);
+        double     aFirst, aLast;
+        const auto aCurve = BRep_Tool::Curve(aHighRadialTorusRecontact, aFirst, aLast);
+        EXPECT_LT(
+          aCurve->Value(aD).Distance(Point(aRoot.Recontact).Transformed(aTerminalPlacement)),
+          aJoinTolerance);
+      }
+      aPatchBuilder.Add(aPatch, anOrientedHighRadial);
+      std::clog << "Back reconstruction: high radial ribbon closed" << std::endl;
+      EXPECT_TRUE(BRepCheck_Analyzer(aPatch).IsValid());
+      // The folded back-plane contact ends at the same rim helix as the
+      // high back torus. Its late visible strip closes at the limiting fold.
+      const auto aBackChords = BRepSolidSweep::PlanarContact(aBackPlaneFace, aVelocity);
+      ASSERT_EQ(aBackChords.size(), 1u);
+      const TopoDS_Edge       aBackChord = aBackChords.front();
+      const BRepAdaptor_Curve aBackChordAdaptor(aBackChord);
+      const double            aBackChordFirst = aBackChordAdaptor.FirstParameter(),
+                              aBackChordLast  = aBackChordAdaptor.LastParameter();
+      const gp_Pnt            aBackChordP0    = aBackChordAdaptor.Value(aBackChordFirst),
+                              aBackChordP1    = aBackChordAdaptor.Value(aBackChordLast);
+      const auto aBackFoldFraction = BRepSolidSweep::PlanarRecontactFraction(aBackChordP0,
+                                                                             aBackChordP1,
+                                                                             gp_Dir(aBackNormal),
+                                                                             anAxis,
+                                                                             aRise,
+                                                                             0.);
+      ASSERT_TRUE(aBackFoldFraction.has_value());
+      const double aBackFoldU =
+        aBackChordFirst + *aBackFoldFraction * (aBackChordLast - aBackChordFirst);
+      const bool isBackRimFirst =
+        aBackChordP0.Distance(aHighRimGenerator) < aBackChordP1.Distance(aHighRimGenerator);
+      const double aBackRimU = isBackRimFirst ? aBackChordFirst : aBackChordLast;
+      ASSERT_LT(aBackChordAdaptor.Value(aBackRimU).Distance(aHighRimGenerator), aJoinTolerance);
+      const auto aBackRimFraction = BRepSolidSweep::PlanarRecontactFraction(aBackChordP0,
+                                                                            aBackChordP1,
+                                                                            gp_Dir(aBackNormal),
+                                                                            anAxis,
+                                                                            aRise,
+                                                                            aHighRimLag);
+      ASSERT_TRUE(aBackRimFraction.has_value());
+      EXPECT_NEAR(*aBackRimFraction, isBackRimFirst ? 0. : 1., 1.e-7);
+      double                               aUnusedFirst, aUnusedLast;
+      const occ::handle<Geom_TrimmedCurve> aBackPlanarGenerator =
+        new Geom_TrimmedCurve(BRep_Tool::Curve(aBackChord, aUnusedFirst, aUnusedLast),
+                              aBackChordFirst,
+                              aBackChordLast);
+      const auto aBackPlanarRibbon = BRepSolidSweep::FitScrewContactRibbon(aBackPlanarGenerator,
+                                                                           anAxis,
+                                                                           aRise,
+                                                                           anAngle,
+                                                                           0.05 * aJoinTolerance);
+      const TopoDS_Face aBackPlanarSupport =
+        BRepBuilderAPI_MakeFace(aBackPlanarRibbon, Precision::Confusion()).Face();
+      anAttachIso(aHighTorusRimHelix,
+                  aBackPlanarSupport,
+                  gp_Pnt2d(aBackRimU, anAngle + aHighRimLag),
+                  gp_Pnt2d(aBackRimU, anAngle));
+      const TopoDS_Vertex aBackFoldTerminal =
+        aMakeMovedVertex(aBackChordAdaptor.Value(aBackFoldU), anAngle);
+      const TopoDS_Edge aBackChordTerminal = anIsoEdge(aBackPlanarRibbon,
+                                                       aBackPlanarSupport,
+                                                       false,
+                                                       anAngle,
+                                                       aBackFoldU,
+                                                       aBackRimU,
+                                                       aBackFoldTerminal,
+                                                       aHighTorusRimTerminal);
+      const TopoDS_Edge aBackPlaneRecontact =
+        BRepSolidSweep::MakePlanarRecontactEdge(aBackChord,
+                                                aBackPlanarSupport,
+                                                aBackPlaneMoved,
+                                                anAxis,
+                                                aRise,
+                                                anAngle,
+                                                {aHighRimLag, 0.},
+                                                aJoinTolerance,
+                                                {},
+                                                aHighTorusRimExit,
+                                                aBackFoldTerminal);
+      ASSERT_FALSE(aBackPlaneRecontact.IsNull());
+      const TopoDS_Wire aBackPlanarWire = aClosedWire(
+        {aBackPlaneRecontact, aBackChordTerminal, TopoDS::Edge(aHighTorusRimHelix.Reversed())});
+      BRepBuilderAPI_MakeFace aBackPlanarFace(aBackPlanarRibbon, aBackPlanarWire, true);
+      ASSERT_TRUE(aBackPlanarFace.IsDone());
+      TopoDS_Face anOrientedBackPlanar = aBackPlanarFace.Face();
+      if (anEdgeUse(anOrientedBackPlanar, aHighTorusRimHelix)
+          == anEdgeUse(anOrientedHighTorus, aHighTorusRimHelix))
+      {
+        anOrientedBackPlanar.Reverse();
+      }
+      EXPECT_TRUE(BRepCheck_Analyzer(anOrientedBackPlanar).IsValid());
+      for (int anIndex = 1; anIndex <= 9; ++anIndex)
+      {
+        const double aLag      = aHighRimLag * anIndex / 10.;
+        const auto   aFraction = BRepSolidSweep::PlanarRecontactFraction(aBackChordP0,
+                                                                         aBackChordP1,
+                                                                         gp_Dir(aBackNormal),
+                                                                         anAxis,
+                                                                         aRise,
+                                                                         aLag);
+        ASSERT_TRUE(aFraction.has_value());
+        const gp_Pnt aPoint =
+          aBackChordP0.Translated(*aFraction * gp_Vec(aBackChordP0, aBackChordP1));
+        const auto aBand = BRepSolidSweep::FiniteContactBand(
+          anOracle.Occupied(aPoint, anAxis, aRise, -anAngle, anAngle, true),
+          anAngle);
+        ASSERT_TRUE(aBand.has_value());
+        EXPECT_NEAR(aBand->First, anAngle + aLag, 1.e-6);
+        EXPECT_NEAR(aBand->Last, anAngle, 1.e-7);
+        const double aU = aBackChordFirst + *aFraction * (aBackChordLast - aBackChordFirst);
+        EXPECT_EQ(BRepClass_FaceClassifier(anOrientedBackPlanar,
+                                           gp_Pnt2d(aU, anAngle + 0.5 * aLag),
+                                           Precision::PConfusion())
+                    .State(),
+                  TopAbs_IN);
+        EXPECT_EQ(BRepClass_FaceClassifier(anOrientedBackPlanar,
+                                           gp_Pnt2d(aU, 0.5 * (anAngle + aLag)),
+                                           Precision::PConfusion())
+                    .State(),
+                  TopAbs_OUT);
+      }
+      aPatchBuilder.Add(aPatch, anOrientedBackPlanar);
+      // Reuse the original back plane and torus on the complete endpoint
+      // regions; every edge is explicitly shared with an incident ribbon.
+      const gp_Pnt2d aQBackUV =
+        BRepSolidSweep::TorusParametersInRectangle(aBackTorus, aBackDomain, aQSource);
+      const gp_Pnt2d aRBackUV =
+        BRepSolidSweep::TorusParametersInRectangle(aBackTorus, aBackDomain, aHighRimGenerator);
+      const TopoDS_Edge aBackTerminalRim = aTorusIso(aBackMovedTorus,
+                                                     false,
+                                                     aBackV0,
+                                                     aRBackUV.X(),
+                                                     aQBackUV.X(),
+                                                     aHighTorusRimTerminal,
+                                                     aQTerminal);
+      const TopoDS_Wire aBackInitialPlaneWire =
+        aClosedWire({aHighRadialInitial,
+                     TopoDS::Edge(aLowTorusRecontact.Reversed()),
+                     TopoDS::Edge(aLowFilletRecontact.Reversed()),
+                     TopoDS::Edge(aBackLineRecontact.Reversed()),
+                     anInitialBackRadial});
+      const TopoDS_Wire aBackTerminalPlaneWire =
+        aClosedWire({aBackChordTerminal,
+                     aBackTerminalRim,
+                     aHighRadialPlaneRecontact,
+                     aHighFilletRecontact,
+                     TopoDS::Edge(aHighTorusRecontact.Reversed()),
+                     aBackPlaneRecontact});
+      BRepBuilderAPI_MakeFace aBackInitialPlaneSkin(aBackPlaneSupport.Plane(),
+                                                    aBackInitialPlaneWire,
+                                                    true),
+        aBackTerminalPlaneSkin(BRepAdaptor_Surface(aBackPlaneMoved).Plane(),
+                               aBackTerminalPlaneWire,
+                               true);
+      ASSERT_TRUE(aBackInitialPlaneSkin.IsDone());
+      ASSERT_TRUE(aBackTerminalPlaneSkin.IsDone());
+      TopoDS_Face anOrientedBackInitialPlane  = aBackInitialPlaneSkin.Face(),
+                  anOrientedBackTerminalPlane = aBackTerminalPlaneSkin.Face();
+      anOrientedBackInitialPlane.Orientation(aBackPlaneFace.Orientation());
+      anOrientedBackTerminalPlane.Orientation(aBackPlaneMoved.Orientation());
+      for (const TopoDS_Edge& anEdge :
+           {aLowTorusInitial, anInitialBackArc, anInitialBackFilletSide})
+      {
+        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge,
+                                                                         aBackTorusFace,
+                                                                         aJoinTolerance));
+      }
+      for (const TopoDS_Edge& anEdge : {aBackTerminalRim,
+                                        aHighTorusTerminal,
+                                        aTerminalBackFilletSide,
+                                        aTerminalBackArc,
+                                        aLowTorusTerminal})
+      {
+        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge,
+                                                                         aBackTorusMoved,
+                                                                         aJoinTolerance));
+      }
+      const TopoDS_Wire aBackInitialTorusWire =
+        aClosedWire({TopoDS::Edge(aLowTorusInitial.Reversed()),
+                     TopoDS::Edge(anInitialBackArc.Reversed()),
+                     anInitialBackFilletSide});
+      const TopoDS_Wire aBackTerminalTorusWire =
+        aClosedWire({TopoDS::Edge(aBackTerminalRim.Reversed()),
+                     TopoDS::Edge(aHighTorusTerminal.Reversed()),
+                     aTerminalBackFilletSide,
+                     TopoDS::Edge(aTerminalBackArc.Reversed()),
+                     TopoDS::Edge(aLowTorusTerminal.Reversed()),
+                     TopoDS::Edge(aHighRadialTorusRecontact.Reversed())});
+      TopoDS_Face anOrientedBackInitialTorus  = aMakeSkin(aBackTorusFace, aBackInitialTorusWire),
+                  anOrientedBackTerminalTorus = aMakeSkin(aBackTorusMoved, aBackTerminalTorusWire);
+      anOrientedBackInitialTorus.Orientation(aBackTorusFace.Orientation());
+      anOrientedBackTerminalTorus.Orientation(aBackTorusMoved.Orientation());
+      for (const TopoDS_Face& aPatchFace : {anOrientedBackInitialPlane,
+                                            anOrientedBackTerminalPlane,
+                                            anOrientedBackInitialTorus,
+                                            anOrientedBackTerminalTorus})
+      {
+        EXPECT_TRUE(BRepCheck_Analyzer(aPatchFace).IsValid());
+        aPatchBuilder.Add(aPatch, aPatchFace);
+      }
+      aPatchEdges.Clear();
+      aPatchVertices.Clear();
+      TopExp::MapShapes(aPatch, TopAbs_EDGE, aPatchEdges);
+      TopExp::MapShapes(aPatch, TopAbs_VERTEX, aPatchVertices);
+      EXPECT_EQ(aPatchEdges.Extent(), 58);
+      EXPECT_EQ(aPatchVertices.Extent(), 36);
+      int aFaceCount = 0;
+      for (TopExp_Explorer anExplorer(aPatch, TopAbs_FACE); anExplorer.More(); anExplorer.Next())
+      {
+        ++aFaceCount;
+      }
+      EXPECT_EQ(aFaceCount, 24);
+      for (int anIndex = 1; anIndex <= aPatchEdges.Extent(); ++anIndex)
+      {
+        int aForwardCount = 0, aReverseCount = 0;
+        for (TopExp_Explorer anExplorer(aPatch, TopAbs_EDGE); anExplorer.More(); anExplorer.Next())
+        {
+          if (anExplorer.Current().IsSame(aPatchEdges(anIndex)))
+          {
+            if (anExplorer.Current().Orientation() == TopAbs_FORWARD)
+            {
+              ++aForwardCount;
+            }
+            else if (anExplorer.Current().Orientation() == TopAbs_REVERSED)
+            {
+              ++aReverseCount;
+            }
+          }
+        }
+        EXPECT_EQ(aForwardCount, 1) << anIndex;
+        EXPECT_EQ(aReverseCount, 1) << anIndex;
+      }
+      ASSERT_TRUE(BRep_Tool::IsClosed(aPatch));
+      aPatch.Closed(true);
+      ASSERT_TRUE(BRepCheck_Analyzer(aPatch).IsValid());
+      TopoDS_Solid aClosedCutter;
+      aPatchBuilder.MakeSolid(aClosedCutter);
+      aPatchBuilder.Add(aClosedCutter, aPatch);
+      ASSERT_TRUE(BRepLib::OrientClosedSolid(aClosedCutter));
+      ASSERT_TRUE(BRepCheck_Analyzer(aClosedCutter).IsValid());
+      std::clog << "Back reconstruction: closed solid valid, checking self-interference"
+                << std::endl;
+      BRepAlgoAPI_Check aClosedCheck;
+      aClosedCheck.SetData(aClosedCutter, false, true);
+      aClosedCheck.SetRunParallel(true);
+      aClosedCheck.Perform();
+      ASSERT_TRUE(aClosedCheck.IsValid());
+      std::clog << "Back reconstruction: self-interference check passed" << std::endl;
+      GProp_GProps aCutterProperties;
+      BRepGProp::VolumeProperties(aClosedCutter, aCutterProperties);
+      EXPECT_GT(aCutterProperties.Mass(), 0.);
+      BRepClass3d_SolidClassifier aCutterClassifier(aClosedCutter);
+      for (double anAxial : {0.05, 0.25, 0.45})
+      {
+        for (double aRadius : {0.5, 1.5, 2.5, 2.65})
+        {
+          for (double aPhiFraction : {0.1, 0.5, 0.9})
+          {
+            const double aPhi = 0.07652811280175946 + aPhiFraction * 0.5560373448622036;
+            const gp_Pnt aInterior =
+              gp_Pnt(anAxial, aRadius * std::cos(aPhi), aRadius * std::sin(aPhi))
+                .Transformed(aPlacement);
+            aClassifier.Perform(aInterior, Precision::Confusion());
+            ASSERT_EQ(aClassifier.State(), TopAbs_IN);
+            for (double aTime : {0., 0.25 * anAngle, 0.5 * anAngle, 0.75 * anAngle, anAngle})
+            {
+              const gp_Pnt aMoved = aInterior.Rotated(anAxis, aTime)
+                                      .Translated((aTime * aRise) * gp_Vec(anAxis.Direction()));
+              aCutterClassifier.Perform(aMoved, Precision::Confusion());
+              EXPECT_EQ(aCutterClassifier.State(), TopAbs_IN);
+            }
+          }
+        }
+      }
+      const TopoDS_Solid aStock =
+        BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-0.01, 0., 0.), gp::DX()), 0.25, 3.).Solid();
+      BRepAlgoAPI_Common             aStockCommon;
+      NCollection_List<TopoDS_Shape> aStockArguments, aCutterTools;
+      aStockArguments.Append(aStock);
+      aCutterTools.Append(aClosedCutter);
+      aStockCommon.SetArguments(aStockArguments);
+      aStockCommon.SetTools(aCutterTools);
+      aStockCommon.SetNonDestructive(true);
+      aStockCommon.SetRunParallel(true);
+      std::clog << "Back reconstruction: intersecting stock" << std::endl;
+      aStockCommon.Build();
+      std::clog << "Back reconstruction: stock intersection returned" << std::endl;
+      ASSERT_TRUE(aStockCommon.IsDone());
+      ASSERT_FALSE(aStockCommon.HasErrors());
+      ASSERT_TRUE(BRepCheck_Analyzer(aStockCommon.Shape()).IsValid());
+      GProp_GProps aCommonProperties;
+      BRepGProp::VolumeProperties(aStockCommon.Shape(), aCommonProperties);
+      EXPECT_GT(aCommonProperties.Mass(), 0.);
+      EXPECT_LT(aCommonProperties.Mass(), 3. * aPi * 0.25 * 0.25);
+      BRepClass3d_SolidClassifier aCommonClassifier(aStockCommon.Shape());
+      int                         anOccupiedWitnessCount = 0, anExteriorWitnessCount = 0;
+      for (double anX : {0.1, 0.5, 1., 1.5, 2., 2.5})
+      {
+        for (double aRadius : {0.10, 0.20, 0.24})
+        {
+          for (int anIndex = 0; anIndex < 8; ++anIndex)
+          {
+            const double aPhi = 2. * aPi * anIndex / 8.;
+            const gp_Pnt aPoint(anX, aRadius * std::cos(aPhi), aRadius * std::sin(aPhi));
+            const auto   aVisits    = anOracle.Occupied(aPoint, anAxis, aRise, -anAngle, 0., true);
+            const bool   isOccupied = !aVisits.empty();
+            aCutterClassifier.Perform(aPoint, Precision::Confusion());
+            aCommonClassifier.Perform(aPoint, Precision::Confusion());
+            EXPECT_EQ(aCutterClassifier.State(), isOccupied ? TopAbs_IN : TopAbs_OUT)
+              << anX << ' ' << aRadius << ' ' << aPhi;
+            EXPECT_EQ(aCommonClassifier.State(), isOccupied ? TopAbs_IN : TopAbs_OUT)
+              << anX << ' ' << aRadius << ' ' << aPhi;
+            if (isOccupied)
+            {
+              ++anOccupiedWitnessCount;
+            }
+            else
+            {
+              ++anExteriorWitnessCount;
+            }
+          }
+        }
+      }
+      EXPECT_EQ(anOccupiedWitnessCount, 28);
+      EXPECT_EQ(anExteriorWitnessCount, 116);
       // Independent inverse-motion witnesses on both original endpoint
       // supports. Local signed velocity also detects burial too shallow for
       // a finite outward-offset witness.

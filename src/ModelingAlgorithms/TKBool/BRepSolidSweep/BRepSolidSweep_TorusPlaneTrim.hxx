@@ -159,26 +159,37 @@ inline Jet SquareRoot(Jet theLeft)
   return {aRoot, theLeft.Derivative / (Interval(2.0) * aRoot)};
 }
 
-//! Eight alternating terms suffice on |x| <= 0.6. The first omitted
-//! Taylor term and its derivative in x are smaller than 1e-14 here.
-//! The factorials through 17! are exactly representable as doubles.
+//! Eight alternating terms suffice on |x| <= 0.6 and twelve on |x| <= 2.
+//! The first omitted term and its derivative in x are below 1e-14.
+//! Enclose the larger factorials with outward-rounded multiplication.
 inline Jet Series(Jet theX, int theOffset, bool theOdd)
 {
-  if (theX.Value.AbsMax() > 0.6)
+  if (theX.Value.AbsMax() > 2.0)
   {
     throw Standard_ConstructionError("Torus plane series argument outside certified range");
   }
   const auto aCoefficient = [&](int theIndex) {
-    double aFactorial = 1.0;
-    for (int anIndex = 2; anIndex <= 2 * theIndex + theOffset; ++anIndex)
+    const int aFactorialIndex = 2 * theIndex + theOffset;
+    if (aFactorialIndex <= 17)
     {
-      aFactorial *= anIndex;
+      double aFactorial = 1.;
+      for (int anIndex = 2; anIndex <= aFactorialIndex; ++anIndex)
+      {
+        aFactorial *= anIndex;
+      }
+      return Jet(Interval(theIndex % 2 == 0 ? 1. : -1.) / Interval(aFactorial));
     }
-    return Jet(Interval(theIndex % 2 == 0 ? 1.0 : -1.0) / Interval(aFactorial));
+    Interval aFactorial = 1.0;
+    for (int anIndex = 2; anIndex <= aFactorialIndex; ++anIndex)
+    {
+      aFactorial = aFactorial * Interval(anIndex);
+    }
+    return Jet(Interval(theIndex % 2 == 0 ? 1.0 : -1.0) / aFactorial);
   };
-  const Jet aSquare = theX * theX;
-  Jet       aResult = aCoefficient(7);
-  for (int anIndex = 6; anIndex >= 0; --anIndex)
+  const Jet aSquare  = theX * theX;
+  const int aHighest = theX.Value.AbsMax() <= 0.6 ? 7 : 11;
+  Jet       aResult  = aCoefficient(aHighest);
+  for (int anIndex = aHighest - 1; anIndex >= 0; --anIndex)
   {
     aResult = aResult * aSquare + aCoefficient(anIndex);
   }
@@ -750,13 +761,13 @@ inline bool InSectorTube(const Vector& thePoint, const CapSector& theSector)
              || aRadius2.Derivative.High < 0.0);
 }
 
-//! Fit a synchronized pcurve on the actual torus for an existing endpoint
+//! Fit a synchronized pcurve on the actual cone or torus for an existing endpoint
 //! boundary. Each span is bounded by the two spatial chord errors and the
 //! projection residual; sharing the input edge preserves its topology.
-inline bool AttachTorusPCurve(const TopoDS_Edge&           theEdge,
-                              const TopoDS_Face&           theFace,
-                              double                       theTolerance,
-                              const Message_ProgressRange& theRange = {})
+inline bool AttachRevolvedPCurve(const TopoDS_Edge&           theEdge,
+                                 const TopoDS_Face&           theFace,
+                                 double                       theTolerance,
+                                 const Message_ProgressRange& theRange = {})
 {
   if (theRange.UserBreak())
   {
@@ -767,13 +778,23 @@ inline bool AttachTorusPCurve(const TopoDS_Edge&           theEdge,
   {
     throw Standard_ConstructionError("Invalid endpoint pcurve tolerance");
   }
-  const BRepAdaptor_Curve aCurve(theEdge);
-  const gp_Torus          aTorus  = BRepAdaptor_Surface(theFace).Torus();
-  const auto              aDomain = RectangularTorusTrim(theFace);
-  const auto              aSpline =
+  const BRepAdaptor_Curve   aCurve(theEdge);
+  const BRepAdaptor_Surface aSupport(theFace);
+  const auto                aDomain = RectangularRevolvedTrim(theFace);
+  const bool                isTorus = aSupport.GetType() == GeomAbs_Torus;
+  const gp_Torus            aTorus  = isTorus ? aSupport.Torus() : gp_Torus();
+  const gp_Cone             aCone   = isTorus ? gp_Cone() : aSupport.Cone();
+  const double              aSin    = isTorus ? 0.0 : std::sin(aCone.SemiAngle());
+  const double aRadiusBound   = isTorus ? aTorus.MajorRadius() + aTorus.MinorRadius()
+                                        : std::max(std::abs(aCone.RefRadius() + aDomain.V0 * aSin),
+                                                   std::abs(aCone.RefRadius() + aDomain.V1 * aSin));
+  const double aMixedBound    = isTorus ? aTorus.MinorRadius() : std::abs(aSin);
+  const double aMeridianBound = isTorus ? aTorus.MinorRadius() : 0.0;
+  const auto   aSpline =
     aCurve.GetType() == GeomAbs_BSplineCurve ? aCurve.BSpline() : occ::handle<Geom_BSplineCurve>();
   if ((!aSpline.IsNull() && (aSpline->Degree() > 3 || aSpline->IsRational()))
-      || (aSpline.IsNull() && aCurve.GetType() != GeomAbs_Circle))
+      || (aSpline.IsNull() && aCurve.GetType() != GeomAbs_Circle
+          && aCurve.GetType() != GeomAbs_Line))
   {
     throw Standard_ConstructionError("Unsupported endpoint boundary curve");
   }
@@ -788,16 +809,89 @@ inline bool AttachTorusPCurve(const TopoDS_Edge&           theEdge,
   const auto aNode = [&](double theParameter) {
     const gp_Pnt aPoint = aCurve.Value(theParameter);
     double       aU, aV;
-    ElSLib::Parameters(aTorus, aPoint, aU, aV);
+    if (isTorus)
+    {
+      ElSLib::Parameters(aTorus, aPoint, aU, aV);
+    }
+    else
+    {
+      ElSLib::Parameters(aCone, aPoint, aU, aV);
+    }
     const double aTurn = 2.0 * std::acos(-1.0);
     aU += aTurn * std::round((0.5 * (aDomain.U0 + aDomain.U1) - aU) / aTurn);
-    aV += aTurn * std::round((0.5 * (aDomain.V0 + aDomain.V1) - aV) / aTurn);
+    if (isTorus)
+    {
+      aV += aTurn * std::round((0.5 * (aDomain.V0 + aDomain.V1) - aV) / aTurn);
+    }
     aU = std::clamp(aU, aDomain.U0, aDomain.U1);
     aV = std::clamp(aV, aDomain.V0, aDomain.V1);
-    return Node{theParameter, gp_Pnt2d(aU, aV), aPoint.Distance(ElSLib::Value(aU, aV, aTorus))};
+    return Node{theParameter, gp_Pnt2d(aU, aV), aPoint.Distance(aSupport.Value(aU, aV))};
   };
   NCollection_LinearVector<Node> aNodes;
   aNodes.Append(aNode(aCurve.FirstParameter()));
+  // An exact source iso curve requires only an affine pcurve. Prove its
+  // spatial agreement before accepting it; otherwise retain the bounded
+  // subdivision used for fitted generators. This also avoids thousands of
+  // unnecessary pcurve spans on the original rim circles.
+  bool hasExactIso = false;
+  if (aSpline.IsNull())
+  {
+    Node       aFirstNode = aNodes.Last(), aLastNode = aNode(aCurve.LastParameter());
+    const bool isConstantU =
+      std::abs(aFirstNode.UV.X() - aLastNode.UV.X()) <= Precision::PConfusion();
+    const bool isConstantV =
+      std::abs(aFirstNode.UV.Y() - aLastNode.UV.Y()) <= Precision::PConfusion();
+    if (isConstantU != isConstantV)
+    {
+      if (isConstantU)
+      {
+        const double aU = 0.5 * (aFirstNode.UV.X() + aLastNode.UV.X());
+        aFirstNode.UV.SetX(aU);
+        aLastNode.UV.SetX(aU);
+      }
+      else
+      {
+        const double aV = 0.5 * (aFirstNode.UV.Y() + aLastNode.UV.Y());
+        aFirstNode.UV.SetY(aV);
+        aLastNode.UV.SetY(aV);
+      }
+      const double aSpan = aLastNode.Parameter - aFirstNode.Parameter;
+      const double aRate =
+        (isConstantU ? aLastNode.UV.Y() - aFirstNode.UV.Y() : aLastNode.UV.X() - aFirstNode.UV.X())
+        / aSpan;
+      if (aCurve.GetType() == GeomAbs_Line && !isTorus && isConstantU)
+      {
+        // Both lifts are affine in the existing edge parameter.
+        hasExactIso = std::max(aCurve.Value(aFirstNode.Parameter)
+                                 .Distance(aSupport.Value(aFirstNode.UV.X(), aFirstNode.UV.Y())),
+                               aCurve.Value(aLastNode.Parameter)
+                                 .Distance(aSupport.Value(aLastNode.UV.X(), aLastNode.UV.Y())))
+                        + 1.e-12
+                      < theTolerance;
+      }
+      else if (aCurve.GetType() == GeomAbs_Circle && (isTorus || isConstantV))
+      {
+        gp_Pnt aPoint, aIsoPoint;
+        gp_Vec aTangent, aDU, aDV, aDUU, aDVV, aDUV;
+        aCurve.D1(aFirstNode.Parameter, aPoint, aTangent);
+        aSupport.D2(aFirstNode.UV.X(), aFirstNode.UV.Y(), aIsoPoint, aDU, aDV, aDUU, aDVV, aDUV);
+        const gp_Pnt aCenter          = aCurve.Circle().Location();
+        const gp_Pnt anIsoCenter      = aIsoPoint.Translated(isConstantU ? aDVV : aDUU);
+        const gp_Vec anIsoUnitTangent = (aRate > 0. ? 1. : -1.) * (isConstantU ? aDV : aDU);
+        const double aError =
+          aCenter.Distance(anIsoCenter)
+          + (gp_Vec(aCenter, aPoint) - gp_Vec(anIsoCenter, aIsoPoint)).Magnitude()
+          + (aTangent - anIsoUnitTangent).Magnitude()
+          + std::abs(std::abs(aRate) - 1.) * aSpan * anIsoUnitTangent.Magnitude();
+        hasExactIso = aError + 1.e-12 < theTolerance;
+      }
+      if (hasExactIso)
+      {
+        aNodes[0] = aFirstNode;
+        aNodes.Append(aLastNode);
+      }
+    }
+  }
   const auto aFit = [&](double theEnd, double theD2) {
     using Span = std::pair<Node, Node>;
     NCollection_LinearVector<Span> aStack;
@@ -815,11 +909,10 @@ inline bool AttachTorusPCurve(const TopoDS_Edge&           theEdge,
       const double aH         = aLastNode.Parameter - aFirstNode.Parameter;
       const double aDU        = aLastNode.UV.X() - aFirstNode.UV.X(),
                    aDV        = aLastNode.UV.Y() - aFirstNode.UV.Y();
-      const double aMinor     = aTorus.MinorRadius();
-      const double aError     = std::max(aFirstNode.Residual, aLastNode.Residual)
-                                + (theD2 * aH * aH + (aTorus.MajorRadius() + aMinor) * aDU * aDU
-                                   + 2 * aMinor * std::abs(aDU * aDV) + aMinor * aDV * aDV)
-                                    / 8.0;
+      const double aError = std::max(aFirstNode.Residual, aLastNode.Residual)
+                            + (theD2 * aH * aH + aRadiusBound * aDU * aDU
+                               + 2 * aMixedBound * std::abs(aDU * aDV) + aMeridianBound * aDV * aDV)
+                                / 8.0;
       if (aError + 1.0e-12 < theTolerance)
       {
         aNodes.Append(aLastNode);
@@ -838,9 +931,14 @@ inline bool AttachTorusPCurve(const TopoDS_Edge&           theEdge,
     }
     return true;
   };
-  if (aSpline.IsNull())
+  if (hasExactIso)
   {
-    if (!aFit(aCurve.LastParameter(), aCurve.Circle().Radius()))
+    // The two-node affine pcurve is already certified.
+  }
+  else if (aSpline.IsNull())
+  {
+    if (!aFit(aCurve.LastParameter(),
+              aCurve.GetType() == GeomAbs_Circle ? aCurve.Circle().Radius() : 0.0))
     {
       return false;
     }
@@ -892,6 +990,18 @@ inline bool AttachTorusPCurve(const TopoDS_Edge&           theEdge,
     aBuilder.UpdateVertex(TopoDS::Vertex(anExplorer.Current()), BRep_Tool::Tolerance(theEdge));
   }
   return true;
+}
+
+inline bool AttachTorusPCurve(const TopoDS_Edge&           theEdge,
+                              const TopoDS_Face&           theFace,
+                              double                       theTolerance,
+                              const Message_ProgressRange& theRange = {})
+{
+  if (BRepAdaptor_Surface(theFace).GetType() != GeomAbs_Torus)
+  {
+    throw Standard_ConstructionError("Expected a torus endpoint support");
+  }
+  return AttachRevolvedPCurve(theEdge, theFace, theTolerance, theRange);
 }
 
 struct TrimNode

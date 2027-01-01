@@ -12,5 +12,6 @@ set(OCCT_BRepSolidSweep_FILES
   BRepSolidSweep_ScrewTrim.pxx
   BRepSolidSweep_OrbitIntervals.hxx
   BRepSolidSweep_TorusPlaneTrim.hxx
+  BRepSolidSweep_SharpPlaneTrim.hxx
   BRepSolidSweep_RevolvingMotion.hxx
 )

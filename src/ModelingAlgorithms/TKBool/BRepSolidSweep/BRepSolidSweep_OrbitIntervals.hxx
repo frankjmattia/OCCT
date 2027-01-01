@@ -1751,7 +1751,7 @@ inline TopoDS_Edge MakeScrewContactJoinEdge(const TopoDS_Face&           theFirs
   return anEdge;
 }
 
-//! A single rectangular torus face chart without a hole or periodic seam.
+//! A single rectangular revolved face chart without a hole or periodic seam.
 struct TorusTrimRectangle
 {
   double U0;
@@ -1761,12 +1761,13 @@ struct TorusTrimRectangle
   double BoundaryTolerance;
 };
 
-inline TorusTrimRectangle RectangularTorusTrim(const TopoDS_Face& theFace)
+inline TorusTrimRectangle RectangularRevolvedTrim(const TopoDS_Face& theFace)
 {
   const BRepAdaptor_Surface aSurface(theFace);
-  if (aSurface.GetType() != GeomAbs_Torus || !BRepCheck_Analyzer(theFace).IsValid())
+  if ((aSurface.GetType() != GeomAbs_Torus && aSurface.GetType() != GeomAbs_Cone)
+      || !BRepCheck_Analyzer(theFace).IsValid())
   {
-    throw Standard_ConstructionError("Expected a valid torus face");
+    throw Standard_ConstructionError("Expected a valid revolved face");
   }
   TorusTrimRectangle aDomain{aSurface.FirstUParameter(),
                              aSurface.LastUParameter(),
@@ -1775,20 +1776,20 @@ inline TorusTrimRectangle RectangularTorusTrim(const TopoDS_Face& theFace)
                              BRep_Tool::Tolerance(theFace)};
   const double       aTurn = 2.0 * std::acos(-1.0);
   if (!(aDomain.U0 < aDomain.U1 && aDomain.V0 < aDomain.V1) || aDomain.U1 - aDomain.U0 >= aTurn
-      || aDomain.V1 - aDomain.V0 >= aTurn)
+      || (aSurface.GetType() == GeomAbs_Torus && aDomain.V1 - aDomain.V0 >= aTurn))
   {
-    throw Standard_ConstructionError("Torus trim rectangle spans a periodic seam");
+    throw Standard_ConstructionError("Revolved trim rectangle spans a periodic seam");
   }
   TopExp_Explorer aWires(theFace, TopAbs_WIRE);
   if (!aWires.More())
   {
-    throw Standard_ConstructionError("Torus trim has no wire");
+    throw Standard_ConstructionError("Revolved trim has no wire");
   }
   const TopoDS_Wire aWire = TopoDS::Wire(aWires.Current());
   aWires.Next();
   if (aWires.More())
   {
-    throw Standard_ConstructionError("Torus trim is not one rectangle");
+    throw Standard_ConstructionError("Revolved trim is not one rectangle");
   }
   std::array<bool, 4> aSides{};
   const auto          aNear = [](double theA, double theB) {
@@ -1804,7 +1805,7 @@ inline TorusTrimRectangle RectangularTorusTrim(const TopoDS_Face& theFace)
     const auto        aPCurve = BRep_Tool::CurveOnSurface(anEdge, theFace, aFirst, aLast);
     if (aPCurve.IsNull() || Geom2dAdaptor_Curve(aPCurve, aFirst, aLast).GetType() != GeomAbs_Line)
     {
-      throw Standard_ConstructionError("Torus trim has a nonrectangular boundary");
+      throw Standard_ConstructionError("Revolved trim has a nonrectangular boundary");
     }
     const gp_Pnt2d aP0 = aPCurve->Value(aFirst), aP1 = aPCurve->Value(aLast);
     int            aSide = -1;
@@ -1832,7 +1833,7 @@ inline TorusTrimRectangle RectangularTorusTrim(const TopoDS_Face& theFace)
     }
     if (aSide < 0 || aSides[aSide])
     {
-      throw Standard_ConstructionError("Torus trim does not have four distinct rectangle sides");
+      throw Standard_ConstructionError("Revolved trim does not have four distinct rectangle sides");
     }
     aSides[aSide]             = true;
     aDomain.BoundaryTolerance = std::max(aDomain.BoundaryTolerance, BRep_Tool::Tolerance(anEdge));
@@ -1845,9 +1846,18 @@ inline TorusTrimRectangle RectangularTorusTrim(const TopoDS_Face& theFace)
              .State()
            != TopAbs_IN)
   {
-    throw Standard_ConstructionError("Torus trim is not an interior rectangle");
+    throw Standard_ConstructionError("Revolved trim is not an interior rectangle");
   }
   return aDomain;
+}
+
+inline TorusTrimRectangle RectangularTorusTrim(const TopoDS_Face& theFace)
+{
+  if (BRepAdaptor_Surface(theFace).GetType() != GeomAbs_Torus)
+  {
+    throw Standard_ConstructionError("Expected a valid torus face");
+  }
+  return RectangularRevolvedTrim(theFace);
 }
 
 inline gp_Pnt2d TorusParametersInRectangle(const gp_Torus&           theTorus,

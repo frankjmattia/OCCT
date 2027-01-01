@@ -55,6 +55,7 @@
 #include <IntCurvesFace_Intersector.hxx>
 #include <gp_Lin.hxx>
 #include <gp_Torus.hxx>
+#include <gp_Cone.hxx>
 #include <IntCurveSurface_TransitionOnCurve.hxx>
 #include <NCollection_LinearVector.hxx>
 #include <TopAbs_State.hxx>
@@ -480,117 +481,77 @@ inline std::vector<double> RevolvedTrimContactStations(const TopoDS_Face&       
   return aStations;
 }
 
-//! Fit an isolated cylindrical contact branch in its existing eased meridian
-//! parameter. A null result without cancellation means the branch is not
-//! sufficiently regular for the derivative bound.
-template <class PointEvaluator>
-occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&     theCylinder,
-                                                           const ContactVelocity& theVelocity,
-                                                           double                 theFirst,
-                                                           double                 theLast,
-                                                           const PointEvaluator&  thePointAt,
-                                                           double                 theTolerance,
-                                                           int                    theMaxSamples,
-                                                           const Message_ProgressRange& theRange)
+struct RevolvedContactSample
 {
-  const gp_Ax3&  aFrame = theCylinder.Position();
-  const gp_Vec   anX(aFrame.XDirection()), aY(aFrame.YDirection()), anAxis(aFrame.Direction());
-  const double   aRadius = theCylinder.Radius(), aSpan = theLast - theFirst;
-  const gp_Pnt   aCenter             = aFrame.Location().Translated(theFirst * anAxis);
-  const gp_Vec   aVelocity           = theVelocity.At(aCenter);
-  const gp_Vec   aVelocityDerivative = theVelocity.Angular.Crossed(anAxis);
-  const gp_Vec2d aW0(aVelocity.Dot(anX), aVelocity.Dot(aY));
-  const gp_Vec2d aSlope(aVelocityDerivative.Dot(anX), aVelocityDerivative.Dot(aY));
-  const double   aSlopeLength = aSlope.Magnitude();
-  const double   aMargin =
-    64.0 * std::numeric_limits<double>::epsilon()
-    * (theVelocity.Angular.Magnitude() * (theVelocity.Origin.Distance(aCenter) + aSpan)
-       + theVelocity.Linear.Magnitude() + aW0.Magnitude());
-  const auto aLowerAmplitude = [&](double theLo, double theHi) {
-    const double aClosest =
-      aSlopeLength > 0.0 ? std::clamp(-aW0.Dot(aSlope / aSlopeLength) / aSlopeLength, theLo, theHi)
-                         : theLo;
-    return (aW0 + aClosest * aSlope).Magnitude() - aMargin;
-  };
-  if (!(aLowerAmplitude(0.0, aSpan) > Precision::Confusion()))
-  {
-    return {};
-  }
+  double Parameter;
+  gp_Pnt Point;
+  gp_Vec Tangent;
+};
+
+//! Fourth-derivative Hermite error bound after the existing cosine easing.
+inline double EasedContactHermiteBound(double theSpan,
+                                       double theLo,
+                                       double theHi,
+                                       double theM1,
+                                       double theM2,
+                                       double theM3,
+                                       double theM4)
+{
+  const double aPi = std::acos(-1.0);
+  const double aSin =
+    theLo <= 0.5 && theHi >= 0.5 ? 1.0 : std::max(std::sin(aPi * theLo), std::sin(aPi * theHi));
+  const double aCos = std::max(std::abs(std::cos(aPi * theLo)), std::abs(std::cos(aPi * theHi)));
+  const double aV1  = theSpan * aPi * aSin / 2.0;
+  const double aV2  = theSpan * aPi * aPi * aCos / 2.0;
+  const double aV3  = aPi * aPi * aV1;
+  const double aV4  = aPi * aPi * aV2;
+  const double aM4t = theM4 * aV1 * aV1 * aV1 * aV1 + 6.0 * theM3 * aV1 * aV1 * aV2
+                      + 3.0 * theM2 * aV2 * aV2 + 4.0 * theM2 * aV1 * aV3 + theM1 * aV4;
+  const double aH2  = (theHi - theLo) * (theHi - theLo);
+  return aM4t * aH2 * aH2 / 384.0;
+}
+
+//! Local cubic Hermite construction after contact-branch regularity is established.
+template <class PointEvaluator, class SampleEvaluator, class ErrorBound>
+occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator&  thePointAt,
+                                                          const SampleEvaluator& theSampleAt,
+                                                          const ErrorBound&      theErrorBound,
+                                                          double                 theTolerance,
+                                                          int                    theMaxSamples,
+                                                          const Message_ProgressRange& theRange,
+                                                          const char* theCapacityError,
+                                                          const char* theBoundError,
+                                                          const char* theResidualError)
+{
   if (theMaxSamples < 2)
   {
-    throw Standard_ConstructionError("Cylindrical contact exceeded fitting capacity");
+    throw Standard_ConstructionError(theCapacityError);
   }
-
-  const double aPi        = std::acos(-1.0);
-  const auto   anOffsetAt = [&](double theT) { return aSpan * (1.0 - std::cos(aPi * theT)) / 2.0; };
-
-  struct Sample
-  {
-    double Parameter;
-    gp_Pnt Point;
-    gp_Vec Tangent;
-  };
-
-  const auto aSampleAt = [&](double theT) {
-    const gp_Pnt aPoint = thePointAt(theT);
-    if (theT == 0.0 || theT == 1.0)
-    {
-      return Sample{theT, aPoint, gp_Vec()};
-    }
-    const double   anOffset    = anOffsetAt(theT);
-    const gp_Vec2d aW          = aW0 + anOffset * aSlope;
-    const double   anAmplitude = aW.Magnitude();
-    const double   aPhi        = (aW / anAmplitude).Crossed(aSlope) / anAmplitude;
-    const gp_Vec   aRadial(aCenter.Translated(anOffset * anAxis), aPoint);
-    const gp_Vec   aCircumferential = -aRadial.Dot(aY) * anX + aRadial.Dot(anX) * aY;
-    const double   aV               = aSpan * aPi * std::sin(aPi * theT) / 2.0;
-    return Sample{theT, aPoint, aV * (anAxis + aPhi * aCircumferential)};
-  };
-  const auto anErrorBound = [&](double theLo, double theHi) {
-    // For a regular affine complex velocity w, phi=Im(log(w)) plus a
-    // constant. The kth derivative of its unit direction is bounded by
-    // k! * (|w'| / min|w|)^k. Compose with the eased meridian via chain rule.
-    const double aQ  = aSlopeLength / aLowerAmplitude(anOffsetAt(theLo), anOffsetAt(theHi));
-    const double aM1 = 1.0 + aRadius * aQ;
-    const double aM2 = 2.0 * aRadius * aQ * aQ;
-    const double aM3 = 3.0 * aQ * aM2;
-    const double aM4 = 4.0 * aQ * aM3;
-    const double aSin =
-      theLo <= 0.5 && theHi >= 0.5 ? 1.0 : std::max(std::sin(aPi * theLo), std::sin(aPi * theHi));
-    const double aCos = std::max(std::abs(std::cos(aPi * theLo)), std::abs(std::cos(aPi * theHi)));
-    const double aV1  = aSpan * aPi * aSin / 2.0;
-    const double aV2  = aSpan * aPi * aPi * aCos / 2.0;
-    const double aV3  = aPi * aPi * aV1;
-    const double aV4  = aPi * aPi * aV2;
-    const double aM4t = aM4 * aV1 * aV1 * aV1 * aV1 + 6.0 * aM3 * aV1 * aV1 * aV2
-                        + 3.0 * aM2 * aV2 * aV2 + 4.0 * aM2 * aV1 * aV3 + aM1 * aV4;
-    const double aH2  = (theHi - theLo) * (theHi - theLo);
-    return aM4t * aH2 * aH2 / 384.0;
-  };
-
   if (theRange.UserBreak())
   {
     return {};
   }
-  const Sample aFirst = aSampleAt(0.0);
+  const RevolvedContactSample aFirst = theSampleAt(0.0);
   if (theRange.UserBreak())
   {
     return {};
   }
-  const Sample                           aLast = aSampleAt(1.0);
-  std::vector<Sample>                    aSamples{aFirst};
+  const RevolvedContactSample            aLast = theSampleAt(1.0);
+  std::vector<RevolvedContactSample>     aSamples{aFirst};
   std::vector<std::pair<double, gp_Pnt>> aWitnesses;
   int                                    aStationCount = 2;
-  const auto aRefine = [&](const auto& theRefine, const Sample& theA, const Sample& theB) -> bool {
+  const auto                             aRefine = [&](const auto&                  theRefine,
+                                                       const RevolvedContactSample& theA,
+                                                       const RevolvedContactSample& theB) -> bool {
     if (theRange.UserBreak())
     {
       return false;
     }
     const double aH     = theB.Parameter - theA.Parameter;
-    const double aBound = anErrorBound(theA.Parameter, theB.Parameter);
+    const double aBound = theErrorBound(theA.Parameter, theB.Parameter);
     if (!std::isfinite(aBound))
     {
-      throw Standard_ConstructionError("Non-finite cylindrical contact fit bound");
+      throw Standard_ConstructionError(theBoundError);
     }
     if (aBound <= 0.5 * theTolerance)
     {
@@ -629,10 +590,10 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
     if (aStationCount >= theMaxSamples || aMid - theA.Parameter <= Precision::PConfusion()
         || theB.Parameter - aMid <= Precision::PConfusion())
     {
-      throw Standard_ConstructionError("Cylindrical contact exceeded fitting capacity");
+      throw Standard_ConstructionError(theCapacityError);
     }
     ++aStationCount;
-    const Sample aMiddle = aSampleAt(aMid);
+    const RevolvedContactSample aMiddle = theSampleAt(aMid);
     return theRefine(theRefine, theA, aMiddle) && theRefine(theRefine, aMiddle, theB);
   };
   if (!aRefine(aRefine, aFirst, aLast))
@@ -655,9 +616,9 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
     {
       return {};
     }
-    const Sample& aStation = aSamples[anIndex];
-    aKnots(anIndex + 1)    = aStation.Parameter;
-    aMults(anIndex + 1)    = anIndex == 0 || anIndex == aCount - 1 ? 4 : 2;
+    const RevolvedContactSample& aStation = aSamples[anIndex];
+    aKnots(anIndex + 1)                   = aStation.Parameter;
+    aMults(anIndex + 1)                   = anIndex == 0 || anIndex == aCount - 1 ? 4 : 2;
     if (anIndex > 0)
     {
       const double aH         = aStation.Parameter - aSamples[anIndex - 1].Parameter;
@@ -678,10 +639,206 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
     }
     if (!(aCurve->Value(aWitness.first).Distance(aWitness.second) <= theTolerance))
     {
-      throw Standard_ConstructionError("Cylindrical contact generator missed the fit tolerance");
+      throw Standard_ConstructionError(theResidualError);
     }
   }
   return theRange.More() ? aCurve : occ::handle<Geom_BSplineCurve>();
+}
+
+//! Fit an isolated cylindrical contact branch in its existing eased meridian
+//! parameter. A null result without cancellation means the branch is not
+//! sufficiently regular for the derivative bound.
+template <class PointEvaluator>
+occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&     theCylinder,
+                                                           const ContactVelocity& theVelocity,
+                                                           double                 theFirst,
+                                                           double                 theLast,
+                                                           const PointEvaluator&  thePointAt,
+                                                           double                 theTolerance,
+                                                           int                    theMaxSamples,
+                                                           const Message_ProgressRange& theRange)
+{
+  const gp_Ax3&  aFrame = theCylinder.Position();
+  const gp_Vec   anX(aFrame.XDirection()), aY(aFrame.YDirection()), anAxis(aFrame.Direction());
+  const double   aRadius = theCylinder.Radius(), aSpan = theLast - theFirst;
+  const gp_Pnt   aCenter             = aFrame.Location().Translated(theFirst * anAxis);
+  const gp_Vec   aVelocity           = theVelocity.At(aCenter);
+  const gp_Vec   aVelocityDerivative = theVelocity.Angular.Crossed(anAxis);
+  const gp_Vec2d aW0(aVelocity.Dot(anX), aVelocity.Dot(aY));
+  const gp_Vec2d aSlope(aVelocityDerivative.Dot(anX), aVelocityDerivative.Dot(aY));
+  const double   aSlopeLength = aSlope.Magnitude();
+  const double   aMargin =
+    64.0 * std::numeric_limits<double>::epsilon()
+    * (theVelocity.Angular.Magnitude() * (theVelocity.Origin.Distance(aCenter) + aSpan)
+       + theVelocity.Linear.Magnitude() + aW0.Magnitude());
+  const auto aLowerAmplitude = [&](double theLo, double theHi) {
+    const double aClosest =
+      aSlopeLength > 0.0 ? std::clamp(-aW0.Dot(aSlope / aSlopeLength) / aSlopeLength, theLo, theHi)
+                         : theLo;
+    return (aW0 + aClosest * aSlope).Magnitude() - aMargin;
+  };
+  if (!(aLowerAmplitude(0.0, aSpan) > Precision::Confusion()))
+  {
+    return {};
+  }
+  const double aPi        = std::acos(-1.0);
+  const auto   anOffsetAt = [&](double theT) { return aSpan * (1.0 - std::cos(aPi * theT)) / 2.0; };
+
+  const auto aSampleAt = [&](double theT) {
+    const gp_Pnt aPoint = thePointAt(theT);
+    if (theT == 0.0 || theT == 1.0)
+    {
+      return RevolvedContactSample{theT, aPoint, gp_Vec()};
+    }
+    const double   anOffset    = anOffsetAt(theT);
+    const gp_Vec2d aW          = aW0 + anOffset * aSlope;
+    const double   anAmplitude = aW.Magnitude();
+    const double   aPhi        = (aW / anAmplitude).Crossed(aSlope) / anAmplitude;
+    const gp_Vec   aRadial(aCenter.Translated(anOffset * anAxis), aPoint);
+    const gp_Vec   aCircumferential = -aRadial.Dot(aY) * anX + aRadial.Dot(anX) * aY;
+    const double   aV               = aSpan * aPi * std::sin(aPi * theT) / 2.0;
+    return RevolvedContactSample{theT, aPoint, aV * (anAxis + aPhi * aCircumferential)};
+  };
+  const auto anErrorBound = [&](double theLo, double theHi) {
+    // For a regular affine complex velocity w, phi=Im(log(w)) plus a
+    // constant. The kth derivative of its unit direction is bounded by
+    // k! * (|w'| / min|w|)^k. Compose with the eased meridian via chain rule.
+    const double aQ  = aSlopeLength / aLowerAmplitude(anOffsetAt(theLo), anOffsetAt(theHi));
+    const double aM1 = 1.0 + aRadius * aQ;
+    const double aM2 = 2.0 * aRadius * aQ * aQ;
+    const double aM3 = 3.0 * aQ * aM2;
+    const double aM4 = 4.0 * aQ * aM3;
+    return EasedContactHermiteBound(aSpan, theLo, theHi, aM1, aM2, aM3, aM4);
+  };
+  return FitRegularContactGenerator(thePointAt,
+                                    aSampleAt,
+                                    anErrorBound,
+                                    theTolerance,
+                                    theMaxSamples,
+                                    theRange,
+                                    "Cylindrical contact exceeded fitting capacity",
+                                    "Non-finite cylindrical contact fit bound",
+                                    "Cylindrical contact generator missed the fit tolerance");
+}
+
+//! Fit a regular cone contact branch using its signed slant meridian.
+//! Keep the legacy fit for an apex or a potentially merged contact root.
+template <class PointEvaluator>
+occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&               theCone,
+                                                       const ContactVelocity&       theVelocity,
+                                                       double                       theFirst,
+                                                       double                       theLast,
+                                                       const PointEvaluator&        thePointAt,
+                                                       double                       theTolerance,
+                                                       int                          theMaxSamples,
+                                                       const Message_ProgressRange& theRange)
+{
+  const gp_Ax3& aFrame = theCone.Position();
+  const gp_Vec  anX(aFrame.XDirection()), aY(aFrame.YDirection()), anAxis(aFrame.Direction());
+  const double  aSin = std::sin(theCone.SemiAngle()), aCos = std::cos(theCone.SemiAngle());
+  const double  aRefRadius = theCone.RefRadius(), aSpan = theLast - theFirst;
+  const double  aFirstRadius = aRefRadius + aSin * theFirst;
+  const double  aLastRadius  = aRefRadius + aSin * theLast;
+  const double  aRadiusMargin =
+    64.0 * std::numeric_limits<double>::epsilon()
+    * (std::abs(aRefRadius) + std::abs(aSin * theFirst) + std::abs(aSin * theLast));
+  if (!(std::min(aFirstRadius, aLastRadius) - aRadiusMargin > Precision::Confusion()))
+  {
+    return {};
+  }
+
+  // The cone's unit normal is cos(alpha)*e - sin(alpha)*Z with e the
+  // radial unit vector in the actual chart. The normal speed is W(v).e+D.
+  const gp_Pnt&  anOrigin            = aFrame.Location();
+  const gp_Vec   aVelocity           = theVelocity.At(anOrigin);
+  const gp_Vec   aVelocityDerivative = theVelocity.Angular.Crossed(anAxis);
+  const gp_Vec2d aSlope(aVelocityDerivative.Dot(anX), aVelocityDerivative.Dot(aY));
+  const gp_Vec2d aW0          = aCos * gp_Vec2d(aVelocity.Dot(anX), aVelocity.Dot(aY))
+                                + (aSin * aRefRadius + theFirst) * aSlope;
+  const double   aD           = -aSin * aVelocity.Dot(anAxis);
+  const double   aSlopeLength = aSlope.Magnitude();
+  const double aMargin = 64.0 * std::numeric_limits<double>::epsilon()
+                         * (theVelocity.Angular.Magnitude()
+                              * (theVelocity.Origin.Distance(anOrigin) + std::abs(aSin * aRefRadius)
+                                 + std::max(std::abs(theFirst), std::abs(theLast)))
+                            + theVelocity.Linear.Magnitude() + aW0.Magnitude() + std::abs(aD));
+  const double anAbsD  = std::abs(aD) + aMargin;
+  const auto   aLowerGap = [&](double theLo, double theHi) {
+    const double aClosest =
+      aSlopeLength > 0.0 ? std::clamp(-aW0.Dot(aSlope / aSlopeLength) / aSlopeLength, theLo, theHi)
+                         : theLo;
+    const double aMinAmplitude = (aW0 + aClosest * aSlope).Magnitude() - aMargin;
+    return aMinAmplitude - anAbsD > Precision::Confusion()
+             ? std::sqrt(aMinAmplitude - anAbsD) * std::sqrt(aMinAmplitude + anAbsD)
+             : 0.0;
+  };
+  const double aBranchGap = aLowerGap(0.0, aSpan);
+  if (!(aBranchGap > Precision::Confusion()) || !std::isfinite(aBranchGap))
+  {
+    return {};
+  }
+
+  const double aPi        = std::acos(-1.0);
+  const auto   anOffsetAt = [&](double theT) { return aSpan * (1.0 - std::cos(aPi * theT)) / 2.0; };
+  const gp_Pnt aCenter    = anOrigin.Translated((aCos * theFirst) * anAxis);
+  const auto   aSampleAt  = [&](double theT) {
+    const gp_Pnt aPoint = thePointAt(theT);
+    if (theT == 0.0 || theT == 1.0)
+    {
+      return RevolvedContactSample{theT, aPoint, gp_Vec()};
+    }
+    const double   anOffset = anOffsetAt(theT);
+    const double   aRadius  = aFirstRadius + aSin * anOffset;
+    const gp_Vec   aRadial(aCenter.Translated((aCos * anOffset) * anAxis), aPoint);
+    const gp_Vec2d anE(aRadial.Dot(anX) / aRadius, aRadial.Dot(aY) / aRadius);
+    const gp_Vec2d aT(-anE.Y(), anE.X());
+    const gp_Vec2d aW           = aW0 + anOffset * aSlope;
+    const double   aDenominator = aW.Dot(aT);
+    if (!(std::abs(aDenominator) > Precision::Confusion()) || !std::isfinite(aDenominator))
+    {
+      throw Standard_ConstructionError("Non-finite or singular conical contact tangent");
+    }
+    const double aPhi     = -aSlope.Dot(anE) / aDenominator;
+    const gp_Vec aTangent = aCos * anAxis + aSin * (anE.X() * anX + anE.Y() * aY)
+                            + (aRadius * aPhi) * (aT.X() * anX + aT.Y() * aY);
+    const double aV       = aSpan * aPi * std::sin(aPi * theT) / 2.0;
+    return RevolvedContactSample{theT, aPoint, aV * aTangent};
+  };
+  const auto anErrorBound = [&](double theLo, double theHi) {
+    const double aLo = anOffsetAt(theLo), aHi = anOffsetAt(theHi);
+    const double aGap = aLowerGap(aLo, aHi);
+    const double aMaxRadius =
+      std::max(aFirstRadius + aSin * aLo, aFirstRadius + aSin * aHi) + aRadiusMargin;
+    // From e.e=1, bound the radial component of each derivative e^(k).
+    // W.e=-D and affine W give its tangential component via the root gap.
+    constexpr int         aBinomial[5][5] = {{1}, {1, 1}, {1, 2, 1}, {1, 3, 3, 1}, {1, 4, 6, 4, 1}};
+    std::array<double, 5> anE{1.0};
+    for (int aK = 1; aK <= 4; ++aK)
+    {
+      double aRadial = 0.0;
+      for (int aJ = 1; aJ < aK; ++aJ)
+      {
+        aRadial += 0.5 * aBinomial[aK][aJ] * anE[aJ] * anE[aK - aJ];
+      }
+      const double aTangent = (aK * aSlopeLength * anE[aK - 1] + anAbsD * aRadial) / aGap;
+      anE[aK]               = std::hypot(aRadial, aTangent);
+    }
+    const double aM1      = 1.0 + aMaxRadius * anE[1];
+    const double anAbsSin = std::abs(aSin);
+    const double aM2      = aMaxRadius * anE[2] + 2.0 * anAbsSin * anE[1];
+    const double aM3      = aMaxRadius * anE[3] + 3.0 * anAbsSin * anE[2];
+    const double aM4      = aMaxRadius * anE[4] + 4.0 * anAbsSin * anE[3];
+    return EasedContactHermiteBound(aSpan, theLo, theHi, aM1, aM2, aM3, aM4);
+  };
+  return FitRegularContactGenerator(thePointAt,
+                                    aSampleAt,
+                                    anErrorBound,
+                                    theTolerance,
+                                    theMaxSamples,
+                                    theRange,
+                                    "Conical contact exceeded fitting capacity",
+                                    "Non-finite conical contact fit bound",
+                                    "Conical contact generator missed the fit tolerance");
 }
 
 //! Fit contact generators on trimmed analytic surfaces of revolution.
@@ -833,6 +990,27 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
                                              theTolerance,
                                              theMaxSamples,
                                              theRange);
+        if (theRange.UserBreak())
+        {
+          return {};
+        }
+        if (!aCurve.IsNull())
+        {
+          aGenerators.push_back(aCurve);
+          continue;
+        }
+      }
+      else if (aSurface.GetType() == GeomAbs_Cone && !useAzimuth
+               && theVelocity.Angular.SquareMagnitude() > 0.0)
+      {
+        aCurve = FitRegularConeGenerator(aSurface.Cone(),
+                                         theVelocity,
+                                         anA,
+                                         aB,
+                                         aPointAt,
+                                         theTolerance,
+                                         theMaxSamples,
+                                         theRange);
         if (theRange.UserBreak())
         {
           return {};

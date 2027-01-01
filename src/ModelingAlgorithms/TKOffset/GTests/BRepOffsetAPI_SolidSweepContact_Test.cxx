@@ -578,6 +578,38 @@ void checkSpecializedCancellation(const TopoDS_Solid&                           
 }
 } // namespace
 
+TEST(BRepOffsetAPI_SolidSweepContactTest, CheckedScrewValidatesFinalResultAndCancels)
+{
+  const TopoDS_Solid                              aBox = BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Solid();
+  const BRepOffsetAPI_MakeSolidSweep::ScrewMotion aZeroMotion{gp::OX(), 0.0, 4.0, 1.0e-4};
+  const TopoDS_Solid                              aResult =
+    BRepOffsetAPI_MakeSolidSweep::SweepChecked(aBox, aZeroMotion, Message_ProgressRange());
+  ASSERT_FALSE(aResult.IsNull());
+  EXPECT_TRUE(aResult.IsEqual(aBox));
+
+  const occ::handle<CancelInSweepStage> aCancellation =
+    new CancelInSweepStage({"Analyze shapes", "Validate screw result"});
+  EXPECT_TRUE(
+    BRepOffsetAPI_MakeSolidSweep::SweepChecked(aBox, aZeroMotion, aCancellation->Start()).IsNull());
+  EXPECT_TRUE(aCancellation->WasReached());
+
+  const gp_Ax2       aFrame(gp_Pnt(0.0, 1.0, 0.0), gp::DZ(), gp::DX());
+  const TopoDS_Solid aBody = BRepPrimAPI_MakeCylinder(aFrame, 0.5, 0.4).Solid();
+  const BRepOffsetAPI_MakeSolidSweep::ScrewMotion aMotion{gp::OX(),
+                                                          std::acos(-1.0) / 6.0,
+                                                          4.0,
+                                                          1.0e-4};
+  try
+  {
+    BRepOffsetAPI_MakeSolidSweep::SweepChecked(aBody, aMotion, Message_ProgressRange());
+    FAIL() << "Expected final validation to reject the interfering generic sweep";
+  }
+  catch (const Standard_ConstructionError& anError)
+  {
+    EXPECT_STREQ(anError.what(), "Peripheral screw sweep failed final validation");
+  }
+}
+
 TEST(BRepOffsetAPI_SolidSweepContactTest, SpecializedScrewFitAndSewCanBeCancelledAndRetried)
 {
   const gp_Ax2       aFrame(gp_Pnt(0.0, 1.0, 0.0), gp::DZ(), gp::DX());

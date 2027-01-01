@@ -42,17 +42,27 @@ struct RoundedCapPatch
   TopoDS_Face   PlanarRibbon, TorusRibbon;
 };
 
+//! Events resolved on the recognized source before selecting the join tolerance.
+struct RoundedFrontEvents
+{
+  TopoDS_Edge           Chord;
+  OrbitInterval         Band;
+  double                RimLag;
+  ChordTemporalTangency Tangency;
+};
+
 //! Assemble the folded planar cap, its neighboring fillet and both endpoint skins.
 inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
   const TopoDS_Solid&          theSource,
   const RoundedSector&         theSector,
+  const RoundedFrontEvents&    theEvents,
   const gp_Ax1&                theAxis,
   double                       theRise,
   double                       theAngle,
   double                       theTolerance,
   const Message_ProgressRange& theRange = {})
 {
-  Message_ProgressScope aProgress(theRange, "Trim folded cap and fillet", 9);
+  Message_ProgressScope aProgress(theRange, "Trim folded cap and fillet", 7);
   const auto            aRequire = [](bool theCondition, const char* theMessage) {
     if (!theCondition)
     {
@@ -68,15 +78,12 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
   const auto                aVelocity = BRepSolidSweep::ContactVelocity::Screw(theAxis, theRise);
   const TopoDS_Face&        aFace     = theSector.FrontCap;
   const BRepAdaptor_Surface aSurface(aFace);
-  const auto                aChords = BRepSolidSweep::PlanarContact(aFace, aVelocity);
-  aRequire(aChords.size() == 1u, "Expected one folded front cap contact");
-  const TopoDS_Edge&      aFrontChord = aChords.front();
-  const BRepAdaptor_Curve aFrontChordCurve(aFrontChord);
-  const gp_Pnt            aFirst = aFrontChordCurve.Value(aFrontChordCurve.FirstParameter());
-  const gp_Pnt            aLast  = aFrontChordCurve.Value(aFrontChordCurve.LastParameter());
-  const auto aLocalBand = BRepSolidSweep::ExposedPlanarChord(aFirst, aLast, aSpindle, theAxis);
-  aRequire(aLocalBand.has_value(), "Front planar chord has no locally exposed interval");
-  const double aFold = aLocalBand->First > 0.0 ? aLocalBand->First : aLocalBand->Last;
+  const TopoDS_Edge&        aFrontChord = theEvents.Chord;
+  const BRepAdaptor_Curve   aFrontChordCurve(aFrontChord);
+  const gp_Pnt              aFirst     = aFrontChordCurve.Value(aFrontChordCurve.FirstParameter());
+  const gp_Pnt              aLast      = aFrontChordCurve.Value(aFrontChordCurve.LastParameter());
+  const auto&               aLocalBand = theEvents.Band;
+  const double              aFold = aLocalBand.First > 0.0 ? aLocalBand.First : aLocalBand.Last;
   aRequire((aFold) > (0.0), "Expected an interior fold of the front planar chord");
   aRequire((aFold) < (1.0), "Expected an interior fold of the front planar chord");
   const auto aFoldFraction =
@@ -87,47 +94,26 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
   const auto aGeometry = BRep_Tool::Curve(aFrontChord, aCurveFirst, aCurveLast);
   const occ::handle<Geom_TrimmedCurve> aFrontChordGenerator =
     new Geom_TrimmedCurve(aGeometry, aCurveFirst, aCurveLast);
-  const double aDetectedRimLag = BRepSolidSweep::FindRoundedSectorFrontRim(theSector,
-                                                                           aFirst,
-                                                                           aLast,
-                                                                           theAxis,
-                                                                           theRise,
-                                                                           theAngle,
-                                                                           Precision::Confusion(),
-                                                                           aProgress.Next());
-  const auto   aTangency = BRepSolidSweep::FindRoundedSectorFrontTangency(theSource,
-                                                                          theSector,
-                                                                          aFirst,
-                                                                          aLast,
-                                                                          theAxis,
-                                                                          theRise,
-                                                                          aDetectedRimLag,
-                                                                          theAngle,
-                                                                          Precision::Confusion(),
-                                                                          aProgress.Next());
-  if (theRange.UserBreak())
-  {
-    return {};
-  }
-  aRequire(aTangency.has_value(), "Could not resolve front torus tangency");
-  aRequire(aTangency->Root.Face.IsSame(theSector.FrontTorus),
+  const double aDetectedRimLag = theEvents.RimLag;
+  const auto&  aTangency       = theEvents.Tangency;
+  aRequire(aTangency.Root.Face.IsSame(theSector.FrontTorus),
            "Front torus tangency belongs to a different source face");
-  const gp_Pnt aTangencyPoint = aFirst.Translated(aTangency->Root.Fraction * gp_Vec(aFirst, aLast));
-  const double aJoinLag       = aTangency->Lag;
+  const gp_Pnt aTangencyPoint = aFirst.Translated(aTangency.Root.Fraction * gp_Vec(aFirst, aLast));
+  const double aJoinLag       = aTangency.Lag;
   const gp_Pnt aMovedTangency = aTangencyPoint.Rotated(theAxis, aJoinLag)
                                   .Translated((theRise * aJoinLag) * gp_Vec(theAxis.Direction()));
-  const BRepAdaptor_Surface aTorusSupport(aTangency->Root.Face);
+  const BRepAdaptor_Surface aTorusSupport(aTangency.Root.Face);
   std::optional<gp_Pnt>     aTorusContact;
-  for (const auto& aRoot : BRepSolidSweep::RevolvedScrewContactRoots(aTangency->Root.Face,
+  for (const auto& aRoot : BRepSolidSweep::RevolvedScrewContactRoots(aTangency.Root.Face,
                                                                      theAxis,
                                                                      theRise,
-                                                                     aTangency->Root.UV.Y()))
+                                                                     aTangency.Root.UV.Y()))
   {
     if (!aRoot)
     {
       continue;
     }
-    const gp_Pnt aCandidate = aTorusSupport.Value(*aRoot, aTangency->Root.UV.Y());
+    const gp_Pnt aCandidate = aTorusSupport.Value(*aRoot, aTangency.Root.UV.Y());
     if (aCandidate.Distance(aMovedTangency) < theTolerance)
     {
       aRequire(!(aTorusContact.has_value()), "Ambiguous front torus contact");
@@ -171,7 +157,7 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
   aRequire(!aTightPlanarRibbon.IsNull(), "Could not fit finite contact ribbon");
   const TopoDS_Face aTightPlanarFace =
     BRepBuilderAPI_MakeFace(aTightPlanarRibbon, Precision::Confusion()).Face();
-  const auto aTorusGenerators = BRepSolidSweep::FitRevolvedGenerators(aTangency->Root.Face,
+  const auto aTorusGenerators = BRepSolidSweep::FitRevolvedGenerators(aTangency.Root.Face,
                                                                       aVelocity,
                                                                       0.05 * theTolerance,
                                                                       513,
@@ -206,7 +192,7 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
   aRequire(!aTorusRibbon.IsNull(), "Could not fit finite contact ribbon");
   const TopoDS_Face aTorusRibbonFace =
     BRepBuilderAPI_MakeFace(aTorusRibbon, Precision::Confusion()).Face();
-  const double      aPlanarU = aCurveFirst + aTangency->Root.Fraction * (aCurveLast - aCurveFirst);
+  const double      aPlanarU = aCurveFirst + aTangency.Root.Fraction * (aCurveLast - aCurveFirst);
   const TopoDS_Edge aJoin    = BRepSolidSweep::MakeScrewContactJoinEdge(aTightPlanarFace,
                                                                         aPlanarU,
                                                                         *aPlanarVisible,
@@ -240,7 +226,7 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
     BRepSolidSweep::MakeTorusRecontactEdge(theSource,
                                            aFrontChord,
                                            aTightPlanarFace,
-                                           aTangency->Root,
+                                           aTangency.Root,
                                            theAxis,
                                            theRise,
                                            {aRimLagAtJoin, aJoinLag},
@@ -257,8 +243,8 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
   // Construct the complete planar ribbon face using the shared recontact
   // chain and helix, plus the exact constant-parameter boundaries.
   const double aFoldU        = aCurveFirst + *aFoldFraction * (aCurveLast - aCurveFirst);
-  const double anEndU        = aLocalBand->Last == 1.0 ? aCurveLast : aCurveFirst;
-  const double anEndFraction = aLocalBand->Last == 1.0 ? 1.0 : 0.0;
+  const double anEndU        = aLocalBand.Last == 1.0 ? aCurveLast : aCurveFirst;
+  const double anEndFraction = aLocalBand.Last == 1.0 ? 1.0 : 0.0;
   const auto   aVisibleAt    = [&](double theFraction) {
     const gp_Pnt aStationary = aFirst.Translated(theFraction * gp_Vec(aFirst, aLast));
     return BRepSolidSweep::FiniteContactBand(
@@ -324,7 +310,7 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
   const TopoDS_Edge aComplementEdge = BRepSolidSweep::TorusPlaneTrim::MakeComplementEdge(
     aScaled,
     aFace,
-    aTangency->Root.Face,
+    aTangency.Root.Face,
     aTorusRibbonFace,
     aTerminalCapSupport,
     theAxis,
@@ -472,7 +458,7 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
   aRequire(aTerminalCap.IsDone(), "Could not construct terminal cap");
   aRequire(BRepCheck_Analyzer(aTerminalCap.Face()).IsValid(), "Invalid terminal cap");
   const TopoDS_Face aSourceTorusFace = theSector.FrontTorus;
-  aRequire(aSourceTorusFace.IsSame(aTangency->Root.Face),
+  aRequire(aSourceTorusFace.IsSame(aTangency.Root.Face),
            "Rounded sector shared topology does not match");
   const TopoDS_Face aTerminalTorusFace =
     TopoDS::Face(aSourceTorusFace.Moved(TopLoc_Location(aTerminalPlacement)));
@@ -930,6 +916,7 @@ inline std::optional<RoundedConePatch> BuildRoundedConePatch(
 
 inline TopoDS_Solid BuildRoundedSectorEnvelope(const TopoDS_Solid&          theSource,
                                                const RoundedSector&         theSector,
+                                               const RoundedFrontEvents&    theEvents,
                                                const gp_Ax1&                theAxis,
                                                double                       theRise,
                                                double                       theAngle,
@@ -957,6 +944,7 @@ inline TopoDS_Solid BuildRoundedSectorEnvelope(const TopoDS_Solid&          theS
            "Rounded sector side normal velocity changes sign");
   const auto aFront = BuildRoundedCapPatch(theSource,
                                            theSector,
+                                           theEvents,
                                            theAxis,
                                            theRise,
                                            theAngle,
@@ -2119,7 +2107,6 @@ inline TopoDS_Solid BuildRoundedSectorEnvelope(const TopoDS_Solid&          theS
                                         anOrientedBackInitialTorus,
                                         anOrientedBackTerminalTorus})
   {
-    aRequire(BRepCheck_Analyzer(aPatchFace).IsValid(), "Invalid patch face");
     aPatchBuilder.Add(aPatch, aPatchFace);
   }
   if (theRange.UserBreak())

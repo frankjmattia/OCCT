@@ -24,6 +24,7 @@ namespace BRepSolidSweep
 //! sharp cap. The latter has a buried planar contact chord and two sharp
 //! contacts with a common positive-lag vertex at the low radial side.
 inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector& theCanonical,
+                                              const RoundedFrontEvents&          theEvents,
                                               const gp_Ax1&                      theAxis,
                                               double                             theRise,
                                               double                             theAngle,
@@ -44,6 +45,7 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
            "Sharp rounded sector side normal velocity changes sign");
   const auto aFront = BuildRoundedCapPatch(aSource,
                                            aSector,
+                                           theEvents,
                                            theAxis,
                                            theRise,
                                            theAngle,
@@ -575,7 +577,6 @@ inline TopoDS_Solid BuildSharpRoundedEnvelope(const CanonicalSharpRoundedSector&
                                    anOrientedLowSide,
                                    anOrientedHighSide})
   {
-    aRequire(BRepCheck_Analyzer(aFace).IsValid(), "Invalid sharp rounded sector boundary face");
     aBuilder.Add(aShell, aFace);
   }
   if (!aProgress.More())

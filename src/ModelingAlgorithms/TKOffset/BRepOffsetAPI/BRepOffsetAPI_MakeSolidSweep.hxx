@@ -65,6 +65,11 @@ public:
   Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid& theSolid,
                                             const RigidMotion&  theMotion);
 
+  //! Returns a validated screw sweep, or a null solid on cancellation.
+  Standard_EXPORT static TopoDS_Solid SweepChecked(const TopoDS_Solid&          theSolid,
+                                                   const ScrewMotion&           theMotion,
+                                                   const Message_ProgressRange& theRange);
+
 private:
   TopoDS_Solid mySolid;
   Motion       myMotion;

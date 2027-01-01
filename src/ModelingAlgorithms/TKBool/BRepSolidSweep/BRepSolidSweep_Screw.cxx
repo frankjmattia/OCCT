@@ -26,6 +26,7 @@
 #include "BRepSolidSweep_SharpRoundedEnvelope.hxx"
 #include "BRepSolidSweep_RoundedCylinderEnvelope.hxx"
 
+#include <BOPAlgo_ArgumentAnalyzer.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Check.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
@@ -63,18 +64,25 @@ TopoDS_Solid BRepSolidSweep_TrimScrewEnvelope(BRepBuilderAPI_Sewing&            
 
 namespace
 {
+struct RoundedSectorPreparation
+{
+  BRepSolidSweep::RoundedFrontEvents Events;
+  double                             JoinTolerance;
+};
+
 struct RoundedSectorMotion
 {
   BRepSolidSweep::RoundedSector Sector;
-  double                        JoinTolerance;
+  RoundedSectorPreparation      Preparation;
 };
 
 //! Recognize the front contact events and local error budget of an oriented sector.
-std::optional<double> roundedSectorTolerance(const TopoDS_Solid&                      theSolid,
-                                             const BRepSolidSweep::RoundedSector&     theSector,
-                                             const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
-                                             double                       theMinimumTolerance,
-                                             const Message_ProgressRange& theRange)
+std::optional<RoundedSectorPreparation> prepareRoundedSector(
+  const TopoDS_Solid&                      theSolid,
+  const BRepSolidSweep::RoundedSector&     theSector,
+  const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
+  double                                   theMinimumTolerance,
+  const Message_ProgressRange&             theRange)
 {
   const double aRise = theMotion.AdvancePerTurn / (2.0 * THE_PI);
   if (std::abs(aRise) <= Precision::Confusion())
@@ -149,7 +157,7 @@ std::optional<double> roundedSectorTolerance(const TopoDS_Solid&                
       return std::nullopt;
     }
   }
-  return aTolerance;
+  return RoundedSectorPreparation{{aChords.front(), *aBand, aRim, *aTangency}, aTolerance};
 }
 
 std::optional<RoundedSectorMotion> readRoundedSectorMotion(
@@ -160,10 +168,10 @@ std::optional<RoundedSectorMotion> readRoundedSectorMotion(
   try
   {
     const auto aSector = BRepSolidSweep::ReadRoundedSector(theSolid);
-    const auto aTolerance =
-      roundedSectorTolerance(theSolid, aSector, theMotion, 4.0 * Precision::Confusion(), theRange);
-    return aTolerance
-             ? std::optional<RoundedSectorMotion>(RoundedSectorMotion{aSector, *aTolerance})
+    const auto aPreparation =
+      prepareRoundedSector(theSolid, aSector, theMotion, 4.0 * Precision::Confusion(), theRange);
+    return aPreparation
+             ? std::optional<RoundedSectorMotion>(RoundedSectorMotion{aSector, *aPreparation})
              : std::nullopt;
   }
   catch (const Standard_ConstructionError&)
@@ -175,13 +183,15 @@ std::optional<RoundedSectorMotion> readRoundedSectorMotion(
 struct SharpRoundedSectorMotion
 {
   BRepSolidSweep::CanonicalSharpRoundedSector Canonical;
-  double                                      JoinTolerance;
+  RoundedSectorPreparation                    Preparation;
 };
 
 struct RoundedCylinderMotion
 {
-  BRepSolidSweep::RoundedCylinderSector Sector;
-  double                                JoinTolerance;
+  BRepSolidSweep::RoundedCylinderSector      Sector;
+  BRepSolidSweep::RoundedCylinderFrontEvents FrontEvents;
+  BRepSolidSweep::RoundedCylinderBackEvents  BackEvents;
+  double                                     JoinTolerance;
 };
 
 std::optional<RoundedCylinderMotion> readRoundedCylinderMotion(
@@ -248,7 +258,7 @@ std::optional<RoundedCylinderMotion> readRoundedCylinderMotion(
         return std::nullopt;
       }
     }
-    return RoundedCylinderMotion{aSector, aTolerance};
+    return RoundedCylinderMotion{aSector, *aFront, *aBack, aTolerance};
   }
   catch (const Standard_ConstructionError&)
   {
@@ -267,14 +277,14 @@ std::optional<SharpRoundedSectorMotion> readSharpRoundedSectorMotion(
   }
   try
   {
-    const auto anOriginal = BRepSolidSweep::ReadSharpRoundedSector(theSolid);
-    const auto aCanonical = BRepSolidSweep::CanonicalizeSharpRoundedSector(theSolid, anOriginal);
-    const auto aTolerance = roundedSectorTolerance(aCanonical.Source,
+    const auto anOriginal   = BRepSolidSweep::ReadSharpRoundedSector(theSolid);
+    const auto aCanonical   = BRepSolidSweep::CanonicalizeSharpRoundedSector(theSolid, anOriginal);
+    const auto aPreparation = prepareRoundedSector(aCanonical.Source,
                                                    aCanonical.Sector.Faces,
                                                    theMotion,
                                                    2.0 * Precision::Confusion(),
                                                    theRange);
-    if (!aTolerance)
+    if (!aPreparation)
     {
       return std::nullopt;
     }
@@ -282,26 +292,26 @@ std::optional<SharpRoundedSectorMotion> readSharpRoundedSectorMotion(
     // source's boundary and vertex accuracy.
     for (TopExp_Explorer anIt(theSolid, TopAbs_VERTEX); anIt.More(); anIt.Next())
     {
-      if (BRep_Tool::Tolerance(TopoDS::Vertex(anIt.Current())) > *aTolerance)
+      if (BRep_Tool::Tolerance(TopoDS::Vertex(anIt.Current())) > aPreparation->JoinTolerance)
       {
         return std::nullopt;
       }
     }
     for (TopExp_Explorer anIt(theSolid, TopAbs_EDGE); anIt.More(); anIt.Next())
     {
-      if (BRep_Tool::Tolerance(TopoDS::Edge(anIt.Current())) > *aTolerance)
+      if (BRep_Tool::Tolerance(TopoDS::Edge(anIt.Current())) > aPreparation->JoinTolerance)
       {
         return std::nullopt;
       }
     }
     for (TopExp_Explorer anIt(theSolid, TopAbs_FACE); anIt.More(); anIt.Next())
     {
-      if (BRep_Tool::Tolerance(TopoDS::Face(anIt.Current())) > *aTolerance)
+      if (BRep_Tool::Tolerance(TopoDS::Face(anIt.Current())) > aPreparation->JoinTolerance)
       {
         return std::nullopt;
       }
     }
-    return SharpRoundedSectorMotion{aCanonical, *aTolerance};
+    return SharpRoundedSectorMotion{aCanonical, *aPreparation};
   }
   catch (const Standard_ConstructionError&)
   {
@@ -416,9 +426,33 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid& theSolid, const Scr
 
 //=================================================================================================
 
-TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
-                                         const ScrewMotion&           theMotion,
-                                         const Message_ProgressRange& theRange)
+namespace
+{
+//! Validates the exact returned solid, including analyzer errors and faults.
+bool checkScrewResult(const TopoDS_Solid&          theSolid,
+                      bool                         theCheckArgumentType,
+                      const Message_ProgressRange& theRange)
+{
+  if (theRange.UserBreak() || theSolid.IsNull() || !BRepCheck_Analyzer(theSolid).IsValid())
+  {
+    return false;
+  }
+  BOPAlgo_ArgumentAnalyzer anAnalyzer;
+  anAnalyzer.SetShape1(theSolid);
+  anAnalyzer.ArgumentTypeMode() = theCheckArgumentType;
+  anAnalyzer.SmallEdgeMode()    = false;
+  anAnalyzer.SelfInterMode()    = true;
+  anAnalyzer.SetRunParallel(true);
+  Message_ProgressScope aProgress(theRange, "Validate screw result", 1);
+  anAnalyzer.Perform(aProgress.Next());
+  return aProgress.More() && !anAnalyzer.HasErrors() && !anAnalyzer.HasFaulty();
+}
+
+TopoDS_Solid sweepScrew(const TopoDS_Solid&                      theSolid,
+                        const BRepSolidSweep_Sweep::ScrewMotion& theMotion,
+                        bool                                     theChecked,
+                        bool&                                    theValidated,
+                        const Message_ProgressRange&             theRange)
 {
   if (theRange.UserBreak())
   {
@@ -456,7 +490,7 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
     const auto aRounded  = aCylinder ? std::optional<RoundedSectorMotion>()
                                      : readRoundedSectorMotion(theSolid, theMotion, theRange);
     std::optional<SharpRoundedSectorMotion> aSharpRounded;
-    ScrewMotion                             aSharpMotion = theMotion;
+    BRepSolidSweep_Sweep::ScrewMotion       aSharpMotion = theMotion;
     std::optional<gp_Trsf>                  aRestore;
     if (!aCylinder && !aRounded && theMotion.AdvancePerTurn < 0.)
     {
@@ -514,6 +548,8 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
         const double aRise = theMotion.AdvancePerTurn / (2.0 * THE_PI);
         TopoDS_Solid aResult =
           aCylinder ? BRepSolidSweep::BuildRoundedCylinderEnvelope(aCylinder->Sector,
+                                                                   aCylinder->FrontEvents,
+                                                                   aCylinder->BackEvents,
                                                                    theMotion.Axis,
                                                                    aRise,
                                                                    theMotion.Angle,
@@ -522,16 +558,18 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
           : aRounded
             ? BRepSolidSweep::BuildRoundedSectorEnvelope(theSolid,
                                                          aRounded->Sector,
+                                                         aRounded->Preparation.Events,
                                                          theMotion.Axis,
                                                          aRise,
                                                          theMotion.Angle,
-                                                         aRounded->JoinTolerance,
+                                                         aRounded->Preparation.JoinTolerance,
                                                          aProgress.Next())
             : BRepSolidSweep::BuildSharpRoundedEnvelope(aSharpRounded->Canonical,
+                                                        aSharpRounded->Preparation.Events,
                                                         aSharpMotion.Axis,
                                                         aSharpMotion.AdvancePerTurn / (2. * THE_PI),
                                                         theMotion.Angle,
-                                                        aSharpRounded->JoinTolerance,
+                                                        aSharpRounded->Preparation.JoinTolerance,
                                                         aProgress.Next());
         if (!aProgress.More())
         {
@@ -549,10 +587,19 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
             throw Standard_ConstructionError("Restored sharp rounded screw envelope is invalid");
           }
         }
-        BRepAlgoAPI_Check aCheck;
-        aCheck.SetData(aResult, false, true);
-        aCheck.SetRunParallel(true);
-        aCheck.Perform(aProgress.Next());
+        bool isValid = false;
+        if (theChecked)
+        {
+          isValid = checkScrewResult(aResult, true, aProgress.Next());
+        }
+        else
+        {
+          BRepAlgoAPI_Check aCheck;
+          aCheck.SetData(aResult, false, true);
+          aCheck.SetRunParallel(true);
+          aCheck.Perform(aProgress.Next());
+          isValid = aCheck.IsValid();
+        }
         if (!aProgress.More())
         {
           return {};
@@ -563,11 +610,12 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
         {
           return {};
         }
-        if (!aCheck.IsValid() || !std::isfinite(aVolume.Mass()) || !(aVolume.Mass() > 0.0))
+        if (!isValid || !std::isfinite(aVolume.Mass()) || !(aVolume.Mass() > 0.0))
         {
           throw Standard_ConstructionError(
             "Rounded screw sector envelope is self-interfering or empty");
         }
+        theValidated = theChecked;
         return aResult;
       }
       catch (const Standard_ConstructionError&)
@@ -627,4 +675,36 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
     return buildBuriedBranchEnvelope(anEnvelope, theSolid, theMotion, aHidden, theRange);
   }
   return anEnvelope.build(theMotion.SurfaceTolerance, theRange);
+}
+
+} // namespace
+
+TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid&          theSolid,
+                                         const ScrewMotion&           theMotion,
+                                         const Message_ProgressRange& theRange)
+{
+  bool isValidated = false;
+  return sweepScrew(theSolid, theMotion, false, isValidated, theRange);
+}
+
+TopoDS_Solid BRepSolidSweep_Sweep::SweepChecked(const TopoDS_Solid&          theSolid,
+                                                const ScrewMotion&           theMotion,
+                                                const Message_ProgressRange& theRange)
+{
+  Message_ProgressScope aProgress(theRange, "Checked screw sweep", 2);
+  bool                  isValidated = false;
+  const TopoDS_Solid aResult = sweepScrew(theSolid, theMotion, true, isValidated, aProgress.Next());
+  if (!aProgress.More() || aResult.IsNull())
+  {
+    return {};
+  }
+  if (!isValidated && !checkScrewResult(aResult, false, aProgress.Next()))
+  {
+    if (!aProgress.More())
+    {
+      return {};
+    }
+    throw Standard_ConstructionError("Peripheral screw sweep failed final validation");
+  }
+  return aProgress.More() ? aResult : TopoDS_Solid();
 }

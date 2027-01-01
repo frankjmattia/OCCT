@@ -152,6 +152,12 @@ public:
   Standard_EXPORT static TopoDS_Solid Sweep(const TopoDS_Solid&          theSolid,
                                             const ScrewMotion&           theMotion,
                                             const Message_ProgressRange& theRange);
+
+  //! Screw sweep with final topological and self-interference validation.
+  //! Returns a null solid on cancellation. Invalid results raise Standard_ConstructionError.
+  Standard_EXPORT static TopoDS_Solid SweepChecked(const TopoDS_Solid&          theSolid,
+                                                   const ScrewMotion&           theMotion,
+                                                   const Message_ProgressRange& theRange);
 };
 
 #endif

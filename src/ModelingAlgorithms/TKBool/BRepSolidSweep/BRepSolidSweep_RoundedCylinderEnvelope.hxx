@@ -38,12 +38,13 @@ struct RoundedCylinderFrontPatch
 //! Build the front rounded-cylinder contact graph where both fillet ribbons
 //! are exposed and the cap contact chord is wholly buried.
 inline std::optional<RoundedCylinderFrontPatch> BuildRoundedCylinderFrontPatch(
-  const RoundedCylinderSector& theSector,
-  const gp_Ax1&                theAxis,
-  double                       theRise,
-  double                       theAngle,
-  double                       theTolerance,
-  const Message_ProgressRange& theRange = {})
+  const RoundedCylinderSector&      theSector,
+  const RoundedCylinderFrontEvents& theEvents,
+  const gp_Ax1&                     theAxis,
+  double                            theRise,
+  double                            theAngle,
+  double                            theTolerance,
+  const Message_ProgressRange&      theRange = {})
 {
   using SharpPlaneTrim::BackTorusGenerator;
   using SharpPlaneTrim::MakeGeneratorTorusEdge;
@@ -52,20 +53,14 @@ inline std::optional<RoundedCylinderFrontPatch> BuildRoundedCylinderFrontPatch(
   using SharpPlaneTrim::TorusGeneratorRecontact;
   using TorusPlaneTrim::Jet;
   using TorusPlaneTrim::Point;
-  Message_ProgressScope aProgress(theRange, "Trim rounded cylinder front", 10);
-  const auto            anEvents = FindRoundedCylinderFrontEvents(theSector,
-                                                                  theAxis,
-                                                                  theRise,
-                                                                  theAngle,
-                                                                  theTolerance,
-                                                                  aProgress.Next());
-  if (!anEvents || !aProgress.More())
+  Message_ProgressScope aProgress(theRange, "Trim rounded cylinder front", 9);
+  if (!aProgress.More())
   {
     return std::nullopt;
   }
-  const auto&    aJoin           = anEvents->Join;
-  const auto&    aPositive       = anEvents->PositiveRim;
-  const auto&    aNegative       = anEvents->NegativeRim;
+  const auto&    aJoin           = theEvents.Join;
+  const auto&    aPositive       = theEvents.PositiveRim;
+  const auto&    aNegative       = theEvents.NegativeRim;
   const gp_Torus aSource         = BRepAdaptor_Surface(theSector.FrontTorus).Torus();
   gp_Torus       aGeneratorTorus = aSource;
   aGeneratorTorus.SetAxis(gp_Ax1(aSource.Location(), theSector.Spindle.Direction().Reversed()));
@@ -74,11 +69,11 @@ inline std::optional<RoundedCylinderFrontPatch> BuildRoundedCylinderFrontPatch(
   const auto               aLow    = [&](const Jet& theD) { return aLowGenerator.Evaluate(theD); };
   const auto               aHigh   = [&](const Jet& theD) { return aHighGenerator.Evaluate(theD); };
   const auto               aLowMap = [&](double theD, double theT) {
-    return gp_Pnt2d(1. - 2. * std::asin(std::sqrt(theD / anEvents->LowLimit)) / std::acos(-1.),
+    return gp_Pnt2d(1. - 2. * std::asin(std::sqrt(theD / theEvents.LowLimit)) / std::acos(-1.),
                     theT);
   };
   const auto aHighMap = [&](double theD, double theT) {
-    return gp_Pnt2d(1. - 2. * std::asin(std::sqrt(theD / anEvents->HighLimit)) / std::acos(-1.),
+    return gp_Pnt2d(1. - 2. * std::asin(std::sqrt(theD / theEvents.HighLimit)) / std::acos(-1.),
                     theT);
   };
   const double aLowJoinU  = aLowMap(aJoin.First, 0.).X();
@@ -246,9 +241,9 @@ inline std::optional<RoundedCylinderFrontPatch> BuildRoundedCylinderFrontPatch(
     return std::nullopt;
   }
   RoundedCylinderFrontPatch aResult;
-  aResult.SideStart     = aVertex(Point(aLow(Jet(anEvents->LowLimit))));
+  aResult.SideStart     = aVertex(Point(aLow(Jet(theEvents.LowLimit))));
   aResult.SideEnd       = aVertex(BRep_Tool::Pnt(aResult.SideStart).Transformed(aPlacement));
-  aResult.CylinderStart = aVertex(Point(aHigh(Jet(anEvents->HighLimit))));
+  aResult.CylinderStart = aVertex(Point(aHigh(Jet(theEvents.HighLimit))));
   aResult.CylinderEnd   = aVertex(BRep_Tool::Pnt(aResult.CylinderStart).Transformed(aPlacement));
   const auto aIso       = [&](const occ::handle<Geom_BSplineSurface>& theRibbon,
                               const TopoDS_Face&                      theFace,
@@ -472,12 +467,13 @@ struct RoundedCylinderBackPatch
 
 //! Assemble the outer back fillet, short side fillet and folded back chord.
 inline std::optional<RoundedCylinderBackPatch> BuildRoundedCylinderBackPatch(
-  const RoundedCylinderSector& theSector,
-  const gp_Ax1&                theAxis,
-  double                       theRise,
-  double                       theAngle,
-  double                       theTolerance,
-  const Message_ProgressRange& theRange = {})
+  const RoundedCylinderSector&     theSector,
+  const RoundedCylinderBackEvents& theEvents,
+  const gp_Ax1&                    theAxis,
+  double                           theRise,
+  double                           theAngle,
+  double                           theTolerance,
+  const Message_ProgressRange&     theRange = {})
 {
   using SharpPlaneTrim::BackTorusGenerator;
   using SharpPlaneTrim::MakeGeneratorTorusEdge;
@@ -488,32 +484,26 @@ inline std::optional<RoundedCylinderBackPatch> BuildRoundedCylinderBackPatch(
   using TorusPlaneTrim::Point;
   using TorusPlaneTrim::ToVector;
   using TorusPlaneTrim::Vector;
-  Message_ProgressScope aProgress(theRange, "Trim rounded cylinder back", 10);
-  const auto            anEvents = FindRoundedCylinderBackEvents(theSector,
-                                                                 theAxis,
-                                                                 theRise,
-                                                                 theAngle,
-                                                                 theTolerance,
-                                                                 aProgress.Next());
-  if (!anEvents || !aProgress.More())
+  Message_ProgressScope aProgress(theRange, "Trim rounded cylinder back", 9);
+  if (!aProgress.More())
   {
     return std::nullopt;
   }
-  const auto&    aJoin           = anEvents->Join;
-  const auto&    aRim            = anEvents->Rim;
+  const auto&    aJoin           = theEvents.Join;
+  const auto&    aRim            = theEvents.Rim;
   const gp_Torus aSource         = BRepAdaptor_Surface(theSector.BackTorus).Torus();
   gp_Torus       aGeneratorTorus = aSource;
   aGeneratorTorus.SetAxis(gp_Ax1(aSource.Location(), theSector.Spindle.Direction()));
-  const BackTorusGenerator aLongGenerator(aGeneratorTorus, theAxis, theRise, anEvents->LongHigh);
-  const BackTorusGenerator aShortGenerator(aGeneratorTorus, theAxis, theRise, !anEvents->LongHigh);
+  const BackTorusGenerator aLongGenerator(aGeneratorTorus, theAxis, theRise, theEvents.LongHigh);
+  const BackTorusGenerator aShortGenerator(aGeneratorTorus, theAxis, theRise, !theEvents.LongHigh);
   const auto               aLong  = [&](const Jet& theD) { return aLongGenerator.Evaluate(theD); };
   const auto               aShort = [&](const Jet& theD) { return aShortGenerator.Evaluate(theD); };
   const auto               aLongMap = [&](double theD, double theT) {
-    return gp_Pnt2d(2. * std::asin(std::sqrt(theD / anEvents->LongLimit)) / std::acos(-1.), theT);
+    return gp_Pnt2d(2. * std::asin(std::sqrt(theD / theEvents.LongLimit)) / std::acos(-1.), theT);
   };
   const double      aLongU = aLongMap(aJoin.First, 0.).X();
   const TopoDS_Edge aChord =
-    BRepBuilderAPI_MakeEdge(anEvents->ChordStart, anEvents->ChordEnd).Edge();
+    BRepBuilderAPI_MakeEdge(theEvents.ChordStart, theEvents.ChordEnd).Edge();
   double     aChordFirst, aChordLast;
   const auto aLineCurve = BRep_Tool::Curve(aChord, aChordFirst, aChordLast);
   const occ::handle<Geom_TrimmedCurve> aChordCurve =
@@ -522,7 +512,7 @@ inline std::optional<RoundedCylinderBackPatch> BuildRoundedCylinderBackPatch(
     return gp_Pnt2d(aChordFirst + (aChordLast - aChordFirst) * theFraction, theT);
   };
   const double aChordJoinU = aChordMap(aJoin.Second, 0.).X();
-  const double aFoldU      = aChordMap(anEvents->Fold, 0.).X();
+  const double aFoldU      = aChordMap(theEvents.Fold, 0.).X();
   const auto   aCurves     = FitRevolvedGenerators(theSector.BackTorus,
                                                    ContactVelocity::Screw(theAxis, theRise),
                                                    0.05 * theTolerance,
@@ -535,11 +525,11 @@ inline std::optional<RoundedCylinderBackPatch> BuildRoundedCylinderBackPatch(
   occ::handle<Geom_BSplineCurve> aLongCurve, aShortCurve;
   for (const auto& aCurve : aCurves)
   {
-    if (aCurve->Value(0.).Distance(anEvents->ChordEnd) < 0.2 * theTolerance)
+    if (aCurve->Value(0.).Distance(theEvents.ChordEnd) < 0.2 * theTolerance)
     {
       aLongCurve = aCurve;
     }
-    if (aCurve->Value(0.).Distance(anEvents->ChordStart) < 0.2 * theTolerance)
+    if (aCurve->Value(0.).Distance(theEvents.ChordStart) < 0.2 * theTolerance)
     {
       aShortCurve = aCurve;
     }
@@ -611,13 +601,13 @@ inline std::optional<RoundedCylinderBackPatch> BuildRoundedCylinderBackPatch(
   const auto     aVertex   = [](const gp_Pnt& thePoint) {
     return BRepBuilderAPI_MakeVertex(thePoint).Vertex();
   };
-  const TopoDS_Vertex aBuriedRim     = aVertex(anEvents->ChordEnd);
-  const TopoDS_Vertex anExposedRim   = aVertex(anEvents->ChordStart);
-  const TopoDS_Vertex anExposedEnd   = aVertex(anEvents->ChordStart.Transformed(aPlacement));
+  const TopoDS_Vertex aBuriedRim     = aVertex(theEvents.ChordEnd);
+  const TopoDS_Vertex anExposedRim   = aVertex(theEvents.ChordStart);
+  const TopoDS_Vertex anExposedEnd   = aVertex(theEvents.ChordStart.Transformed(aPlacement));
   const TopoDS_Vertex aRimEnd        = aVertex(aRim.SecondPoint.Transformed(aPlacement));
   const TopoDS_Vertex aFoldEnd       = aVertex(aChordCurve->Value(aFoldU).Transformed(aPlacement));
-  const Vector        aLineOrigin    = ToVector(gp_Vec(gp::Origin(), anEvents->ChordStart));
-  const Vector        aLineDirection = ToVector(gp_Vec(anEvents->ChordStart, anEvents->ChordEnd));
+  const Vector        aLineOrigin    = ToVector(gp_Vec(gp::Origin(), theEvents.ChordStart));
+  const Vector        aLineDirection = ToVector(gp_Vec(theEvents.ChordStart, theEvents.ChordEnd));
   const auto          aLine          = [&](const Jet& theFraction) {
     return aLineOrigin + theFraction * aLineDirection;
   };
@@ -673,9 +663,9 @@ inline std::optional<RoundedCylinderBackPatch> BuildRoundedCylinderBackPatch(
     return std::nullopt;
   }
   RoundedCylinderBackPatch aResult;
-  aResult.CylinderStart = aVertex(Point(aLong(Jet(anEvents->LongLimit))));
+  aResult.CylinderStart = aVertex(Point(aLong(Jet(theEvents.LongLimit))));
   aResult.CylinderEnd   = aVertex(BRep_Tool::Pnt(aResult.CylinderStart).Transformed(aPlacement));
-  aResult.SideStart     = aVertex(Point(aShort(Jet(anEvents->ShortLimit))));
+  aResult.SideStart     = aVertex(Point(aShort(Jet(theEvents.ShortLimit))));
   aResult.SideEnd       = aVertex(BRep_Tool::Pnt(aResult.SideStart).Transformed(aPlacement));
   const auto aIso       = [&](const occ::handle<Geom_BSplineSurface>& theRibbon,
                               const TopoDS_Face&                      theFace,
@@ -1035,21 +1025,25 @@ inline TopoDS_Face BuildCylinderSharpStrip(const TopoDS_Edge&           theIniti
 
 //! Complete the finite rounded cylindrical sector with its shared cylindrical,
 //! radial, spindle and sharp fillet ribbons and two stationary radial skins.
-inline TopoDS_Solid BuildRoundedCylinderEnvelope(const RoundedCylinderSector& theSector,
-                                                 const gp_Ax1&                theAxis,
-                                                 double                       theRise,
-                                                 double                       theAngle,
-                                                 double                       theTolerance,
-                                                 const Message_ProgressRange& theRange = {})
+inline TopoDS_Solid BuildRoundedCylinderEnvelope(const RoundedCylinderSector&      theSector,
+                                                 const RoundedCylinderFrontEvents& theFrontEvents,
+                                                 const RoundedCylinderBackEvents&  theBackEvents,
+                                                 const gp_Ax1&                     theAxis,
+                                                 double                            theRise,
+                                                 double                            theAngle,
+                                                 double                            theTolerance,
+                                                 const Message_ProgressRange&      theRange = {})
 {
   Message_ProgressScope aProgress(theRange, "Close rounded cylinder envelope", 10);
   const auto            aFront = BuildRoundedCylinderFrontPatch(theSector,
+                                                                theFrontEvents,
                                                                 theAxis,
                                                                 theRise,
                                                                 theAngle,
                                                                 theTolerance,
                                                                 aProgress.Next());
   const auto            aBack  = BuildRoundedCylinderBackPatch(theSector,
+                                                               theBackEvents,
                                                                theAxis,
                                                                theRise,
                                                                theAngle,
@@ -1341,10 +1335,6 @@ inline TopoDS_Solid BuildRoundedCylinderEnvelope(const RoundedCylinderSector& th
                                    aLowSkin,
                                    aHighSkin})
   {
-    if (!BRepCheck_Analyzer(aFace).IsValid())
-    {
-      throw Standard_ConstructionError("Rounded cylinder envelope has an invalid face");
-    }
     aBuilder.Add(aShell, aFace);
   }
   return FiniteTopology::MakeClosedSolid(aShell);

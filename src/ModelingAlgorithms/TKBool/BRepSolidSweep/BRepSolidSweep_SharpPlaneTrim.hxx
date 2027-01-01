@@ -710,6 +710,381 @@ private:
   gp_Torus myTorus;
 };
 
+//! Trace the return of a contact generator to a stationary torus.
+//! Use lag as the independent parameter: the temporal derivative
+//! vanishes at the join of two contact ribbons, while the source meridian
+//! derivative remains regular.
+template <class Generator>
+class TorusGeneratorRecontact
+{
+public:
+  struct Evaluation
+  {
+    Jet    Equation;
+    Vector Generator, Recontact;
+  };
+
+  TorusGeneratorRecontact(const Generator& theGenerator,
+                          const gp_Torus&  theTorus,
+                          const gp_Ax1&    theAxis,
+                          double           theRise)
+      : myGenerator(theGenerator),
+        myCenter(ToVector(gp_Vec(gp::Origin(), theTorus.Location()))),
+        mySpindle(ToVector(gp_Vec(theTorus.Axis().Direction()))),
+        myOrigin(ToVector(gp_Vec(gp::Origin(), theAxis.Location()))),
+        myOmega(ToVector(gp_Vec(theAxis.Direction()))),
+        myMajor(theTorus.MajorRadius()),
+        myMinor(theTorus.MinorRadius()),
+        myRise(theRise)
+  {
+  }
+
+  Evaluation Evaluate(const Jet& theMeridian, const Jet& theLag) const
+  {
+    const Vector aGenerator    = myGenerator(theMeridian);
+    const Vector anOffset      = aGenerator - myOrigin;
+    const Vector anAxial       = Dot(anOffset, myOmega) * myOmega;
+    const Vector aRadial       = anOffset - anAxial;
+    const Vector aMoved        = myOrigin + anAxial + Series(theLag, 0, false) * aRadial
+                                 + Series(theLag, 1, true) * Cross(myOmega, aRadial)
+                                 + (myRise * theLag) * myOmega;
+    const Vector aTarget       = aMoved - myCenter;
+    const Jet    anHeight      = Dot(aTarget, mySpindle);
+    const Vector aTargetRadial = aTarget - anHeight * mySpindle;
+    const Jet    aRadius       = TorusPlaneTrim::SquareRoot(Dot(aTargetRadial, aTargetRadial));
+    const Jet    aRingRadius   = aRadius - myMajor;
+    return {aRingRadius * aRingRadius + anHeight * anHeight - myMinor * myMinor,
+            aGenerator,
+            aMoved};
+  }
+
+  double Root(double theLag, double theLow, double theHigh) const
+  {
+    return SolveBracketedRoot(
+      [&](const Jet& theMeridian) { return Evaluate(theMeridian, Jet(theLag)).Equation; },
+      theLow,
+      theHigh);
+  }
+
+private:
+  Generator myGenerator;
+  Vector    myCenter, mySpindle, myOrigin, myOmega;
+  double    myMajor, myMinor, myRise;
+};
+
+struct GeneratorJoin
+{
+  double First, Second, Lag;
+  gp_Pnt FirstPoint, SecondPoint;
+};
+
+//! Shared trim of a swept generator and a stationary (or endpoint-placed)
+//! torus. Lag is the independent coordinate even at a temporal tangency.
+template <class Generator, class RibbonMap>
+TopoDS_Edge MakeGeneratorTorusEdge(const TorusGeneratorRecontact<Generator>& theBranch,
+                                   OrbitInterval                             theLag,
+                                   OrbitInterval                             theParameter,
+                                   const TopoDS_Face&                        theSourceTorus,
+                                   const TopoDS_Face&                        theTargetTorus,
+                                   const TopoDS_Face&                        theRibbonFace,
+                                   const gp_Ax1&                             theAxis,
+                                   double                                    theRise,
+                                   double                                    theOffset,
+                                   const TopoDS_Vertex&                      theFirstVertex,
+                                   const TopoDS_Vertex&                      theLastVertex,
+                                   double                                    theTolerance,
+                                   RibbonMap                                 theRibbonMap,
+                                   const Message_ProgressRange&              theRange = {})
+{
+  const auto aRibbon = occ::down_cast<Geom_BSplineSurface>(BRep_Tool::Surface(theRibbonFace));
+  if (aRibbon.IsNull() || !(theLag.Last > theLag.First) || !(theParameter.Last > theParameter.First)
+      || theFirstVertex.IsNull() || theLastVertex.IsNull()
+      || !(theTolerance >= Precision::Confusion()))
+  {
+    throw Standard_ConstructionError("Invalid torus generator edge supports");
+  }
+  const auto                aDomain = RectangularTorusTrim(theSourceTorus);
+  const BRepAdaptor_Surface aSourceSupport(theSourceTorus), aTargetSupport(theTargetTorus),
+    aRibbonSupport(theRibbonFace);
+  const gp_Torus                     aSource = aSourceSupport.Torus();
+  const TorusPlaneTrim::RibbonBounds aBounds(aRibbon);
+  const gp_Vec                       aMotionAxis(theAxis.Direction());
+  const auto                         aTransport = [&](const gp_Pnt& thePoint) {
+    return thePoint.Rotated(theAxis, theOffset).Translated((theRise * theOffset) * aMotionAxis);
+  };
+  const Vector aCenter  = ToVector(gp_Vec(gp::Origin(), aSource.Location()));
+  const Vector aSpindle = ToVector(gp_Vec(aSource.Axis().Direction()));
+  const gp_Vec aX(aSource.Position().XDirection()), aY(aSource.Position().YDirection());
+  const gp_Vec aNormal = aX.Crossed(aY);
+  const Vector anInward0 =
+    ToVector(aNormal.Crossed(std::cos(aDomain.U0) * aX + std::sin(aDomain.U0) * aY));
+  const Vector anInward1 =
+    ToVector((std::cos(aDomain.U1) * aX + std::sin(aDomain.U1) * aY).Crossed(aNormal));
+  const double anAxialSign = std::sin(0.5 * (aDomain.V0 + aDomain.V1)) > 0. ? 1. : -1.;
+
+  struct Node
+  {
+    double   Lag, Parameter, EvaluationError;
+    gp_Pnt   Stationary, Position;
+    gp_Pnt2d RibbonUV, TorusUV;
+  };
+
+  const auto aNode = [&](double theT) {
+    const double       aParameter  = theBranch.Root(theT, theParameter.First, theParameter.Last);
+    const auto         aValue      = theBranch.Evaluate(Jet(aParameter), Jet(theT));
+    const gp_Pnt       aStationary = Point(aValue.Recontact);
+    const gp_Pnt2d     aTorusUV    = TorusParametersInRectangle(aSource, aDomain, aStationary);
+    const gp_Pnt2d     aRibbonUV   = theRibbonMap(aParameter, theOffset + theT);
+    const gp_Pnt       aPosition   = aTargetSupport.Value(aTorusUV.X(), aTorusUV.Y());
+    const TopAbs_State aState =
+      BRepClass_FaceClassifier(theSourceTorus, aTorusUV, Precision::PConfusion()).State();
+    if ((aState != TopAbs_IN && aState != TopAbs_ON)
+        || aPosition.Distance(aTransport(aStationary)) > 0.1 * theTolerance
+        || aRibbonUV.X() < aRibbonSupport.FirstUParameter() - Precision::PConfusion()
+        || aRibbonUV.X() > aRibbonSupport.LastUParameter() + Precision::PConfusion()
+        || aRibbonUV.Y() < aRibbonSupport.FirstVParameter() - Precision::PConfusion()
+        || aRibbonUV.Y() > aRibbonSupport.LastVParameter() + Precision::PConfusion()
+        || aRibbon->Value(aRibbonUV.X(), aRibbonUV.Y()).Distance(aPosition) > 0.5 * theTolerance)
+    {
+      throw Standard_ConstructionError("Generator recontact leaves its torus or ribbon support");
+    }
+    return Node{theT,
+                aParameter,
+                EnclosureRadius(aValue.Recontact),
+                aStationary,
+                aPosition,
+                aRibbonUV,
+                aTorusUV};
+  };
+  const Node aStart = aNode(theLag.First), anEnd = aNode(theLag.Last);
+  if (aStart.Position.Distance(BRep_Tool::Pnt(theFirstVertex)) > theTolerance
+      || anEnd.Position.Distance(BRep_Tool::Pnt(theLastVertex)) > theTolerance)
+  {
+    throw Standard_ConstructionError("Torus generator edge misses a shared endpoint");
+  }
+  using Span = std::pair<Node, Node>;
+  NCollection_LinearVector<Span> aStack;
+  NCollection_LinearVector<Node> aNodes;
+  aStack.Append(Span(aStart, anEnd));
+  aNodes.Append(aStart);
+  while (!aStack.IsEmpty())
+  {
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
+    const Span aSpan = aStack.Last();
+    aStack.EraseLast();
+    const Node&      aFirst = aSpan.first;
+    const Node&      aLast  = aSpan.second;
+    const Interval   aT(aFirst.Lag, aLast.Lag), aH = Interval(aLast.Lag) - Interval(aFirst.Lag);
+    const Interval   aD(std::min(aFirst.Parameter, aLast.Parameter),
+                        std::max(aFirst.Parameter, aLast.Parameter));
+    constexpr double aMaxRootError = 1.e-7;
+    const auto       anInitial =
+      theBranch.Evaluate(Jet(aD + Interval(-aMaxRootError, aMaxRootError), 1.), Jet(aT));
+    const double aSpeed = TorusPlaneTrim::DerivativeNorm(anInitial.Recontact);
+    const double aRootError =
+      std::min(aMaxRootError, 0.25 * theTolerance / std::max(aSpeed, Precision::Confusion()));
+    const Interval aTubeD  = aD + Interval(-aRootError, aRootError);
+    const Interval aSlope  = (Interval(aLast.Parameter) - Interval(aFirst.Parameter)) / aH;
+    const auto     aAcross = theBranch.Evaluate(Jet(aTubeD, 1.), Jet(aT));
+    const auto     aAlong  = theBranch.Evaluate(Jet(aD, aSlope, 0.), Jet(aT, 1., 0.));
+    const double   anEndpointResidual =
+      std::max(theBranch.Evaluate(Jet(aFirst.Parameter), Jet(aFirst.Lag)).Equation.Value.AbsMax(),
+               theBranch.Evaluate(Jet(aLast.Parameter), Jet(aLast.Lag)).Equation.Value.AbsMax());
+    const double aResidualBound =
+      (Interval(anEndpointResidual) + aH * aH * 0.125 * Interval(aAlong.Equation.Second.AbsMax()))
+        .High;
+    const Interval aFp        = aAcross.Equation.Derivative;
+    const double   aLower     = std::max(aFp.Low, -aFp.High);
+    bool           isAccepted = false;
+    if (aLower > 0. && aResidualBound < (Interval(aLower) * Interval(aRootError)).Low)
+    {
+      const Interval aFt     = theBranch.Evaluate(Jet(aTubeD), Jet(aT, 1.)).Equation.Derivative;
+      const Vector   aTube   = theBranch.Evaluate(Jet(aTubeD, -aFt / aFp), Jet(aT, 1.)).Recontact;
+      const Vector   aRadial = aTube - aCenter;
+      const Jet      anAxial = Dot(aRadial, aSpindle);
+      const Vector   aTransverse = aRadial - anAxial * aSpindle;
+      const Jet      aRadialExtent =
+        Dot(aTransverse, aTransverse) - aSource.MajorRadius() * aSource.MajorRadius();
+      const auto isInDomain = [](const Jet& theValue) {
+        // Both endpoints have already been classified on the trimmed face.
+        return theValue.Value.Low >= 0. || theValue.Derivative.Low > 0.
+               || theValue.Derivative.High < 0.;
+      };
+      Vector aCurvature;
+      for (int anIndex = 0; anIndex < 3; ++anIndex)
+      {
+        aCurvature[anIndex].Derivative = aAlong.Recontact[anIndex].Second;
+      }
+      const double aSpatialError =
+        (Interval(aRootError) * Interval(TorusPlaneTrim::DerivativeNorm(aAcross.Recontact))
+         + aH * aH * 0.125 * Interval(TorusPlaneTrim::DerivativeNorm(aCurvature)))
+          .High
+        + std::max(aTransport(aFirst.Stationary).Distance(aFirst.Position),
+                   aTransport(aLast.Stationary).Distance(aLast.Position))
+        + std::max(aFirst.EvaluationError, aLast.EvaluationError) + 1.e-12;
+      const double aDU         = std::abs(aLast.TorusUV.X() - aFirst.TorusUV.X());
+      const double aDV         = std::abs(aLast.TorusUV.Y() - aFirst.TorusUV.Y());
+      const double aMinor      = aSource.MinorRadius();
+      const double aTorusError = ((aSource.MajorRadius() + aMinor) * aDU * aDU
+                                  + 2. * aMinor * aDU * aDV + aMinor * aDV * aDV)
+                                   / 8.
+                                 + 1.e-12;
+      isAccepted =
+        isInDomain(Dot(aRadial, anInward0)) && isInDomain(Dot(aRadial, anInward1))
+        && isInDomain(anAxialSign * anAxial) && isInDomain(aRadialExtent)
+        && aSpatialError < theTolerance && aTorusError < theTolerance
+        && aBounds.Error(aFirst.RibbonUV, aLast.RibbonUV, aFirst.Position, aLast.Position)
+             < theTolerance;
+    }
+    if (isAccepted)
+    {
+      aNodes.Append(aLast);
+      continue;
+    }
+    const double aMid = 0.5 * (aFirst.Lag + aLast.Lag);
+    if (aNodes.Size() + aStack.Size() > 32768 || !(aMid > aFirst.Lag && aMid < aLast.Lag))
+    {
+      throw Standard_ConstructionError("Torus generator edge exceeds certified fitting capacity");
+    }
+    const Node aMiddle = aNode(aMid);
+    aStack.Append(Span(aMiddle, aLast));
+    aStack.Append(Span(aFirst, aMiddle));
+  }
+  const int                    aCount = static_cast<int>(aNodes.Size());
+  NCollection_Array1<gp_Pnt>   aPoints(1, aCount);
+  NCollection_Array1<gp_Pnt2d> aRibbonPoints(1, aCount), aTorusPoints(1, aCount);
+  NCollection_Array1<double>   aKnots(1, aCount);
+  NCollection_Array1<int>      aMults(1, aCount);
+  for (int anIndex = 1; anIndex <= aCount; ++anIndex)
+  {
+    const Node& aCurrent   = aNodes[anIndex - 1];
+    aPoints(anIndex)       = aCurrent.Position;
+    aRibbonPoints(anIndex) = aCurrent.RibbonUV;
+    aTorusPoints(anIndex)  = aCurrent.TorusUV;
+    aKnots(anIndex)        = aCurrent.Lag;
+    aMults(anIndex)        = anIndex == 1 || anIndex == aCount ? 2 : 1;
+  }
+  const occ::handle<Geom_BSplineCurve>   aCurve = new Geom_BSplineCurve(aPoints, aKnots, aMults, 1);
+  const occ::handle<Geom2d_BSplineCurve> aRibbonCurve = new Geom2d_BSplineCurve(aRibbonPoints,
+                                                                                aKnots,
+                                                                                aMults,
+                                                                                1),
+                                         aTorusCurve =
+                                           new Geom2d_BSplineCurve(aTorusPoints, aKnots, aMults, 1);
+  BRepBuilderAPI_MakeEdge                anEdgeBuilder(aCurve,
+                                                       theFirstVertex,
+                                                       theLastVertex,
+                                                       theLag.First,
+                                                       theLag.Last);
+  if (!anEdgeBuilder.IsDone())
+  {
+    throw Standard_ConstructionError("Could not construct generator torus edge");
+  }
+  const TopoDS_Edge anEdge = anEdgeBuilder.Edge();
+  BRep_Builder      aBuilder;
+  aBuilder.UpdateEdge(anEdge, aRibbonCurve, theRibbonFace, theTolerance);
+  aBuilder.UpdateEdge(anEdge, aTorusCurve, theTargetTorus, theTolerance);
+  aBuilder.Range(anEdge, theRibbonFace, theLag.First, theLag.Last);
+  aBuilder.Range(anEdge, theTargetTorus, theLag.First, theLag.Last);
+  aBuilder.SameRange(anEdge, true);
+  aBuilder.SameParameter(anEdge, true);
+  aBuilder.UpdateVertex(theFirstVertex, theTolerance);
+  aBuilder.UpdateVertex(theLastVertex, theTolerance);
+  return anEdge;
+}
+
+//! Refine the intersection of two stationary generator orbit keys inside
+//! brackets isolated by finite visibility changes. A join is accepted only
+//! if the generators coincide after applying the recovered signed motion.
+template <class FirstGenerator, class SecondGenerator>
+GeneratorJoin RefineGeneratorJoin(const FirstGenerator&  theFirst,
+                                  const SecondGenerator& theSecond,
+                                  const gp_Ax1&          theAxis,
+                                  double                 theRise,
+                                  OrbitInterval          theFirstRange,
+                                  OrbitInterval          theSecondRange,
+                                  double                 theTolerance)
+{
+  if (!(theFirstRange.First < theFirstRange.Last && theSecondRange.First < theSecondRange.Last
+        && std::isfinite(theRise) && theRise != 0.))
+  {
+    throw Standard_ConstructionError("Invalid contact join brackets");
+  }
+  const gp_Ax2 aFrame(theAxis.Location(), theAxis.Direction());
+  const gp_Vec anOmega(theAxis.Direction());
+  const gp_Vec anX(aFrame.XDirection()), anY(aFrame.YDirection());
+  const auto   aDerivative = [](const Vector& theValue) {
+    return gp_Vec(theValue[0].Derivative.Mid(),
+                  theValue[1].Derivative.Mid(),
+                  theValue[2].Derivative.Mid());
+  };
+  double aFirst  = 0.5 * (theFirstRange.First + theFirstRange.Last);
+  double aSecond = 0.5 * (theSecondRange.First + theSecondRange.Last);
+  for (int anIteration = 0; anIteration < 48; ++anIteration)
+  {
+    const Vector aFirstValue  = theFirst(Jet(aFirst, 1.));
+    const Vector aSecondValue = theSecond(Jet(aSecond, 1.));
+    const gp_Pnt aP = Point(aFirstValue), aQ = Point(aSecondValue);
+    const double aLag   = gp_Vec(aP, aQ).Dot(anOmega) / theRise;
+    const gp_Pnt aMoved = aP.Rotated(theAxis, aLag).Translated((theRise * aLag) * anOmega);
+    const gp_Vec aResidual(aQ, aMoved);
+    const gp_Vec aVelocity    = ContactVelocity::Screw(theAxis, theRise).At(aMoved);
+    const gp_Vec aPDerivative = aDerivative(aFirstValue);
+    const gp_Vec aQDerivative = aDerivative(aSecondValue);
+    const gp_Vec aColumn0 =
+      aPDerivative.Rotated(theAxis, aLag) - (aPDerivative.Dot(anOmega) / theRise) * aVelocity;
+    const gp_Vec aColumn1 = (aQDerivative.Dot(anOmega) / theRise) * aVelocity - aQDerivative;
+    const double aDet =
+      aColumn0.Dot(anX) * aColumn1.Dot(anY) - aColumn0.Dot(anY) * aColumn1.Dot(anX);
+    if (!std::isfinite(aDet) || std::abs(aDet) <= gp::Resolution())
+    {
+      throw Standard_ConstructionError("Contact join is not transverse in orbit coordinates");
+    }
+    const double aRoundoff = 256. * std::numeric_limits<double>::epsilon()
+                             * std::max({1., aP.XYZ().Modulus(), aQ.XYZ().Modulus()});
+    if (aResidual.Magnitude() <= std::max(aRoundoff, std::min(1.e-11, 0.01 * theTolerance)))
+    {
+      return {aFirst, aSecond, aLag, aP, aQ};
+    }
+    const double aStep0 =
+      (aResidual.Dot(anY) * aColumn1.Dot(anX) - aResidual.Dot(anX) * aColumn1.Dot(anY)) / aDet;
+    const double aStep1 =
+      (aResidual.Dot(anX) * aColumn0.Dot(anY) - aResidual.Dot(anY) * aColumn0.Dot(anX)) / aDet;
+    bool isAccepted = false;
+    for (double aScale = 1.; aScale >= 1. / 1024.; aScale *= 0.5)
+    {
+      const double anUpdated0 = aFirst + aScale * aStep0;
+      const double anUpdated1 = aSecond + aScale * aStep1;
+      if (!(anUpdated0 > theFirstRange.First && anUpdated0 < theFirstRange.Last
+            && anUpdated1 > theSecondRange.First && anUpdated1 < theSecondRange.Last))
+      {
+        continue;
+      }
+      const gp_Pnt anUpdatedP   = Point(theFirst(Jet(anUpdated0)));
+      const gp_Pnt anUpdatedQ   = Point(theSecond(Jet(anUpdated1)));
+      const double anUpdatedLag = gp_Vec(anUpdatedP, anUpdatedQ).Dot(anOmega) / theRise;
+      if (anUpdatedP.Rotated(theAxis, anUpdatedLag)
+            .Translated((theRise * anUpdatedLag) * anOmega)
+            .Distance(anUpdatedQ)
+          < aResidual.Magnitude())
+      {
+        aFirst     = anUpdated0;
+        aSecond    = anUpdated1;
+        isAccepted = true;
+        break;
+      }
+    }
+    if (!isAccepted)
+    {
+      throw Standard_ConstructionError("Could not refine bracketed contact join");
+    }
+  }
+  throw Standard_ConstructionError("Contact join did not converge");
+}
+
 //! Continue a plane recontact with signed lag as independent parameter.
 //! This avoids the vanishing temporal derivative at a limiting rim event.
 template <class Generator>
@@ -761,6 +1136,55 @@ public:
 private:
   ImplicitPlaneBranch<Generator> myBranch;
   double                         myLow, myHigh, mySign;
+};
+
+//! Adapt the scaled rim-plane continuation to lag magnitude as its curve
+//! parameter, retaining the original screw for endpoint placement.
+class ScaledRimPlaneBranch
+{
+public:
+  ScaledRimPlaneBranch(const gp_Torus& theTorus,
+                       const gp_Pln&   thePlane,
+                       const gp_Ax1&   theAxis,
+                       double          theRise,
+                       const gp_Pnt&   theSeed,
+                       double          theSignedLag)
+      : myBranch(theTorus,
+                 thePlane,
+                 theSignedLag > 0. ? gp_Ax1(theAxis.Location(), theAxis.Direction().Reversed())
+                                   : theAxis,
+                 theRise,
+                 theSeed,
+                 std::abs(theSignedLag)),
+        myOrigin(ToVector(gp_Vec(gp::Origin(), theAxis.Location()))),
+        myAxis(theAxis),
+        myPlane(thePlane),
+        myRise(theRise)
+  {
+  }
+
+  TorusPlaneTrim::Evaluation Evaluate(const Jet& theLag, const Jet& theK) const
+  {
+    auto aValue      = myBranch.Evaluate(theK, theLag);
+    aValue.Generator = aValue.Generator + myOrigin;
+    aValue.Recontact = aValue.Recontact + myOrigin;
+    return aValue;
+  }
+
+  double Root(double theLag) const { return myBranch.Root(theLag); }
+
+  const gp_Ax1& Axis() const { return myAxis; }
+
+  const gp_Pln& Plane() const { return myPlane; }
+
+  double Rise() const { return myRise; }
+
+private:
+  TorusPlaneTrim::Branch myBranch;
+  Vector                 myOrigin;
+  gp_Ax1                 myAxis;
+  gp_Pln                 myPlane;
+  double                 myRise;
 };
 
 //! Certified simultaneous spatial and pcurve fit of a plane recontact.

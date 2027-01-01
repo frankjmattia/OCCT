@@ -16,6 +16,7 @@
 #define _BRepSolidSweep_RoundedCylinderSector_HeaderFile
 
 #include "BRepSolidSweep_RoundedSector.hxx"
+#include "BRepSolidSweep_SharpPlaneTrim.hxx"
 
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
@@ -426,6 +427,389 @@ inline RoundedCylinderSector CanonicalizeRoundedCylinderSector(const TopoDS_Soli
     throw Standard_ConstructionError("Canonical rounded cylinder sector does not preserve volume");
   }
   return aResult;
+}
+
+struct RoundedCylinderFrontEvents
+{
+  SharpPlaneTrim::GeneratorJoin Join, PositiveRim, NegativeRim;
+  double                        LowLimit, HighLimit;
+};
+
+//! Find the two fillet generators meeting each other before the front cap.
+//! Discover the join brackets from finite visibility on the canonical source,
+//! then refine their common orbit analytically.
+inline std::optional<RoundedCylinderFrontEvents> FindRoundedCylinderFrontEvents(
+  const RoundedCylinderSector& theSector,
+  const gp_Ax1&                theAxis,
+  double                       theRise,
+  double                       theAngle,
+  double                       theTolerance,
+  const Message_ProgressRange& theRange = {})
+{
+  using SharpPlaneTrim::BackTorusGenerator;
+  using SharpPlaneTrim::GeneratorJoin;
+  using SharpPlaneTrim::RefineGeneratorJoin;
+  using TorusPlaneTrim::Cross;
+  using TorusPlaneTrim::Jet;
+  using TorusPlaneTrim::Point;
+  using TorusPlaneTrim::Series;
+  using TorusPlaneTrim::ToVector;
+  using TorusPlaneTrim::Vector;
+  const BRepAdaptor_Surface aSurface(theSector.FrontTorus);
+  const gp_Torus            aSupport = aSurface.Torus();
+  gp_Torus                  aTorus   = aSupport;
+  aTorus.SetAxis(gp_Ax1(aTorus.Location(), theSector.Spindle.Direction().Reversed()));
+  const BackTorusGenerator aLow(aTorus, theAxis, theRise, false);
+  const BackTorusGenerator aHigh(aTorus, theAxis, theRise, true);
+  auto aStations = RevolvedTrimContactStations(theSector.FrontTorus,
+                                               aSurface,
+                                               ContactVelocity::Screw(theAxis, theRise));
+  for (double& aStation : aStations)
+  {
+    aStation = std::abs(aSurface.LastVParameter() - aStation);
+  }
+  std::sort(aStations.begin(), aStations.end());
+  const auto aDomain = [&](const BackTorusGenerator& theGenerator) {
+    double aLimit = 0.;
+    for (size_t anIndex = 1; anIndex < aStations.size(); ++anIndex)
+    {
+      if (aStations[anIndex] - aStations[anIndex - 1] <= Precision::PConfusion())
+      {
+        continue;
+      }
+      const double       aD  = 0.5 * (aStations[anIndex - 1] + aStations[anIndex]);
+      const gp_Pnt2d     aUV = TorusParametersInRectangle(aSupport,
+                                                          theSector.FrontDomain,
+                                                          Point(theGenerator.Evaluate(Jet(aD))));
+      const TopAbs_State aState =
+        BRepClass_FaceClassifier(theSector.FrontTorus, aUV, Precision::PConfusion()).State();
+      if (aState != TopAbs_IN && aState != TopAbs_ON)
+      {
+        break;
+      }
+      aLimit = aStations[anIndex];
+    }
+    if (!(aLimit > Precision::PConfusion()))
+    {
+      throw Standard_ConstructionError("Front fillet generator has no continuous trimmed domain");
+    }
+    return aLimit;
+  };
+
+  OrbitIntersector anOracle(theSector.Source, Precision::Confusion());
+  const double     aLowLimit = aDomain(aLow), aHighLimit = aDomain(aHigh);
+  const auto       aBracket = [&](const BackTorusGenerator& theGenerator,
+                                  double                    theLimit,
+                                  bool                      isLate) -> std::optional<OrbitInterval> {
+    constexpr int         aSamples = 48;
+    std::optional<double> aFull;
+    for (int anIndex = aSamples - 1; anIndex > 0; --anIndex)
+    {
+      if (theRange.UserBreak())
+      {
+        return std::nullopt;
+      }
+      const double aD     = theLimit * anIndex / aSamples;
+      const gp_Pnt aPoint = Point(theGenerator.Evaluate(Jet(aD)));
+      const auto   aBand =
+        FiniteContactBand(anOracle.Occupied(aPoint, theAxis, theRise, -theAngle, theAngle, true),
+                          theAngle);
+      if (!aBand)
+      {
+        continue;
+      }
+      if (aBand->First <= Precision::PConfusion()
+          && aBand->Last >= theAngle - Precision::PConfusion())
+      {
+        aFull = aD;
+      }
+      else if (aFull
+               && (isLate ? aBand->First > Precision::PConfusion()
+                          : aBand->Last < theAngle - Precision::PConfusion()))
+      {
+        return OrbitInterval{aD, *aFull};
+      }
+    }
+    throw Standard_ConstructionError("Could not bracket finite front fillet join");
+  };
+  const auto aLowBracket  = aBracket(aLow, aLowLimit, false);
+  const auto aHighBracket = aBracket(aHigh, aHighLimit, true);
+  if (!aLowBracket || !aHighBracket)
+  {
+    return std::nullopt;
+  }
+  const auto aFirst  = [&](const Jet& theD) { return aLow.Evaluate(theD); };
+  const auto aSecond = [&](const Jet& theD) { return aHigh.Evaluate(theD); };
+  const auto aJoin   = RefineGeneratorJoin(aFirst,
+                                           aSecond,
+                                           theAxis,
+                                           theRise,
+                                           *aLowBracket,
+                                           *aHighBracket,
+                                           theTolerance);
+  if (!(aJoin.Lag > 0. && aJoin.Lag < theAngle))
+  {
+    throw Standard_ConstructionError("Invalid finite front fillet join lag");
+  }
+  const Vector aRimCenter = ToVector(gp_Vec(gp::Origin(), theSector.Front.Center));
+  const Vector aRimX      = ToVector(gp_Vec(theSector.LowRadial));
+  const Vector aRimY      = Cross(ToVector(gp_Vec(theSector.Spindle.Direction())), aRimX);
+  const auto   aRim       = [&](const Jet& theU) {
+    return aRimCenter
+           + theSector.Front.Radius
+               * (Series(theU, 0, false) * aRimX + Series(theU, 1, true) * aRimY);
+  };
+  const auto aFindRim = [&](const BackTorusGenerator& theGenerator,
+                            double                    theJoinD,
+                            const gp_Pnt&             theTargetAtJoin,
+                            double                    theJoinLag) -> std::optional<GeneratorJoin> {
+    const double aJoinU =
+      TorusParametersInRectangle(aSupport, theSector.FrontDomain, theTargetAtJoin).X();
+    const auto aGenerator = [&](const Jet& theD) { return theGenerator.Evaluate(theD); };
+    // Start with a local continuation from the neighboring generator join.
+    // Expand only until both the source meridian and the target azimuth can
+    // resolve the same rim event. Reject a root from a different lag branch.
+    for (double aFraction = 1. / 32.; aFraction <= 1.; aFraction *= 2.)
+    {
+      if (theRange.UserBreak())
+      {
+        return std::nullopt;
+      }
+      try
+      {
+        const OrbitInterval aMeridian{theJoinD * (1. - aFraction), theJoinD};
+        const OrbitInterval anAzimuth{
+          std::max(0., aJoinU - aFraction * theSector.Span),
+          std::min(theSector.Span, aJoinU + aFraction * theSector.Span)};
+        const auto aRoot = RefineGeneratorJoin(aGenerator,
+                                               aRim,
+                                               theAxis,
+                                               theRise,
+                                               aMeridian,
+                                               anAzimuth,
+                                               theTolerance);
+        if (aRoot.Lag * theJoinLag > 0. && std::abs(aRoot.Lag) < std::abs(theJoinLag))
+        {
+          return aRoot;
+        }
+      }
+      catch (const Standard_ConstructionError&)
+      {
+        // The local search bracket does not contain an isolated rim root.
+      }
+    }
+    throw Standard_ConstructionError("Could not continue front fillet recontact to the rim");
+  };
+  const auto aPositiveRim = aFindRim(aLow, aJoin.First, aJoin.SecondPoint, aJoin.Lag);
+  const auto aNegativeRim = aFindRim(aHigh, aJoin.Second, aJoin.FirstPoint, -aJoin.Lag);
+  if (!aPositiveRim || !aNegativeRim)
+  {
+    return std::nullopt;
+  }
+  return RoundedCylinderFrontEvents{aJoin, *aPositiveRim, *aNegativeRim, aLowLimit, aHighLimit};
+}
+
+struct RoundedCylinderBackEvents
+{
+  SharpPlaneTrim::GeneratorJoin Join, Rim;
+  gp_Pnt                        ChordStart, ChordEnd;
+  double                        Fold, LongLimit, ShortLimit;
+  bool                          LongHigh;
+};
+
+//! Find the exposed back chord and its neighboring long fillet generator.
+inline std::optional<RoundedCylinderBackEvents> FindRoundedCylinderBackEvents(
+  const RoundedCylinderSector& theSector,
+  const gp_Ax1&                theAxis,
+  double                       theRise,
+  double                       theAngle,
+  double                       theTolerance,
+  const Message_ProgressRange& theRange = {})
+{
+  using SharpPlaneTrim::BackTorusGenerator;
+  using SharpPlaneTrim::RefineGeneratorJoin;
+  using TorusPlaneTrim::Cross;
+  using TorusPlaneTrim::Jet;
+  using TorusPlaneTrim::Point;
+  using TorusPlaneTrim::Series;
+  using TorusPlaneTrim::ToVector;
+  using TorusPlaneTrim::Vector;
+  const auto aVelocity = ContactVelocity::Screw(theAxis, theRise);
+  const auto aChords   = PlanarContact(theSector.BackCap, aVelocity);
+  if (aChords.size() != 1)
+  {
+    throw Standard_ConstructionError("Expected one rounded cylinder back chord");
+  }
+  const BRepAdaptor_Curve aChord(aChords.front());
+  gp_Pnt                  aStart  = aChord.Value(aChord.FirstParameter()),
+                          anEnd   = aChord.Value(aChord.LastParameter());
+  const gp_Dir            aNormal = theSector.Spindle.Direction().Reversed();
+  auto                    aLocal  = ExposedPlanarChord(aStart, anEnd, aNormal, theAxis);
+  if (!aLocal || (aLocal->First == 0. && aLocal->Last == 1.))
+  {
+    throw Standard_ConstructionError("Expected an interior fold of the back chord");
+  }
+  if (aLocal->First > 0.)
+  {
+    std::swap(aStart, anEnd);
+    aLocal = OrbitInterval{0., 1. - aLocal->First};
+  }
+  const double              aFold = aLocal->Last;
+  const BRepAdaptor_Surface aSurface(theSector.BackTorus);
+  const gp_Torus            aSupport = aSurface.Torus();
+  gp_Torus                  aTorus   = aSupport;
+  aTorus.SetAxis(gp_Ax1(aTorus.Location(), theSector.Spindle.Direction()));
+  const BackTorusGenerator aLow(aTorus, theAxis, theRise, false),
+    aHigh(aTorus, theAxis, theRise, true);
+  const bool  isLongHigh = Point(aHigh.Evaluate(Jet(0.))).Distance(anEnd) < theTolerance;
+  const auto& aLong      = isLongHigh ? aHigh : aLow;
+  const auto& aShort     = isLongHigh ? aLow : aHigh;
+  if (Point(aLong.Evaluate(Jet(0.))).Distance(anEnd) > theTolerance
+      || Point(aShort.Evaluate(Jet(0.))).Distance(aStart) > theTolerance)
+  {
+    throw Standard_ConstructionError("Back fillet generators do not meet the chord endpoints");
+  }
+  auto       aStations = RevolvedTrimContactStations(theSector.BackTorus, aSurface, aVelocity);
+  const auto aLimit    = [&](const BackTorusGenerator& theGenerator) {
+    double aD = 0.;
+    for (size_t anIndex = 1; anIndex < aStations.size(); ++anIndex)
+    {
+      if (aStations[anIndex] - aStations[anIndex - 1] <= Precision::PConfusion())
+      {
+        continue;
+      }
+      const double aMid =
+        0.5 * (aStations[anIndex] + aStations[anIndex - 1]) - aSurface.FirstVParameter();
+      const gp_Pnt2d     aUV = TorusParametersInRectangle(aSupport,
+                                                          theSector.BackDomain,
+                                                          Point(theGenerator.Evaluate(Jet(aMid))));
+      const TopAbs_State aState =
+        BRepClass_FaceClassifier(theSector.BackTorus, aUV, Precision::PConfusion()).State();
+      if (aState != TopAbs_IN && aState != TopAbs_ON)
+      {
+        break;
+      }
+      aD = aStations[anIndex] - aSurface.FirstVParameter();
+    }
+    return aD;
+  };
+  const double aLongLimit = aLimit(aLong), aShortLimit = aLimit(aShort);
+  if (!(aLongLimit > aShortLimit && aShortLimit > Precision::PConfusion()))
+  {
+    throw Standard_ConstructionError("Could not resolve the two back fillet generator domains");
+  }
+  const Vector aOrigin    = ToVector(gp_Vec(gp::Origin(), aStart));
+  const Vector aDirection = ToVector(gp_Vec(aStart, anEnd));
+  const auto   aLine = [&](const Jet& theFraction) { return aOrigin + theFraction * aDirection; };
+  const auto   aGenerator = [&](const Jet& theD) { return aLong.Evaluate(theD); };
+  OrbitIntersector anOracle(theSector.Source, Precision::Confusion());
+  const auto       aBandAt = [&](const gp_Pnt& thePoint) {
+    return FiniteContactBand(
+      anOracle.Occupied(thePoint, theAxis, theRise, -theAngle, theAngle, true),
+      theAngle);
+  };
+  constexpr int                aSamples = 48;
+  std::optional<double>        aFull;
+  std::optional<OrbitInterval> aGeneratorBracket, aChordBracket;
+  for (int anIndex = aSamples - 1; anIndex > 0; --anIndex)
+  {
+    if (theRange.UserBreak())
+    {
+      return std::nullopt;
+    }
+    const double aD    = aLongLimit * anIndex / aSamples;
+    const auto   aBand = aBandAt(Point(aGenerator(Jet(aD))));
+    if (aBand && aBand->First <= Precision::PConfusion()
+        && aBand->Last >= theAngle - Precision::PConfusion())
+    {
+      aFull = aD;
+    }
+    else if (aBand && aFull && aBand->Last < theAngle - Precision::PConfusion())
+    {
+      aGeneratorBracket = OrbitInterval{aD, *aFull};
+      break;
+    }
+  }
+  aFull.reset();
+  for (int anIndex = 1; anIndex < aSamples; ++anIndex)
+  {
+    if (theRange.UserBreak())
+    {
+      return std::nullopt;
+    }
+    const double aFraction = aFold * anIndex / aSamples;
+    const auto   aBand     = aBandAt(Point(aLine(Jet(aFraction))));
+    if (aBand && aBand->First <= Precision::PConfusion()
+        && aBand->Last >= theAngle - Precision::PConfusion())
+    {
+      aFull = aFraction;
+    }
+    else if (aBand && aFull && aBand->First > Precision::PConfusion())
+    {
+      aChordBracket = OrbitInterval{*aFull, aFraction};
+      break;
+    }
+  }
+  if (!aChordBracket || !aGeneratorBracket)
+  {
+    throw Standard_ConstructionError("Could not bracket the back chord and fillet join");
+  }
+  const auto aJoin = RefineGeneratorJoin(aGenerator,
+                                         aLine,
+                                         theAxis,
+                                         theRise,
+                                         *aGeneratorBracket,
+                                         *aChordBracket,
+                                         theTolerance);
+  if (!(aJoin.Lag > 0. && aJoin.Lag < theAngle))
+  {
+    throw Standard_ConstructionError("Invalid finite back fillet and chord join lag");
+  }
+  const Vector aRimCenter = ToVector(gp_Vec(gp::Origin(), theSector.Back.Center));
+  const Vector aRimX      = ToVector(gp_Vec(theSector.LowRadial));
+  const Vector aRimY      = Cross(ToVector(gp_Vec(theSector.Spindle.Direction())), aRimX);
+  const auto   aRim       = [&](const Jet& theU) {
+    return aRimCenter
+           + theSector.Back.Radius
+               * (Series(theU, 0, false) * aRimX + Series(theU, 1, true) * aRimY);
+  };
+  const double aJoinU =
+    TorusParametersInRectangle(aSupport, theSector.BackDomain, aJoin.FirstPoint).X();
+  for (double aFraction = 1. / 32.; aFraction <= 1.; aFraction *= 2.)
+  {
+    if (theRange.UserBreak())
+    {
+      return std::nullopt;
+    }
+    try
+    {
+      const auto aRoot =
+        RefineGeneratorJoin(aLine,
+                            aRim,
+                            theAxis,
+                            theRise,
+                            {aJoin.Second, aJoin.Second + aFraction * (aFold - aJoin.Second)},
+                            {std::max(0., aJoinU - aFraction * theSector.Span),
+                             std::min(theSector.Span, aJoinU + aFraction * theSector.Span)},
+                            theTolerance);
+      if (aRoot.Lag < 0. && aRoot.Lag > -aJoin.Lag)
+      {
+        return RoundedCylinderBackEvents{aJoin,
+                                         aRoot,
+                                         aStart,
+                                         anEnd,
+                                         aFold,
+                                         aLongLimit,
+                                         aShortLimit,
+                                         isLongHigh};
+      }
+    }
+    catch (const Standard_ConstructionError&)
+    {
+      // The local search bracket does not yet contain the rim crossing.
+    }
+  }
+  throw Standard_ConstructionError("Could not continue the back chord recontact to its rim");
 }
 } // namespace BRepSolidSweep
 

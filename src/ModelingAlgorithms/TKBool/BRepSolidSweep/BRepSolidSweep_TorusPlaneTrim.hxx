@@ -365,7 +365,7 @@ public:
     if (!(theTorus.MajorRadius() > theTorus.MinorRadius() && theTorus.MinorRadius() > 0.0)
         || aNormal.Crossed(gp_Vec(thePlane.Axis().Direction())).Magnitude() > aRoundoff
         || std::abs(aCapCenter.Dot(aNormal) - theTorus.MinorRadius()) > aRoundoff
-        || !(myEnd > 0.0 && myEnd <= 0.6))
+        || !(myEnd > 0.0 && myEnd <= 2.0))
     {
       throw Standard_ConstructionError("Expected a short ring torus to rim-plane branch");
     }
@@ -379,7 +379,7 @@ public:
     const gp_Vec aRadial = aSeedOffset - aNormal.Dot(aSeedOffset) * aNormal;
     const double anAlpha =
       std::atan2(aRadial.Magnitude() - theTorus.MajorRadius(), aNormal.Dot(aSeedOffset));
-    if (!(anAlpha > 0.0 && anAlpha < 0.1))
+    if (!(anAlpha > 0.0 && anAlpha < 0.5 * std::acos(-1.0)))
     {
       throw Standard_ConstructionError("Seed is outside short torus rim branch");
     }
@@ -398,7 +398,8 @@ public:
       throw Standard_ConstructionError("No isolated positive rim limit");
     }
     myRimK = aA / (aB + std::sqrt(aDiscriminant));
-    if (!(myRimK > 0.0 && myEndK > 0.0))
+    if (!(myRimK > 0.0 && myEndK > 0.0
+          && 1.5 * std::max(myRimK, myEndK) * myEnd < 0.5 * std::acos(-1.0)))
     {
       throw Standard_ConstructionError("Invalid positive scaled recontact root");
     }

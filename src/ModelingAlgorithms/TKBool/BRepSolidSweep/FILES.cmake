@@ -12,6 +12,7 @@ set(OCCT_BRepSolidSweep_FILES
   BRepSolidSweep_SharpRoundedSector.hxx
   BRepSolidSweep_SharpRoundedEnvelope.hxx
   BRepSolidSweep_RoundedCylinderSector.hxx
+  BRepSolidSweep_RoundedCylinderEnvelope.hxx
   BRepSolidSweep_MovingRibbons.hxx
   BRepSolidSweep_Screw.cxx
   BRepSolidSweep_ScrewEnvelope.pxx

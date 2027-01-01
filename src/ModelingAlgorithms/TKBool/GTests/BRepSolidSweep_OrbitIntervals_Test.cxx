@@ -25,6 +25,7 @@
 #include <BRepAdaptor_Surface.hxx>
 #include <BRep_Tool.hxx>
 #include <Geom2d_Curve.hxx>
+#include <Message_ProgressIndicator.hxx>
 #include <GeomAPI_ProjectPointOnCurve.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAlgoAPI_Common.hxx>
@@ -4471,6 +4472,173 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, RevolvedGeneratorStopsAtSectorBoundary)
     EXPECT_NEAR(std::hypot(aP.X(), aP.Y()), 2.0, 1e-6);
     EXPECT_NEAR(aP.X() * 0.4 - aP.Y() * aP.Z(), 0.0, 4e-6);
   }
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, RotatingCylinderRefinesLocalizedContactCurvature)
+{
+  constexpr double  aRadius = 2.0, aRise = 0.05, aFirst = 0.02, aLast = 2.0;
+  const double      aPi = std::acos(-1.0);
+  const TopoDS_Face aFace =
+    BRepBuilderAPI_MakeFace(gp_Cylinder(gp_Ax3(), aRadius), 0.0, 2.0 * aPi, aFirst, aLast).Face();
+  const auto anExpected = [&](double theT, double theSign, gp_Pnt& thePoint, gp_Vec& theTangent) {
+    const double aV  = aFirst + (aLast - aFirst) * (1.0 - std::cos(aPi * theT)) / 2.0;
+    const double aD  = std::hypot(aV, aRise);
+    const double aDV = (aLast - aFirst) * aPi * std::sin(aPi * theT) / 2.0;
+    thePoint.SetCoord(theSign * aRadius * aV / aD, theSign * aRadius * aRise / aD, aV);
+    theTangent.SetCoord(theSign * aRadius * aRise * aRise * aDV / (aD * aD * aD),
+                        -theSign * aRadius * aRise * aV * aDV / (aD * aD * aD),
+                        aDV);
+  };
+  int    aPreviousKnots = 0;
+  double aPreviousError = std::numeric_limits<double>::infinity();
+  for (double aTolerance : {1.0e-4, 1.0e-6})
+  {
+    const auto aCurves =
+      BRepSolidSweep::FitRevolvedGenerators(aFace,
+                                            BRepSolidSweep::ContactVelocity::Screw(gp::OX(), aRise),
+                                            aTolerance,
+                                            513);
+    ASSERT_EQ(aCurves.size(), 2u);
+    EXPECT_LT(aCurves.front()->StartPoint().X() * aCurves.back()->StartPoint().X(), 0.0);
+    int    aTotalKnots = 0;
+    double aMaxError   = 0.0;
+    for (const auto& aCurve : aCurves)
+    {
+      const double aSign = std::copysign(1.0, aCurve->StartPoint().X());
+      gp_Pnt       aPoint, aExpected;
+      gp_Vec       aTangent, anExpectedTangent;
+      for (double aT : {0.0, 1.0})
+      {
+        anExpected(aT, aSign, aExpected, anExpectedTangent);
+        aCurve->D1(aT, aPoint, aTangent);
+        EXPECT_LE(aPoint.Distance(aExpected), 1.0e-10);
+        EXPECT_LE(aTangent.Magnitude(), 1.0e-9);
+      }
+      double        aWorst = 0.0, aSumSquared = 0.0, aWorstT = 0.0, aTangentError = 0.0;
+      constexpr int aSamples = 1021;
+      for (int anIndex = 0; anIndex < aSamples; ++anIndex)
+      {
+        const double aT = (anIndex + 0.371) / aSamples;
+        anExpected(aT, aSign, aExpected, anExpectedTangent);
+        aCurve->D1(aT, aPoint, aTangent);
+        const double anError = aPoint.Distance(aExpected);
+        ASSERT_TRUE(std::isfinite(anError));
+        aSumSquared += anError * anError;
+        if (anError > aWorst)
+        {
+          aWorst  = anError;
+          aWorstT = aT;
+        }
+        if (aT > 0.005 && aT < 0.995)
+        {
+          aTangentError = std::max(aTangentError, aTangent.Angle(anExpectedTangent));
+        }
+      }
+      for (int anIndex = 2; anIndex < aCurve->NbKnots(); ++anIndex)
+      {
+        const double aT = aCurve->Knot(anIndex);
+        anExpected(aT, aSign, aExpected, anExpectedTangent);
+        aCurve->D1(aT, aPoint, aTangent);
+        EXPECT_LE(aPoint.Distance(aExpected), 1.0e-10);
+        EXPECT_LE((aTangent - anExpectedTangent).Magnitude(), 1.0e-8);
+      }
+      double aMinEarly = 1.0, aMaxLate = 0.0;
+      for (int anIndex = 1; anIndex < aCurve->NbKnots(); ++anIndex)
+      {
+        const double aLo = aCurve->Knot(anIndex), aHi = aCurve->Knot(anIndex + 1);
+        if (aHi < 0.25)
+        {
+          aMinEarly = std::min(aMinEarly, aHi - aLo);
+        }
+        if (aLo > 0.75)
+        {
+          aMaxLate = std::max(aMaxLate, aHi - aLo);
+        }
+      }
+      const auto aRibbon =
+        BRepSolidSweep::FitScrewContactRibbon(aCurve, gp::OX(), aRise, 0.35, aTolerance);
+      ASSERT_FALSE(aRibbon.IsNull());
+      EXPECT_TRUE(BRepCheck_Analyzer(BRepBuilderAPI_MakeFace(aRibbon, 1.0e-7).Face()).IsValid());
+      double aNormalError = 0.0;
+      for (double aT : {0.001, 0.01, 0.2, 0.5, 0.9, 0.999})
+      {
+        anExpected(aT, aSign, aExpected, anExpectedTangent);
+        const gp_Vec aMotion =
+          BRepSolidSweep::ContactVelocity::Screw(gp::OX(), aRise).At(aExpected);
+        const gp_Vec aNormal = anExpectedTangent.Crossed(aMotion);
+        for (double anAngle : {0.0, 0.175, 0.35})
+        {
+          gp_Pnt aRibbonPoint;
+          gp_Vec aDU, aDV;
+          aRibbon->D1(aT, anAngle, aRibbonPoint, aDU, aDV);
+          const gp_Vec aFittedNormal = aDU.Crossed(aDV);
+          ASSERT_GT(aNormal.Magnitude(), gp::Resolution());
+          ASSERT_GT(aFittedNormal.Magnitude(), gp::Resolution());
+          aNormalError =
+            std::max(aNormalError, aFittedNormal.Angle(aNormal.Rotated(gp::OX(), anAngle)));
+        }
+      }
+      EXPECT_LE(aNormalError, 10.0 * std::sqrt(aTolerance / aRadius));
+      std::cout << "Cylinder fit tolerance=" << aTolerance << " sign=" << aSign
+                << " knots=" << aCurve->NbKnots() << " poles=" << aCurve->NbPoles()
+                << " max=" << aWorst << " rms=" << std::sqrt(aSumSquared / aSamples)
+                << " worstT=" << aWorstT << " tangent(rad)=" << aTangentError
+                << " normal(rad)=" << aNormalError << " earlyStep=" << aMinEarly
+                << " lateStep=" << aMaxLate << std::endl;
+      EXPECT_LE(aWorst, aTolerance);
+      EXPECT_LT(aMinEarly, 0.5 * aMaxLate);
+      aTotalKnots += aCurve->NbKnots();
+      aMaxError = std::max(aMaxError, aWorst);
+    }
+    EXPECT_GT(aTotalKnots, aPreviousKnots);
+    EXPECT_LT(aMaxError, aPreviousError);
+    aPreviousKnots = aTotalKnots;
+    aPreviousError = aMaxError;
+  }
+  EXPECT_THROW(
+    BRepSolidSweep::FitRevolvedGenerators(aFace,
+                                          BRepSolidSweep::ContactVelocity::Screw(gp::OX(), aRise),
+                                          1.0e-6,
+                                          2),
+    Standard_ConstructionError);
+
+  class CancelAtEvaluation : public Message_ProgressIndicator
+  {
+  public:
+    void Cancel() { myCancelled = true; }
+
+  protected:
+    bool UserBreak() override { return myCancelled; }
+
+    void Show(const Message_ProgressScope&, bool) override {}
+
+  private:
+    bool myCancelled = false;
+  };
+
+  const occ::handle<CancelAtEvaluation> aCancellation = new CancelAtEvaluation;
+  int                                   anEvaluations = 0;
+  const auto                            aPointAt      = [&](double theT) {
+    if (++anEvaluations == 5)
+    {
+      aCancellation->Cancel();
+    }
+    gp_Pnt aPoint;
+    gp_Vec aTangent;
+    anExpected(theT, 1.0, aPoint, aTangent);
+    return aPoint;
+  };
+  EXPECT_TRUE(BRepSolidSweep::FitRegularCylinderGenerator(
+                gp_Cylinder(gp_Ax3(), aRadius),
+                BRepSolidSweep::ContactVelocity::Screw(gp::OX(), aRise),
+                aFirst,
+                aLast,
+                aPointAt,
+                1.0e-6,
+                513,
+                aCancellation->Start())
+                .IsNull());
+  EXPECT_EQ(anEvaluations, 5);
 }
 
 TEST(BRepSolidSweep_OrbitIntervalsTest, RigidPlacementScrewReproducesIntermediatePoses)

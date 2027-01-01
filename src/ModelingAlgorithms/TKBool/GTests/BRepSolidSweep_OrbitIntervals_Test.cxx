@@ -22,6 +22,11 @@
 #include <Geom2d_Curve.hxx>
 #include <GeomAPI_ProjectPointOnCurve.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Check.hxx>
+#include <BRep_Builder.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
+#include <Geom2d_Line.hxx>
+#include <gp_Dir2d.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
@@ -56,6 +61,7 @@
 #include <Standard_ConstructionError.hxx>
 #include <TopAbs_State.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopExp.hxx>
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -683,33 +689,32 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                                             0.05 * aJoinTolerance);
       const TopoDS_Face aTightPlanarFace =
         BRepBuilderAPI_MakeFace(aTightPlanarRibbon, Precision::Confusion()).Face();
-      const TopoDS_Edge aFilletEdge =
-        BRepSolidSweep::MakeInteriorTorusRecontactEdge(aSource,
-                                                       anEdge,
-                                                       aTightPlanarFace,
-                                                       *anEntryRoot,
-                                                       anAxis,
-                                                       aRise,
-                                                       aShortBranch,
-                                                       aJoinTolerance);
+      const TopoDS_Edge aFilletEdge = BRepSolidSweep::MakeTorusRecontactEdge(aSource,
+                                                                             anEdge,
+                                                                             aTightPlanarFace,
+                                                                             *anEntryRoot,
+                                                                             anAxis,
+                                                                             aRise,
+                                                                             aShortBranch,
+                                                                             aJoinTolerance);
       ASSERT_FALSE(aFilletEdge.IsNull());
-      EXPECT_THROW(BRepSolidSweep::MakeInteriorTorusRecontactEdge(aSource,
-                                                                  anEdge,
-                                                                  aTightPlanarFace,
-                                                                  *anEntryRoot,
-                                                                  anAxis,
-                                                                  aRise,
-                                                                  {0.48, 0.4865},
-                                                                  aJoinTolerance),
+      EXPECT_THROW(BRepSolidSweep::MakeTorusRecontactEdge(aSource,
+                                                          anEdge,
+                                                          aTightPlanarFace,
+                                                          *anEntryRoot,
+                                                          anAxis,
+                                                          aRise,
+                                                          {0.48, 0.4865},
+                                                          aJoinTolerance),
                    Standard_ConstructionError);
-      EXPECT_THROW(BRepSolidSweep::MakeInteriorTorusRecontactEdge(aSource,
-                                                                  anEdge,
-                                                                  aTightPlanarFace,
-                                                                  *anEntryRoot,
-                                                                  anAxis,
-                                                                  aRise,
-                                                                  {0.4851, 0.4876},
-                                                                  aJoinTolerance),
+      EXPECT_THROW(BRepSolidSweep::MakeTorusRecontactEdge(aSource,
+                                                          anEdge,
+                                                          aTightPlanarFace,
+                                                          *anEntryRoot,
+                                                          anAxis,
+                                                          aRise,
+                                                          {0.4851, 0.4876},
+                                                          aJoinTolerance),
                    Standard_ConstructionError);
       EXPECT_TRUE(BRepCheck_Analyzer(aFilletEdge).IsValid());
       EXPECT_TRUE(BRep_Tool::SameParameter(aFilletEdge));
@@ -860,6 +865,140 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         EXPECT_LT(aPoint.Distance(aTightPlanarRibbon->Value(aPlanarUV.X(), aPlanarUV.Y())),
                   aJoinTolerance);
         EXPECT_LT(aPoint.Distance(aTorusRibbon->Value(aTorusUV.X(), aTorusUV.Y())), aJoinTolerance);
+      }
+      const double      aRimLagAtJoin = 0.4850390072217181;
+      const TopoDS_Edge aPlanarRecontact =
+        BRepSolidSweep::MakePlanarRecontactEdge(anEdge,
+                                                aTightPlanarFace,
+                                                aFace,
+                                                anAxis,
+                                                aRise,
+                                                0.0,
+                                                {0.0, aRimLagAtJoin},
+                                                aJoinTolerance);
+      ASSERT_FALSE(aPlanarRecontact.IsNull());
+      TopoDS_Vertex aFoldVertex, aRimVertex, aJoinVertex, aTerminalVertex;
+      TopExp::Vertices(aPlanarRecontact, aFoldVertex, aRimVertex, true);
+      TopExp::Vertices(aJoin, aJoinVertex, aTerminalVertex, true);
+      ASSERT_FALSE(aRimVertex.IsNull());
+      ASSERT_FALSE(aJoinVertex.IsNull());
+      const TopoDS_Edge aFullFilletEdge =
+        BRepSolidSweep::MakeTorusRecontactEdge(aSource,
+                                               anEdge,
+                                               aTightPlanarFace,
+                                               *anEntryRoot,
+                                               anAxis,
+                                               aRise,
+                                               {aRimLagAtJoin, aJoinLag},
+                                               aJoinTolerance,
+                                               aRimVertex,
+                                               aJoinVertex);
+      ASSERT_FALSE(aFullFilletEdge.IsNull());
+      EXPECT_TRUE(BRepCheck_Analyzer(aFullFilletEdge).IsValid());
+      TopoDS_Vertex aFilletStart, aFilletEnd;
+      TopExp::Vertices(aFullFilletEdge, aFilletStart, aFilletEnd, true);
+      EXPECT_TRUE(aFilletStart.IsSame(aRimVertex));
+      EXPECT_TRUE(aFilletEnd.IsSame(aJoinVertex));
+      // Construct the complete planar ribbon face using the shared recontact
+      // chain and helix, plus the exact constant-parameter boundaries.
+      const double aFoldU        = aCurveFirst + *aFoldFraction * (aCurveLast - aCurveFirst);
+      const double anEndU        = aLocalBand->Last == 1.0 ? aCurveLast : aCurveFirst;
+      const double anEndFraction = aLocalBand->Last == 1.0 ? 1.0 : 0.0;
+      const auto   aVisibleAt    = [&](double theFraction) {
+        const gp_Pnt aStationary = aFirst.Translated(theFraction * gp_Vec(aFirst, aLast));
+        return BRepSolidSweep::FiniteContactBand(
+          anOracle.Occupied(aStationary, anAxis, aRise, -anAngle, anAngle, true),
+          anAngle);
+      };
+      for (int anIndex = 1; anIndex <= 10; ++anIndex)
+      {
+        const double aFraction = *aFoldFraction + (anEndFraction - *aFoldFraction) * anIndex / 10.0;
+        const auto   aBandOnStart = aVisibleAt(aFraction);
+        ASSERT_TRUE(aBandOnStart.has_value()) << aFraction;
+        EXPECT_NEAR(aBandOnStart->First, 0.0, 1.0e-7);
+        const double aTerminalFraction =
+          aTangency->Root.Fraction + (anEndFraction - aTangency->Root.Fraction) * anIndex / 10.0;
+        const auto aBandOnTerminal = aVisibleAt(aTerminalFraction);
+        ASSERT_TRUE(aBandOnTerminal.has_value());
+        EXPECT_NEAR(aBandOnTerminal->Last, anAngle, 1.0e-7);
+      }
+      const auto aBandAtEnd = aVisibleAt(anEndFraction);
+      ASSERT_TRUE(aBandAtEnd.has_value());
+      EXPECT_NEAR(aBandAtEnd->First, 0.0, 1.0e-7);
+      EXPECT_NEAR(aBandAtEnd->Last, anAngle, 1.0e-7);
+      const TopoDS_Vertex aStartCorner =
+        BRepBuilderAPI_MakeVertex(aTightPlanarRibbon->Value(anEndU, 0.0)).Vertex();
+      const TopoDS_Vertex aTerminalCorner =
+        BRepBuilderAPI_MakeVertex(aTightPlanarRibbon->Value(anEndU, anAngle)).Vertex();
+      const auto anIsoEdge = [&](bool                 isConstantU,
+                                 double               theFixed,
+                                 double               theFrom,
+                                 double               theTo,
+                                 const TopoDS_Vertex& theFromVertex,
+                                 const TopoDS_Vertex& theToVertex) {
+        const bool isForward = theFrom < theTo;
+        const auto aCurve =
+          isConstantU ? aTightPlanarRibbon->UIso(theFixed) : aTightPlanarRibbon->VIso(theFixed);
+        const occ::handle<Geom2d_Line> aPCurve =
+          isConstantU ? new Geom2d_Line(gp_Pnt2d(theFixed, 0.0), gp_Dir2d(0.0, 1.0))
+                      : new Geom2d_Line(gp_Pnt2d(0.0, theFixed), gp_Dir2d(1.0, 0.0));
+        const double            aLow = std::min(theFrom, theTo), aHigh = std::max(theFrom, theTo);
+        BRepBuilderAPI_MakeEdge aBuilder(aCurve,
+                                         isForward ? theFromVertex : theToVertex,
+                                         isForward ? theToVertex : theFromVertex,
+                                         aLow,
+                                         aHigh);
+        if (!aBuilder.IsDone())
+        {
+          throw Standard_ConstructionError("Could not construct planar ribbon iso edge");
+        }
+        TopoDS_Edge  aResult = aBuilder.Edge();
+        BRep_Builder aBRep;
+        aBRep.UpdateEdge(aResult, aPCurve, aTightPlanarFace, aJoinTolerance);
+        aBRep.Range(aResult, aTightPlanarFace, aLow, aHigh);
+        aBRep.SameParameter(aResult, true);
+        aBRep.SameRange(aResult, true);
+        aBRep.UpdateVertex(theFromVertex, aJoinTolerance);
+        aBRep.UpdateVertex(theToVertex, aJoinTolerance);
+        return isForward ? aResult : TopoDS::Edge(aResult.Reversed());
+      };
+      const TopoDS_Edge aTerminalEdge =
+        anIsoEdge(false, anAngle, aPlanarU, anEndU, aTerminalVertex, aTerminalCorner);
+      const TopoDS_Edge anOuterEdge =
+        anIsoEdge(true, anEndU, anAngle, 0.0, aTerminalCorner, aStartCorner);
+      const TopoDS_Edge anInitialEdge =
+        anIsoEdge(false, 0.0, anEndU, aFoldU, aStartCorner, aFoldVertex);
+      BRepBuilderAPI_MakeWire aTrimWire;
+      for (const TopoDS_Edge& aBoundary :
+           {aPlanarRecontact, aFullFilletEdge, aJoin, aTerminalEdge, anOuterEdge, anInitialEdge})
+      {
+        aTrimWire.Add(aBoundary);
+        ASSERT_TRUE(aTrimWire.IsDone());
+      }
+      ASSERT_TRUE(aTrimWire.Wire().Closed());
+      BRepBuilderAPI_MakeFace aTrimmedFace(aTightPlanarRibbon, aTrimWire.Wire(), true);
+      ASSERT_TRUE(aTrimmedFace.IsDone());
+      EXPECT_TRUE(BRepCheck_Analyzer(aTrimmedFace.Face()).IsValid());
+      EXPECT_TRUE(BRepAlgoAPI_Check(aTrimmedFace.Face(), false, true).IsValid());
+      for (int anIndex = 1; anIndex <= 10; ++anIndex)
+      {
+        const double aFraction = *aFoldFraction + (anEndFraction - *aFoldFraction) * anIndex / 11.0;
+        const auto   aVisible  = aVisibleAt(aFraction);
+        ASSERT_TRUE(aVisible.has_value());
+        const double aU = aCurveFirst + aFraction * (aCurveLast - aCurveFirst);
+        const double aT = 0.5 * (aVisible->First + aVisible->Last);
+        EXPECT_EQ(
+          BRepClass_FaceClassifier(aTrimmedFace.Face(), gp_Pnt2d(aU, aT), Precision::PConfusion())
+            .State(),
+          TopAbs_IN);
+        if (aVisible->Last < anAngle - 0.001)
+        {
+          EXPECT_EQ(BRepClass_FaceClassifier(aTrimmedFace.Face(),
+                                             gp_Pnt2d(aU, 0.5 * (aVisible->Last + anAngle)),
+                                             Precision::PConfusion())
+                      .State(),
+                    TopAbs_OUT);
+        }
       }
       gp_Pnt aTorusPoint;
       gp_Vec aTorusDu, aTorusDv;

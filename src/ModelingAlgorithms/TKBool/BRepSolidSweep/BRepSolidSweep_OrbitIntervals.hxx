@@ -1721,18 +1721,73 @@ inline gp_Pnt2d TorusParametersInRectangle(const gp_Torus&           theTorus,
   return gp_Pnt2d(aU, aV);
 }
 
-//! Construct the endpoint edge for a verified positive-lag interior torus
-//! recontact branch. Certify both the infinite-torus root and its complete UV
-//! tube inside the actual trim rectangle; do not claim a boundary event.
-inline TopoDS_Edge MakeInteriorTorusRecontactEdge(const TopoDS_Solid&          theSource,
-                                                  const TopoDS_Edge&           theChord,
-                                                  const TopoDS_Face&           theRibbon,
-                                                  const ChordRecontactRoot&    theSeed,
-                                                  const gp_Ax1&                theAxis,
-                                                  double                       theRise,
-                                                  const OrbitInterval&         theLag,
-                                                  double                       theTolerance,
-                                                  const Message_ProgressRange& theRange = {})
+//! Bound the signed meridian derivative on a certified recontact tube. At a
+//! known rim this proves that the continuous branch moves into its trimmed face.
+inline bool TorusRecontactMovesInward(const gp_Torus&                  theTorus,
+                                      const TorusChordSpanCertificate& theCertificate,
+                                      const gp_Vec&                    theStationaryDirection,
+                                      const gp_Ax1&                    theAxis,
+                                      double                           theRise,
+                                      const OrbitInterval&             theLag,
+                                      bool                             theUpperRim)
+{
+  const double aH       = theLag.Last - theLag.First;
+  const double aMid     = theLag.First + 0.5 * aH;
+  const double aD       = theCertificate.TubeRadius;
+  const double aRhoMin  = theCertificate.RadialDistance - aD;
+  const double aRingMin = theCertificate.RingDistance - aD;
+  if (!(aRhoMin > 0.0 && aRingMin > 0.0))
+  {
+    return false;
+  }
+  const gp_Pnt& aPoint    = theCertificate.Middle;
+  const auto    aDistance = TorusDistance(theTorus, aPoint);
+  const gp_Vec  anOmega(theAxis.Direction());
+  const gp_Vec  aDirection = theStationaryDirection.Rotated(theAxis, aMid);
+  const gp_Vec  aVelocity = anOmega.Crossed(gp_Vec(theAxis.Location(), aPoint)) + theRise * anOmega;
+  const double  aFz       = aDistance.Gradient.Dot(aDirection);
+  const double  aFt       = aDistance.Gradient.Dot(aVelocity);
+  const double  aHessian  = std::max(1.0 / aRhoMin, 1.0 / aRingMin);
+  const double  aFzVariation = aHessian * aD + 0.5 * aH;
+  const double  aFtVariation = aHessian * aD * aVelocity.Magnitude() + aD;
+  const double  aFzMin       = std::abs(aFz) - aFzVariation;
+  if (!(aFzMin > 0.0))
+  {
+    return false;
+  }
+  const double aZPrime     = -aFt / aFz;
+  const double aZVariation = aFtVariation / aFzMin + std::abs(aFt / aFz) * aFzVariation / aFzMin;
+  const gp_Vec aQPrime     = aVelocity + aZPrime * aDirection;
+  const double aQVariation = aD + aZVariation + std::abs(aZPrime) * 0.5 * aH;
+
+  const gp_Vec aTorusAxis(theTorus.Axis().Direction());
+  const gp_Vec aOffset(theTorus.Location(), aPoint);
+  const double anAxial     = aOffset.Dot(aTorusAxis);
+  const gp_Vec aRadial     = aOffset - anAxial * aTorusAxis;
+  const double aRho        = aDistance.RadialDistance;
+  const double aRing       = aDistance.RingDistance;
+  const gp_Vec aGradV      = (-anAxial / (aRho * aRing * aRing)) * aRadial
+                             + ((aRho - theTorus.MajorRadius()) / (aRing * aRing)) * aTorusAxis;
+  const double aVHessian   = std::max(1.0 / (aRingMin * aRingMin), 1.0 / (aRingMin * aRhoMin));
+  const double aVPrime     = aGradV.Dot(aQPrime);
+  const double aVVariation = aD * aVHessian * aQPrime.Magnitude() + aQVariation / aRingMin;
+  return theUpperRim ? aVPrime + aVVariation < 0.0 : aVPrime - aVVariation > 0.0;
+}
+
+//! Construct the endpoint edge for a verified positive-lag torus recontact
+//! branch. Certify its root and UV tube within the actual trim rectangle.
+//! Supplied shared vertices permit one-sided entry across the verified rim.
+inline TopoDS_Edge MakeTorusRecontactEdge(const TopoDS_Solid&       theSource,
+                                          const TopoDS_Edge&        theChord,
+                                          const TopoDS_Face&        theRibbon,
+                                          const ChordRecontactRoot& theSeed,
+                                          const gp_Ax1&             theAxis,
+                                          double                    theRise,
+                                          const OrbitInterval&      theLag,
+                                          double                    theTolerance,
+                                          const TopoDS_Vertex&      theRimVertex  = TopoDS_Vertex(),
+                                          const TopoDS_Vertex&      theJoinVertex = TopoDS_Vertex(),
+                                          const Message_ProgressRange& theRange   = {})
 {
   if (theRange.UserBreak())
   {
@@ -1744,6 +1799,17 @@ inline TopoDS_Edge MakeInteriorTorusRecontactEdge(const TopoDS_Solid&          t
       || !std::isfinite(theSeed.ChordDerivative) || theSeed.ChordDerivative == 0.0)
   {
     throw Standard_ConstructionError("Invalid interior torus recontact interval");
+  }
+  const bool hasSharedVertices = !theRimVertex.IsNull();
+  if (hasSharedVertices != !theJoinVertex.IsNull())
+  {
+    throw Standard_ConstructionError("Torus rim recontact requires both shared vertices");
+  }
+  if (hasSharedVertices
+      && (BRep_Tool::Tolerance(theRimVertex) > theTolerance
+          || BRep_Tool::Tolerance(theJoinVertex) > theTolerance))
+  {
+    throw Standard_ConstructionError("Torus recontact vertex exceeds local tolerance budget");
   }
   const BRepAdaptor_Curve   aChord(theChord);
   const BRepAdaptor_Surface anEndpoint(theSeed.Face);
@@ -1794,6 +1860,7 @@ inline TopoDS_Edge MakeInteriorTorusRecontactEdge(const TopoDS_Solid&          t
     NCollection_Array1<int>      aMults(1, aCount + 1);
     double                       aPreviousZ  = 0.0;
     bool                         isCertified = true;
+    std::optional<bool>          isUpperRim;
     for (int anIndex = 1; anIndex <= aCount + 1; ++anIndex)
     {
       if (theRange.UserBreak())
@@ -1814,7 +1881,9 @@ inline TopoDS_Edge MakeInteriorTorusRecontactEdge(const TopoDS_Solid&          t
       std::optional<double> aRootZ;
       for (const ChordRecontactRoot& aRoot : aRoots)
       {
-        if (!aRoot.Face.IsEqual(theSeed.Face) || aRoot.State != TopAbs_IN
+        if (!aRoot.Face.IsEqual(theSeed.Face)
+            || (aRoot.State != TopAbs_IN
+                && !(hasSharedVertices && anIndex == 1 && aRoot.State == TopAbs_ON))
             || std::abs(aRoot.ChordDerivative) <= Precision::Confusion()
             || (aRoot.ChordDerivative > 0.0) != isPositive)
         {
@@ -1837,16 +1906,58 @@ inline TopoDS_Edge MakeInteriorTorusRecontactEdge(const TopoDS_Solid&          t
         }
         throw Standard_ConstructionError("Missing interior torus recontact root");
       }
-      const gp_Pnt   aPoint     = aP0.Translated(*aRootZ * aDirection)
-                                    .Rotated(theAxis, aLag)
-                                    .Translated((theRise * aLag) * anOmega);
-      const gp_Pnt2d aUV        = TorusParametersInRectangle(aTorus, aDomain, aPoint);
-      const gp_Pnt   aOnSurface = anEndpoint.Value(aUV.X(), aUV.Y());
+      const gp_Pnt       aPoint     = aP0.Translated(*aRootZ * aDirection)
+                                        .Rotated(theAxis, aLag)
+                                        .Translated((theRise * aLag) * anOmega);
+      gp_Pnt2d           aUV        = TorusParametersInRectangle(aTorus, aDomain, aPoint);
+      const gp_Pnt       aOnSurface = anEndpoint.Value(aUV.X(), aUV.Y());
+      const TopAbs_State aState =
+        BRepClass_FaceClassifier(theSeed.Face, aUV, Precision::PConfusion()).State();
       if (aPoint.Distance(aOnSurface) > Precision::Confusion()
-          || BRepClass_FaceClassifier(theSeed.Face, aUV, Precision::PConfusion()).State()
-               != TopAbs_IN)
+          || (aState != TopAbs_IN && !(hasSharedVertices && anIndex == 1 && aState == TopAbs_ON)))
       {
         throw Standard_ConstructionError("Polished torus root is outside the face interior");
+      }
+      if (hasSharedVertices && anIndex == 1)
+      {
+        if (aState != TopAbs_ON || aPoint.Distance(BRep_Tool::Pnt(theRimVertex)) > theTolerance)
+        {
+          throw Standard_ConstructionError("Torus recontact does not start on shared rim");
+        }
+        const double aRimTolerance = Precision::Confusion() / aTorus.MinorRadius();
+        if (std::abs(aUV.Y() - aDomain.V1) <= aRimTolerance)
+        {
+          isUpperRim = true;
+          aUV.SetY(aDomain.V1);
+        }
+        else if (std::abs(aUV.Y() - aDomain.V0) <= aRimTolerance)
+        {
+          isUpperRim = false;
+          aUV.SetY(aDomain.V0);
+        }
+        else
+        {
+          throw Standard_ConstructionError("Torus recontact start is not a meridian rim");
+        }
+      }
+      if (aPoint.Distance(anEndpoint.Value(aUV.X(), aUV.Y())) > Precision::Confusion())
+      {
+        throw Standard_ConstructionError("Canonical rim UV does not lie on the torus root");
+      }
+      if (hasSharedVertices && (anIndex == 1 || anIndex == aCount + 1))
+      {
+        const gp_Pnt   aVertexPoint = BRep_Tool::Pnt(anIndex == 1 ? theRimVertex : theJoinVertex);
+        const gp_Pnt2d aRibbonUV(aFirst + (*aRootZ / aLength) * (aLast - aFirst), aLag);
+        if (aVertexPoint.Distance(aRibbon->Value(aRibbonUV.X(), aRibbonUV.Y())) > theTolerance
+            || aVertexPoint.Distance(anEndpoint.Value(aUV.X(), aUV.Y())) > theTolerance)
+        {
+          throw Standard_ConstructionError("Shared torus vertex is outside support tolerance");
+        }
+      }
+      if (hasSharedVertices && anIndex == aCount + 1
+          && aPoint.Distance(BRep_Tool::Pnt(theJoinVertex)) > theTolerance)
+      {
+        throw Standard_ConstructionError("Torus recontact does not meet the shared helix");
       }
       if (anIndex > 1)
       {
@@ -1881,8 +1992,30 @@ inline TopoDS_Edge MakeInteriorTorusRecontactEdge(const TopoDS_Solid&          t
         const double   aR = aTorus.MajorRadius(), aMinor = aTorus.MinorRadius();
         const double   aUVError =
           ((aR + aMinor) * aDu * aDu + 2.0 * aMinor * aDu * aDv + aMinor * aDv * aDv) / 8.0;
+        bool isLowerVInside = aMidUV.Y() - aVMargin > aDomain.V0;
+        bool isUpperVInside = aMidUV.Y() + aVMargin < aDomain.V1;
+        if (isUpperRim && *isUpperRim && !isUpperVInside)
+        {
+          isUpperVInside = TorusRecontactMovesInward(aTorus,
+                                                     *aCertificate,
+                                                     aDirection,
+                                                     theAxis,
+                                                     theRise,
+                                                     {aKnots(anIndex - 1), aLag},
+                                                     true);
+        }
+        if (isUpperRim && !*isUpperRim && !isLowerVInside)
+        {
+          isLowerVInside = TorusRecontactMovesInward(aTorus,
+                                                     *aCertificate,
+                                                     aDirection,
+                                                     theAxis,
+                                                     theRise,
+                                                     {aKnots(anIndex - 1), aLag},
+                                                     false);
+        }
         if (aMidUV.X() - aUMargin <= aDomain.U0 || aMidUV.X() + aUMargin >= aDomain.U1
-            || aMidUV.Y() - aVMargin <= aDomain.V0 || aMidUV.Y() + aVMargin >= aDomain.V1
+            || !isLowerVInside || !isUpperVInside
             || aUVError + Precision::Confusion() >= theTolerance)
         {
           isCertified = false;
@@ -1905,7 +2038,15 @@ inline TopoDS_Edge MakeInteriorTorusRecontactEdge(const TopoDS_Solid&          t
       new Geom2d_BSplineCurve(aRibbonPoints, aKnots, aMults, 1);
     const occ::handle<Geom2d_BSplineCurve> anEndpointCurve =
       new Geom2d_BSplineCurve(anEndpointPoints, aKnots, aMults, 1);
-    BRepBuilderAPI_MakeEdge anEdgeBuilder(aCurve);
+    BRepBuilderAPI_MakeEdge anEdgeBuilder;
+    if (hasSharedVertices)
+    {
+      anEdgeBuilder.Init(aCurve, theRimVertex, theJoinVertex, theLag.First, theLag.Last);
+    }
+    else
+    {
+      anEdgeBuilder.Init(aCurve);
+    }
     if (!anEdgeBuilder.IsDone())
     {
       throw Standard_ConstructionError("Could not build interior torus recontact edge");

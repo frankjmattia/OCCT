@@ -564,6 +564,98 @@ inline std::array<gp_Pnt, 6> QuinticContactControls(const RevolvedContactSample&
           theB.Point};
 }
 
+//! Compare the two feasible Hermite representations using their actual knot
+//! multiplicities and a sampling/support work proxy. The proxy is not a
+//! prediction of elapsed time; a tradeoff or tie retains the qualified degree.
+inline int SelectHermiteDegree(int theCubicSpans,
+                               int theQuinticSpans,
+                               int theCubicMultiplicity,
+                               int theQuinticMultiplicity,
+                               int thePreferredDegree)
+{
+  if (theCubicSpans <= 0 || theQuinticSpans <= 0)
+  {
+    return theCubicSpans > 0 ? 3 : theQuinticSpans > 0 ? 5 : 0;
+  }
+  const long long aCubicPoles =
+    4 + static_cast<long long>(theCubicSpans - 1) * theCubicMultiplicity;
+  const long long aQuinticPoles =
+    6 + static_cast<long long>(theQuinticSpans - 1) * theQuinticMultiplicity;
+  // Intersection sampling commonly scales with degree times distinct knots.
+  // Include the number of locally contributing polynomial controls.
+  const long long aCubicWork   = 3 * (static_cast<long long>(theCubicSpans) + 1) * 4;
+  const long long aQuinticWork = 5 * (static_cast<long long>(theQuinticSpans) + 1) * 6;
+  if (aCubicPoles < aQuinticPoles && aCubicWork < aQuinticWork)
+  {
+    return 3;
+  }
+  if (aQuinticPoles < aCubicPoles && aQuinticWork < aCubicWork)
+  {
+    return 5;
+  }
+  return thePreferredDegree;
+}
+
+//! Predict adaptive spans using only the same mathematical bounds as the
+//! fitter. Independent point witnesses may require further refinement.
+template <class ErrorBound>
+int PredictContactSpans(const ErrorBound&            theErrorBound,
+                        double                       theTolerance,
+                        int                          theMaxSamples,
+                        const Message_ProgressRange& theRange,
+                        bool                         theRefineEnds,
+                        int                          theDegree)
+{
+  if (theMaxSamples < 2 || theRange.UserBreak())
+  {
+    return 0;
+  }
+  int        aCount            = 1;
+  bool       hasNonFiniteBound = false;
+  const auto aPlan =
+    [&](const auto& thePlan, double theLo, double theHi, bool theAllowEndpointRefinement) -> bool {
+    if (theRange.UserBreak())
+    {
+      return false;
+    }
+    const double aBound = theErrorBound(theLo, theHi, theDegree);
+    if (!std::isfinite(aBound))
+    {
+      hasNonFiniteBound = true;
+      return false;
+    }
+    if (theRange.UserBreak())
+    {
+      return false;
+    }
+    bool aRefineEnds = theAllowEndpointRefinement;
+    if (aBound <= 0.5 * theTolerance)
+    {
+      if (aRefineEnds && (theLo == 0.0 || theHi == 1.0))
+      {
+        aRefineEnds = false;
+      }
+      else
+      {
+        return true;
+      }
+    }
+    const double aMid = theLo + (theHi - theLo) / 2.0;
+    if (aCount >= theMaxSamples - 1 || aMid - theLo <= Precision::PConfusion()
+        || theHi - aMid <= Precision::PConfusion())
+    {
+      return false;
+    }
+    ++aCount;
+    return thePlan(thePlan, theLo, aMid, aRefineEnds) && thePlan(thePlan, aMid, theHi, aRefineEnds);
+  };
+  if (aPlan(aPlan, 0.0, 1.0, theRefineEnds))
+  {
+    return aCount;
+  }
+  return hasNonFiniteBound ? -1 : 0;
+}
+
 //! Local Hermite construction after contact-branch regularity is established.
 
 template <class PointEvaluator, class SampleEvaluator, class ErrorBound>
@@ -576,8 +668,9 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
                                                           const char* theCapacityError,
                                                           const char* theBoundError,
                                                           const char* theResidualError,
-                                                          bool        theRefineEnds = false,
-                                                          int         theDegree     = 3)
+                                                          bool        theRefineEnds   = false,
+                                                          int         theDegree       = 3,
+                                                          bool        theSelectDegree = false)
 {
   if (theDegree != 3 && theDegree != 5)
   {
@@ -591,12 +684,30 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
   {
     return {};
   }
-  const RevolvedContactSample aFirst = theSampleAt(0.0);
+  int aDegree = theDegree;
+  if (theSelectDegree)
+  {
+    const int aCubicSpans =
+      PredictContactSpans(theErrorBound, theTolerance, theMaxSamples, theRange, theRefineEnds, 3);
+    const int aQuinticSpans =
+      PredictContactSpans(theErrorBound, theTolerance, theMaxSamples, theRange, theRefineEnds, 5);
+    if (theRange.UserBreak())
+    {
+      return {};
+    }
+    aDegree = SelectHermiteDegree(aCubicSpans, aQuinticSpans, 2, 3, theDegree);
+    if (aDegree == 0)
+    {
+      throw Standard_ConstructionError(aCubicSpans < 0 || aQuinticSpans < 0 ? theBoundError
+                                                                            : theCapacityError);
+    }
+  }
+  const RevolvedContactSample aFirst = theSampleAt(0.0, aDegree);
   if (theRange.UserBreak())
   {
     return {};
   }
-  const RevolvedContactSample            aLast = theSampleAt(1.0);
+  const RevolvedContactSample            aLast = theSampleAt(1.0, aDegree);
   std::vector<RevolvedContactSample>     aSamples{aFirst};
   std::vector<std::pair<double, gp_Pnt>> aWitnesses;
   int                                    aStationCount = 2;
@@ -609,7 +720,7 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
       return false;
     }
     const double aH     = theB.Parameter - theA.Parameter;
-    const double aBound = theErrorBound(theA.Parameter, theB.Parameter);
+    const double aBound = theErrorBound(theA.Parameter, theB.Parameter, aDegree);
     if (theRange.UserBreak())
     {
       return false;
@@ -626,7 +737,7 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
       const gp_XYZ aP3 = theB.Point.XYZ();
       const gp_XYZ aP2 = aP3 - (aH / 3.0) * theB.Tangent.XYZ();
       const auto   aQuintic =
-        theDegree == 5 ? QuinticContactControls(theA, theB) : std::array<gp_Pnt, 6>{};
+        aDegree == 5 ? QuinticContactControls(theA, theB) : std::array<gp_Pnt, 6>{};
       std::array<std::pair<double, gp_Pnt>, 5> aSpanWitnesses;
       int                                      anIndex    = 0;
       bool                                     isAccurate = true;
@@ -639,7 +750,7 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
         const double aS = 1.0 - aT, aParameter = theA.Parameter + aH * aT;
         const gp_Pnt aPoint = thePointAt(aParameter);
         gp_Pnt       aFitted;
-        if (theDegree == 5)
+        if (aDegree == 5)
         {
           auto aControls = aQuintic;
           for (int aLevel = 5; aLevel > 0; --aLevel)
@@ -687,7 +798,7 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
       throw Standard_ConstructionError(theCapacityError);
     }
     ++aStationCount;
-    const RevolvedContactSample aMiddle = theSampleAt(aMid);
+    const RevolvedContactSample aMiddle = theSampleAt(aMid, aDegree);
     return theRefine(theRefine, theA, aMiddle, aRefineEnds)
            && theRefine(theRefine, aMiddle, theB, aRefineEnds);
   };
@@ -697,7 +808,7 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
   }
 
   const int                  aCount           = static_cast<int>(aSamples.size());
-  const int                  aPolesPerStation = theDegree == 5 ? 3 : 2;
+  const int                  aPolesPerStation = aDegree == 5 ? 3 : 2;
   NCollection_Array1<gp_Pnt> aPoles(1, aPolesPerStation * aCount);
   NCollection_Array1<double> aKnots(1, aCount);
   NCollection_Array1<int>    aMults(1, aCount);
@@ -709,11 +820,11 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
     }
     const RevolvedContactSample& aStation = aSamples[anIndex];
     aKnots(anIndex + 1)                   = aStation.Parameter;
-    aMults(anIndex + 1) = anIndex == 0 || anIndex == aCount - 1 ? theDegree + 1 : aPolesPerStation;
+    aMults(anIndex + 1) = anIndex == 0 || anIndex == aCount - 1 ? aDegree + 1 : aPolesPerStation;
     const double aLeft  = anIndex == 0 ? 0.0 : aSamples[anIndex - 1].Parameter - aStation.Parameter;
     const double aRight =
       anIndex == aCount - 1 ? 0.0 : aSamples[anIndex + 1].Parameter - aStation.Parameter;
-    if (theDegree == 5)
+    if (aDegree == 5)
     {
       aPoles(3 * anIndex + 1) = QuinticContactControl(aStation, aLeft, aLeft);
       aPoles(3 * anIndex + 2) = QuinticContactControl(aStation, aLeft, aRight);
@@ -727,8 +838,8 @@ occ::handle<Geom_BSplineCurve> FitRegularContactGenerator(const PointEvaluator& 
     }
   }
   const occ::handle<Geom_BSplineCurve> aCurve =
-    new Geom_BSplineCurve(aPoles, aKnots, aMults, theDegree);
-  if (theDegree == 5)
+    new Geom_BSplineCurve(aPoles, aKnots, aMults, aDegree);
+  if (aDegree == 5)
   {
     // Exact knot insertion should recover the intended quintic Bezier nets.
     // Reserve part of the existing fit tolerance for numerical construction.
@@ -780,7 +891,8 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
                                                            double                 theTolerance,
                                                            int                    theMaxSamples,
                                                            const Message_ProgressRange& theRange,
-                                                           int theDegree = 3)
+                                                           int  theDegree       = 3,
+                                                           bool theSelectDegree = false)
 {
   if (theDegree != 3 && theDegree != 5)
   {
@@ -812,9 +924,9 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
   const double aPi        = std::acos(-1.0);
   const auto   anOffsetAt = [&](double theT) { return aSpan * (1.0 - std::cos(aPi * theT)) / 2.0; };
 
-  const auto aSampleAt = [&](double theT) {
+  const auto aSampleAt = [&](double theT, int theFitDegree) {
     const gp_Pnt aPoint = thePointAt(theT);
-    if (theDegree == 3 && (theT == 0.0 || theT == 1.0))
+    if (theFitDegree == 3 && (theT == 0.0 || theT == 1.0))
     {
       return RevolvedContactSample{theT, aPoint, gp_Vec()};
     }
@@ -826,7 +938,7 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
     const gp_Vec   aCircumferential = -aRadial.Dot(aY) * anX + aRadial.Dot(anX) * aY;
     const double   aV               = aSpan * aPi * std::sin(aPi * theT) / 2.0;
     const gp_Vec   aTangent         = anAxis + aPhi * aCircumferential;
-    if (theDegree == 3)
+    if (theFitDegree == 3)
     {
       return RevolvedContactSample{theT, aPoint, aV * aTangent};
     }
@@ -840,7 +952,7 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
                                  aV1 * aTangent,
                                  (aV1 * aV1) * anAcceleration + aV2 * aTangent};
   };
-  const auto anErrorBound = [&](double theLo, double theHi) {
+  const auto anErrorBound = [&](double theLo, double theHi, int theFitDegree) {
     // For a regular affine complex velocity w, phi=Im(log(w)) plus a
     // constant. The kth derivative of its unit direction is bounded by
     // k! * (|w'| / min|w|)^k. Compose with the eased meridian via chain rule.
@@ -849,7 +961,7 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
     const double aM2 = 2.0 * aRadius * aQ * aQ;
     const double aM3 = 3.0 * aQ * aM2;
     const double aM4 = 4.0 * aQ * aM3;
-    if (theDegree == 5)
+    if (theFitDegree == 5)
     {
       const double aM5 = 5.0 * aQ * aM4;
       return EasedQuinticContactBound(aSpan,
@@ -869,7 +981,8 @@ occ::handle<Geom_BSplineCurve> FitRegularCylinderGenerator(const gp_Cylinder&   
                                     "Non-finite cylindrical contact fit bound",
                                     "Cylindrical contact generator missed the fit tolerance",
                                     false,
-                                    theDegree);
+                                    theDegree,
+                                    theSelectDegree);
 }
 
 //! Fit a regular cone contact branch using its signed slant meridian.
@@ -883,7 +996,8 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
                                                        double                       theTolerance,
                                                        int                          theMaxSamples,
                                                        const Message_ProgressRange& theRange,
-                                                       int                          theDegree = 3)
+                                                       int                          theDegree = 3,
+                                                       bool theSelectDegree = false)
 {
   if (theDegree != 3 && theDegree != 5)
   {
@@ -937,9 +1051,9 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
   const double aPi        = std::acos(-1.0);
   const auto   anOffsetAt = [&](double theT) { return aSpan * (1.0 - std::cos(aPi * theT)) / 2.0; };
   const gp_Pnt aCenter    = anOrigin.Translated((aCos * theFirst) * anAxis);
-  const auto   aSampleAt  = [&](double theT) {
+  const auto   aSampleAt  = [&](double theT, int theFitDegree) {
     const gp_Pnt aPoint = thePointAt(theT);
-    if (theDegree == 3 && (theT == 0.0 || theT == 1.0))
+    if (theFitDegree == 3 && (theT == 0.0 || theT == 1.0))
     {
       return RevolvedContactSample{theT, aPoint, gp_Vec()};
     }
@@ -958,7 +1072,7 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
     const gp_Vec aTangent = aCos * anAxis + aSin * (anE.X() * anX + anE.Y() * aY)
                             + (aRadius * aPhi) * (aT.X() * anX + aT.Y() * aY);
     const double aV       = aSpan * aPi * std::sin(aPi * theT) / 2.0;
-    if (theDegree == 3)
+    if (theFitDegree == 3)
     {
       return RevolvedContactSample{theT, aPoint, aV * aTangent};
     }
@@ -973,7 +1087,7 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
                                  aV1 * aTangent,
                                  (aV1 * aV1) * anAcceleration + aV2 * aTangent};
   };
-  const auto anErrorBound = [&](double theLo, double theHi) {
+  const auto anErrorBound = [&](double theLo, double theHi, int theFitDegree) {
     const double aLo = anOffsetAt(theLo), aHi = anOffsetAt(theHi);
     const double aGap = aLowerGap(aLo, aHi);
     const double aMaxRadius =
@@ -988,7 +1102,7 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
                                              {1, 5, 10, 10, 5, 1},
                                              {1, 6, 15, 20, 15, 6, 1}};
     std::array<double, 7> anE{1.0};
-    for (int aK = 1; aK <= theDegree + 1; ++aK)
+    for (int aK = 1; aK <= theFitDegree + 1; ++aK)
     {
       double aRadial = 0.0;
       for (int aJ = 1; aJ < aK; ++aJ)
@@ -1003,7 +1117,7 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
     const double aM2      = aMaxRadius * anE[2] + 2.0 * anAbsSin * anE[1];
     const double aM3      = aMaxRadius * anE[3] + 3.0 * anAbsSin * anE[2];
     const double aM4      = aMaxRadius * anE[4] + 4.0 * anAbsSin * anE[3];
-    if (theDegree == 5)
+    if (theFitDegree == 5)
     {
       return EasedQuinticContactBound(aSpan,
                                       theLo,
@@ -1028,7 +1142,8 @@ occ::handle<Geom_BSplineCurve> FitRegularConeGenerator(const gp_Cone&           
                                     "Non-finite conical contact fit bound",
                                     "Conical contact generator missed the fit tolerance",
                                     false,
-                                    theDegree);
+                                    theDegree,
+                                    theSelectDegree);
 }
 
 //! Range of a constant plus one harmonic on an angular interval.
@@ -1251,7 +1366,8 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
                                                         double                       theTolerance,
                                                         int                          theMaxSamples,
                                                         const Message_ProgressRange& theRange,
-                                                        int                          theDegree = 3)
+                                                        int                          theDegree = 3,
+                                                        bool theSelectDegree = false)
 {
   if (theDegree != 3 && theDegree != 5)
   {
@@ -1357,9 +1473,9 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
     throw Standard_ConstructionError("Unresolved toroidal contact branch sign");
   }
   const double aRootSign = std::copysign(1.0, aMidDet);
-  const auto   aSampleAt = [&](double theT) {
+  const auto   aSampleAt = [&](double theT, int theFitDegree) {
     const gp_Pnt aPoint = thePointAt(theT);
-    if (theDegree == 3 && (theT == 0.0 || theT == 1.0))
+    if (theFitDegree == 3 && (theT == 0.0 || theT == 1.0))
     {
       return RevolvedContactSample{theT, aPoint, gp_Vec()};
     }
@@ -1380,7 +1496,7 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
                             + (aRadius * aPhi) * (aT.X() * anX + aT.Y() * aY)
                             + (aMinor * aCos) * anAxis;
     const double aV1 = theT == 0.0 || theT == 1.0 ? 0.0 : aSpan * aPi * std::sin(aPi * theT) / 2.0;
-    if (theDegree == 3)
+    if (theFitDegree == 3)
     {
       return RevolvedContactSample{theT, aPoint, aV1 * aTangent};
     }
@@ -1444,7 +1560,7 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
                       (aRho * anEY)[anOrder].AbsMax(),
                       aZ[anOrder].AbsMax());
   };
-  const auto anErrorBound = [&](double theLo, double theHi) {
+  const auto anErrorBound = [&](double theLo, double theHi, int theFitDegree) {
     const double aLo = aMeridianAt(theLo), aHi = aMeridianAt(theHi);
     const double aLocalGap = aGap(aLo, aHi);
     const double aMaxRadius =
@@ -1462,7 +1578,7 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
                                                    {1, 5, 10, 10, 5, 1},
                                                    {1, 6, 15, 20, 15, 6, 1}};
     std::array<double, 7>       anE{1.0}, aM{};
-    for (int aK = 1; aK <= theDegree + 1; ++aK)
+    for (int aK = 1; aK <= theFitDegree + 1; ++aK)
     {
       double aRadial  = 0.0;
       double aTangent = aDB[aK % 2];
@@ -1483,16 +1599,16 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
       }
     }
     const double aCoarseBound =
-      theDegree == 5 ? EasedQuinticContactBound(aSpan, theLo, theHi, aM)
-                     : EasedContactHermiteBound(aSpan, theLo, theHi, aM[1], aM[2], aM[3], aM[4]);
+      theFitDegree == 5 ? EasedQuinticContactBound(aSpan, theLo, theHi, aM)
+                        : EasedContactHermiteBound(aSpan, theLo, theHi, aM[1], aM[2], aM[3], aM[4]);
     if (aCoarseBound <= 0.5 * theTolerance)
     {
       return aCoarseBound;
     }
     const double aH = theHi - theLo, aH2 = aH * aH;
-    const double aFactor        = theDegree == 5 ? aH2 * aH2 * aH2 / 64.0 : aH2 * aH2 / 16.0;
+    const double aFactor        = theFitDegree == 5 ? aH2 * aH2 * aH2 / 64.0 : aH2 * aH2 / 16.0;
     const auto   aCoefficientAt = [&](double theFirst, double theLast) {
-      return theDegree == 5
+      return theFitDegree == 5
                ? aTaylorCoefficientBound(theFirst, theLast, std::integral_constant<int, 6>{})
                : aTaylorCoefficientBound(theFirst, theLast, std::integral_constant<int, 4>{});
     };
@@ -1536,7 +1652,8 @@ occ::handle<Geom_BSplineCurve> FitRegularTorusGenerator(const gp_Torus&         
                                     "Non-finite toroidal contact fit bound",
                                     "Toroidal contact generator missed the fit tolerance",
                                     true,
-                                    theDegree);
+                                    theDegree,
+                                    theSelectDegree);
 }
 
 //! Fit contact generators on trimmed analytic surfaces of revolution.
@@ -1548,7 +1665,8 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
   double                       theTolerance,
   int                          theMaxSamples      = 257,
   const Message_ProgressRange& theRange           = {},
-  int                          theGeneratorDegree = 3)
+  int                          theGeneratorDegree = 3,
+  bool                         theSelectDegree    = false)
 {
   if (theGeneratorDegree != 3 && theGeneratorDegree != 5)
   {
@@ -1693,7 +1811,8 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
                                              theTolerance,
                                              theMaxSamples,
                                              theRange,
-                                             theGeneratorDegree);
+                                             theGeneratorDegree,
+                                             theSelectDegree);
         if (theRange.UserBreak())
         {
           return {};
@@ -1715,7 +1834,8 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
                                          theTolerance,
                                          theMaxSamples,
                                          theRange,
-                                         theGeneratorDegree);
+                                         theGeneratorDegree,
+                                         theSelectDegree);
         if (theRange.UserBreak())
         {
           return {};
@@ -1737,7 +1857,8 @@ inline std::vector<occ::handle<Geom_BSplineCurve>> FitRevolvedGenerators(
                                           theTolerance,
                                           theMaxSamples,
                                           theRange,
-                                          theGeneratorDegree);
+                                          theGeneratorDegree,
+                                          theSelectDegree);
         if (theRange.UserBreak())
         {
           return {};
@@ -2041,6 +2162,44 @@ inline double ScrewHermiteError(double theRadius, double theStep, int theDegree)
                         : theRadius * std::pow(theStep, 6) / 46080.0;
 }
 
+//! Count angular Hermite spans using the same error bound and capacity as
+//! the actual ribbon construction. Zero denotes an infeasible candidate.
+inline int ScrewMotionSpanCount(double theRadius,
+                                double theAngle,
+                                double theTolerance,
+                                int    theDegree)
+{
+  const double aPi = std::acos(-1.0);
+  const double aStepLimit =
+    theRadius == 0.0
+      ? aPi / 4.0
+      : std::min(aPi / 4.0,
+                 theDegree == 3 ? std::sqrt(std::sqrt((384.0 * theTolerance) / theRadius))
+                                : std::sqrt(std::cbrt((46080.0 * theTolerance) / theRadius)));
+  const double aRequired = std::ceil(theAngle / aStepLimit);
+  if (!(aRequired <= 4096.0))
+  {
+    return 0;
+  }
+  int          aCount      = std::max(1, int(aRequired));
+  const double aStepMargin = 2.0 * std::numeric_limits<double>::epsilon() * theAngle;
+  if (theDegree == 5
+      && ScrewHermiteError(theRadius, theAngle / aCount + aStepMargin, theDegree) > theTolerance)
+  {
+    if (++aCount > 4096)
+    {
+      return 0;
+    }
+  }
+  const double aStep         = theAngle / aCount;
+  const double aTerminalStep = theAngle - (aCount - 1) * aStep;
+  if (theDegree == 5 && ScrewHermiteError(theRadius, aTerminalStep, theDegree) > theTolerance)
+  {
+    return 0;
+  }
+  return aCount;
+}
+
 //! Sweep a contact generator continuously along a screw motion. The
 //! generator's rational control polygon and weights are retained exactly.
 //! Cubic or quintic Hermite motion fits bound the approximation by
@@ -2052,7 +2211,8 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
   double                         theAngle,
   double                         theTolerance,
   const Message_ProgressRange&   theRange        = {},
-  int                            theMotionDegree = 5)
+  int                            theMotionDegree = 5,
+  bool                           theSelectDegree = false)
 {
   if (theRange.UserBreak())
   {
@@ -2082,30 +2242,18 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
     aRadius = std::max(aRadius, anOmega.Crossed(aDisplacement).Magnitude());
   }
 
-  const double aPi = std::acos(-1.0);
-  const double aStepLimit =
-    aRadius == 0.0
-      ? aPi / 4.0
-      : std::min(aPi / 4.0,
-                 theMotionDegree == 3 ? std::sqrt(std::sqrt((384.0 * theTolerance) / aRadius))
-                                      : std::sqrt(std::cbrt((46080.0 * theTolerance) / aRadius)));
-  const double aRequired = std::ceil(theAngle / aStepLimit);
-  if (!(aRequired <= 4096.0))
+  int aDegree = theMotionDegree;
+  if (theSelectDegree)
+  {
+    const int aCubicSpans   = ScrewMotionSpanCount(aRadius, theAngle, theTolerance, 3);
+    const int aQuinticSpans = ScrewMotionSpanCount(aRadius, theAngle, theTolerance, 5);
+    aDegree = SelectHermiteDegree(aCubicSpans, aQuinticSpans, 3, 5, theMotionDegree);
+  }
+  const int aCount =
+    aDegree == 0 ? 0 : ScrewMotionSpanCount(aRadius, theAngle, theTolerance, aDegree);
+  if (aCount == 0)
   {
     throw Standard_ConstructionError("Screw contact ribbon exceeded fitting capacity");
-  }
-  int aCount = std::max(1, int(aRequired));
-  // The last and intermediate stored angular knots can differ from the
-  // nominal step by roundoff. Reserve that margin before placing controls.
-  const double aStepMargin = 2.0 * std::numeric_limits<double>::epsilon() * theAngle;
-  if (theMotionDegree == 5
-      && ScrewHermiteError(aRadius, theAngle / aCount + aStepMargin, theMotionDegree)
-           > theTolerance)
-  {
-    if (++aCount > 4096)
-    {
-      throw Standard_ConstructionError("Screw contact ribbon exceeded fitting capacity");
-    }
   }
   const double aStep = theAngle / aCount;
 
@@ -2114,20 +2262,17 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
   for (int aSecondIndex = 0; aSecondIndex <= aCount; ++aSecondIndex)
   {
     aKnots(aSecondIndex + 1) = aSecondIndex == aCount ? theAngle : aSecondIndex * aStep;
-    if (theMotionDegree == 5 && aSecondIndex > 0
-        && ScrewHermiteError(aRadius,
-                             aKnots(aSecondIndex + 1) - aKnots(aSecondIndex),
-                             theMotionDegree)
+    if (aDegree == 5 && aSecondIndex > 0
+        && ScrewHermiteError(aRadius, aKnots(aSecondIndex + 1) - aKnots(aSecondIndex), aDegree)
              > theTolerance)
     {
       throw Standard_ConstructionError("Screw contact ribbon missed the fit tolerance");
     }
-    aMults(aSecondIndex + 1) =
-      aSecondIndex == 0 || aSecondIndex == aCount ? theMotionDegree + 1 : theMotionDegree;
+    aMults(aSecondIndex + 1) = aSecondIndex == 0 || aSecondIndex == aCount ? aDegree + 1 : aDegree;
   }
 
-  NCollection_Array2<gp_Pnt> aPoles(1, aGenerator->NbPoles(), 1, theMotionDegree * aCount + 1);
-  NCollection_Array2<double> aWeights(1, aGenerator->NbPoles(), 1, theMotionDegree * aCount + 1);
+  NCollection_Array2<gp_Pnt> aPoles(1, aGenerator->NbPoles(), 1, aDegree * aCount + 1);
+  NCollection_Array2<double> aWeights(1, aGenerator->NbPoles(), 1, aDegree * aCount + 1);
   for (int anIndex = 1; anIndex <= aGenerator->NbPoles(); ++anIndex)
   {
     if (theRange.UserBreak())
@@ -2142,12 +2287,12 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
     {
       const double aT        = aKnots(aSecondIndex + 1);
       const gp_Pnt aPosition = aPole.Rotated(theAxis, aT).Translated((theRise * aT) * anOmega);
-      const double aH        = theMotionDegree == 3 ? aStep : aT - aKnots(aSecondIndex);
+      const double aH        = aDegree == 3 ? aStep : aT - aKnots(aSecondIndex);
       const auto   aControls =
-        ScrewHermiteControls(aPrevious, aPosition, theAxis, theRise, aH, theMotionDegree);
-      for (int aControl = 1; aControl <= theMotionDegree; ++aControl)
+        ScrewHermiteControls(aPrevious, aPosition, theAxis, theRise, aH, aDegree);
+      for (int aControl = 1; aControl <= aDegree; ++aControl)
       {
-        const int aPoleIndex          = theMotionDegree * (aSecondIndex - 1) + aControl + 1;
+        const int aPoleIndex          = aDegree * (aSecondIndex - 1) + aControl + 1;
         aPoles(anIndex, aPoleIndex)   = aControls[aControl];
         aWeights(anIndex, aPoleIndex) = aGenerator->Weight(anIndex);
       }
@@ -2162,7 +2307,7 @@ inline occ::handle<Geom_BSplineSurface> FitScrewContactRibbon(
                                  aGenerator->Multiplicities(),
                                  aMults,
                                  aGenerator->Degree(),
-                                 theMotionDegree);
+                                 aDegree);
 }
 
 //! Retain the part of a planar contact chord without a strict local fold.

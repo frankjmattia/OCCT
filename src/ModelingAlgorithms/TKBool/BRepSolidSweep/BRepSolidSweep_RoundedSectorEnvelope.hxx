@@ -61,7 +61,8 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
   double                       theAngle,
   double                       theTolerance,
   const Message_ProgressRange& theRange           = {},
-  int                          theGeneratorDegree = 3)
+  int                          theGeneratorDegree = 3,
+  bool                         theSelectDegree    = false)
 {
   Message_ProgressScope aProgress(theRange, "Trim folded cap and fillet", 7);
   const auto            aRequire = [](bool theCondition, const char* theMessage) {
@@ -163,7 +164,8 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
                                                                       0.05 * theTolerance,
                                                                       513,
                                                                       aProgress.Next(),
-                                                                      theGeneratorDegree);
+                                                                      theGeneratorDegree,
+                                                                      theSelectDegree);
   occ::handle<Geom_BSplineCurve> aTorusGenerator;
   double                         aTorusU = 0.0;
   for (const auto& aCandidate : aTorusGenerators)
@@ -186,7 +188,9 @@ inline std::optional<RoundedCapPatch> BuildRoundedCapPatch(
                                                                   theRise,
                                                                   theAngle,
                                                                   0.05 * theTolerance,
-                                                                  aProgress.Next());
+                                                                  aProgress.Next(),
+                                                                  5,
+                                                                  theSelectDegree);
   if (theRange.UserBreak())
   {
     return {};
@@ -822,7 +826,8 @@ inline std::optional<RoundedConePatch> BuildRoundedConePatch(
   double                                theRise,
   double                                theAngle,
   double                                theTolerance,
-  const Message_ProgressRange&          theRange = {})
+  const Message_ProgressRange&          theRange        = {},
+  bool                                  theSelectDegree = false)
 {
   Message_ProgressScope aProgress(theRange, "Build rounded sector cone ribbon", 1);
   const auto            aRequire = [](bool theCondition, const char* theMessage) {
@@ -845,7 +850,9 @@ inline std::optional<RoundedConePatch> BuildRoundedConePatch(
                                                                  theRise,
                                                                  theAngle,
                                                                  0.05 * theTolerance,
-                                                                 aProgress.Next());
+                                                                 aProgress.Next(),
+                                                                 5,
+                                                                 theSelectDegree);
   if (theRange.UserBreak())
   {
     return {};

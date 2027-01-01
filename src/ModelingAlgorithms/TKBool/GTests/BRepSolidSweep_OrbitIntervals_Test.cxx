@@ -4407,8 +4407,11 @@ void CompareRegularContactDegrees(const TopoDS_Face&                     theFace
       BRepSolidSweep::FitRevolvedGenerators(theFace, theVelocity, aTolerance, 513, {}, 3);
     const auto aQuintic =
       BRepSolidSweep::FitRevolvedGenerators(theFace, theVelocity, aTolerance, 513, {}, 5);
+    const auto anAdaptive =
+      BRepSolidSweep::FitRevolvedGenerators(theFace, theVelocity, aTolerance, 513, {}, 5, true);
     ASSERT_EQ(aCubic.size(), 2u);
     ASSERT_EQ(aQuintic.size(), 2u);
+    ASSERT_EQ(anAdaptive.size(), 2u);
     for (double aSign : {-1., 1.})
     {
       gp_Pnt aStart;
@@ -4421,6 +4424,19 @@ void CompareRegularContactDegrees(const TopoDS_Face&                     theFace
                  : theCurves[1];
       };
       const auto aC = aBranch(aCubic), aD = aBranch(aQuintic);
+      const auto aE = aBranch(anAdaptive);
+      ASSERT_TRUE(aE->Degree() == 3 || aE->Degree() == 5);
+      const auto& aFixed = aE->Degree() == 3 ? aC : aD;
+      EXPECT_EQ(aE->NbKnots(), aFixed->NbKnots());
+      EXPECT_EQ(aE->NbPoles(), aFixed->NbPoles());
+      std::cout << theFamily << " adaptive degree=" << aE->Degree() << " tolerance=" << aTolerance
+                << " sign=" << aSign << " knots=" << aE->NbKnots() << " poles=" << aE->NbPoles()
+                << std::endl;
+      for (int aSample = 0; aSample < 31; ++aSample)
+      {
+        const double aParameter = (aSample + .371) / 31.;
+        EXPECT_LE(aE->Value(aParameter).Distance(aFixed->Value(aParameter)), 1.e-12);
+      }
       ASSERT_EQ(aD->Degree(), 5);
       ASSERT_EQ(aD->Continuity(), GeomAbs_C2);
       EXPECT_EQ(aD->NbPoles(), 3 * aD->NbKnots());
@@ -4551,6 +4567,174 @@ void CompareRegularContactDegrees(const TopoDS_Face&                     theFace
         }
       }
     }
+  }
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, AdaptiveContactDegreePlansWithoutAlternativeCurves)
+{
+  constexpr double aTolerance = 1.e-6;
+  for (double aScale : {1.e-8, 1.e-8 * 1.00001, 1.0, 1.00001})
+  {
+    const auto aBound = [&](double theLo, double theHi, int theDegree) {
+      const double aH = theHi - theLo;
+      // Exact sixth power y coordinate: fourth derivative <= 360 aScale,
+      // sixth derivative is 720 aScale.
+      return theDegree == 3 ? 360. * aScale * std::pow(aH, 4) / 384.
+                            : 720. * aScale * std::pow(aH, 6) / 46080.;
+    };
+    const int aCubic   = BRepSolidSweep::PredictContactSpans(aBound, aTolerance, 513, {}, false, 3);
+    const int aQuintic = BRepSolidSweep::PredictContactSpans(aBound, aTolerance, 513, {}, false, 5);
+    const int aExpectedDegree = aScale < 1.e-6 ? 3 : 5;
+    EXPECT_EQ(BRepSolidSweep::SelectHermiteDegree(aCubic, aQuintic, 2, 3, 5), aExpectedDegree);
+    int        aJetEvaluations = 0;
+    const auto aPoint  = [&](double theU) { return gp_Pnt(theU, aScale * std::pow(theU, 6), 0.); };
+    const auto aSample = [&](double theU, int) {
+      ++aJetEvaluations;
+      return BRepSolidSweep::RevolvedContactSample{
+        theU,
+        aPoint(theU),
+        gp_Vec(1., 6. * aScale * std::pow(theU, 5), 0.),
+        gp_Vec(0., 30. * aScale * std::pow(theU, 4), 0.)};
+    };
+    const auto aCurve = BRepSolidSweep::FitRegularContactGenerator(aPoint,
+                                                                   aSample,
+                                                                   aBound,
+                                                                   aTolerance,
+                                                                   513,
+                                                                   {},
+                                                                   "capacity",
+                                                                   "bound",
+                                                                   "residual",
+                                                                   false,
+                                                                   5,
+                                                                   true);
+    ASSERT_FALSE(aCurve.IsNull());
+    EXPECT_EQ(aCurve->Degree(), aExpectedDegree);
+    EXPECT_EQ(aCurve->NbKnots() - 1, aExpectedDegree == 3 ? aCubic : aQuintic);
+    EXPECT_EQ(aJetEvaluations, aCurve->NbKnots());
+    for (int aIndex = 0; aIndex < 127; ++aIndex)
+    {
+      const double aU = (aIndex + .371) / 127.;
+      EXPECT_LE(aCurve->Value(aU).Distance(aPoint(aU)), aTolerance);
+    }
+  }
+  EXPECT_EQ(BRepSolidSweep::SelectHermiteDegree(1, 1, 2, 3, 5), 3);
+  EXPECT_EQ(BRepSolidSweep::SelectHermiteDegree(3, 1, 2, 3, 5), 5);
+  EXPECT_EQ(BRepSolidSweep::SelectHermiteDegree(3, 1, 2, 3, 3), 3);
+  EXPECT_EQ(BRepSolidSweep::SelectHermiteDegree(0, 7, 2, 3, 3), 5);
+  EXPECT_EQ(BRepSolidSweep::SelectHermiteDegree(0, 0, 2, 3, 5), 0);
+  const auto aNonFinite = [](double, double, int) {
+    return std::numeric_limits<double>::infinity();
+  };
+  EXPECT_EQ(BRepSolidSweep::PredictContactSpans(aNonFinite, aTolerance, 513, {}, false, 3), -1);
+  const auto aTooCoarse = [](double, double, int) { return 1.; };
+  EXPECT_EQ(BRepSolidSweep::PredictContactSpans(aTooCoarse, aTolerance, 2, {}, false, 3), 0);
+
+  class CancelDuringPlanning : public Message_ProgressIndicator
+  {
+  public:
+    void Cancel() { myCancelled = true; }
+
+  protected:
+    bool UserBreak() override { return myCancelled; }
+
+    void Show(const Message_ProgressScope&, bool) override {}
+
+  private:
+    bool myCancelled = false;
+  };
+
+  const occ::handle<CancelDuringPlanning> aCancellation   = new CancelDuringPlanning;
+  int                                     aBoundCalls     = 0;
+  const auto                              aCancelledBound = [&](double, double, int) {
+    ++aBoundCalls;
+    aCancellation->Cancel();
+    return 0.;
+  };
+  EXPECT_EQ(BRepSolidSweep::PredictContactSpans(aCancelledBound,
+                                                aTolerance,
+                                                513,
+                                                aCancellation->Start(),
+                                                false,
+                                                3),
+            0);
+  EXPECT_EQ(aBoundCalls, 1);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, AdaptiveMotionSharesMixedDegreeBoundaries)
+{
+  const gp_Ax1     anAxis = gp::OX();
+  constexpr double aRise = .2, aTolerance = 1.e-7, aJoinTolerance = 1.e-5;
+  const gp_Pnt     aSource(0., 2., 0.);
+  const gp_Pnt     aNeighborSource =
+    aSource.Rotated(anAxis, .001).Translated((aRise * .001) * gp_Vec(anAxis.Direction()));
+  const auto aGenerator = GC_MakeSegment(aSource, aSource.Translated(gp_Vec(1., 0., 0.))).Value();
+  const auto aNeighborGenerator =
+    GC_MakeSegment(aNeighborSource, aNeighborSource.Translated(gp_Vec(0., 1., 0.))).Value();
+  const auto aShort =
+    BRepSolidSweep::FitScrewContactRibbon(aGenerator, anAxis, aRise, .01, aTolerance, {}, 5, true);
+  const auto aLong = BRepSolidSweep::FitScrewContactRibbon(aNeighborGenerator,
+                                                           anAxis,
+                                                           aRise,
+                                                           1.3,
+                                                           aTolerance,
+                                                           {},
+                                                           5,
+                                                           true);
+  ASSERT_FALSE(aShort.IsNull());
+  ASSERT_FALSE(aLong.IsNull());
+  EXPECT_EQ(aShort->VDegree(), 3);
+  EXPECT_EQ(aLong->VDegree(), 5);
+  EXPECT_EQ(aShort->NbVKnots() - 1, BRepSolidSweep::ScrewMotionSpanCount(2., .01, aTolerance, 3));
+  EXPECT_NE(aShort->NbVKnots(), aLong->NbVKnots());
+  const TopoDS_Face aShortFace = BRepBuilderAPI_MakeFace(aShort, 1.e-7).Face();
+  const TopoDS_Face aLongFace  = BRepBuilderAPI_MakeFace(aLong, 1.e-7).Face();
+  const double      aShortU = aShort->UKnot(1), aLongU = aLong->UKnot(1);
+  const TopoDS_Edge aShared = BRepSolidSweep::MakeScrewContactJoinEdge(aShortFace,
+                                                                       aShortU,
+                                                                       {0., .01},
+                                                                       aLongFace,
+                                                                       aLongU,
+                                                                       {0., 1.3},
+                                                                       aSource,
+                                                                       anAxis,
+                                                                       aRise,
+                                                                       .001,
+                                                                       aJoinTolerance);
+  ASSERT_FALSE(aShared.IsNull());
+  const BRepAdaptor_Curve aCurve(aShared);
+  for (const TopoDS_Face& aSupport : {aShortFace, aLongFace})
+  {
+    double     aFirst, aLast;
+    const auto aPCurve = BRep_Tool::CurveOnSurface(aShared, aSupport, aFirst, aLast);
+    ASSERT_FALSE(aPCurve.IsNull());
+    const BRepAdaptor_Surface aSurface(aSupport);
+    for (int aSample = 0; aSample < 31; ++aSample)
+    {
+      const double   aParameter = aFirst + (aLast - aFirst) * (aSample + .371) / 31.;
+      const gp_Pnt2d aUV        = aPCurve->Value(aParameter);
+      EXPECT_LE(aCurve.Value(aParameter).Distance(aSurface.Value(aUV.X(), aUV.Y())),
+                aJoinTolerance);
+    }
+  }
+  const auto anAligned =
+    BRepSolidSweep::FitScrewContactRibbon(aGenerator, anAxis, aRise, .01, aTolerance, {}, 5);
+  const TopoDS_Face anAlignedFace = BRepBuilderAPI_MakeFace(anAligned, 1.e-7).Face();
+  const TopoDS_Edge anIso         = BRepBuilderAPI_MakeEdge(aShort->UIso(aShortU), 0., .01).Edge();
+  BRepSolidSweep::FiniteTopology::AttachIso(anIso,
+                                            anAlignedFace,
+                                            gp_Pnt2d(anAligned->UKnot(1), 0.),
+                                            gp_Pnt2d(anAligned->UKnot(1), .01),
+                                            aJoinTolerance);
+  double     aFirst, aLast;
+  const auto aPCurve = BRep_Tool::CurveOnSurface(anIso, anAlignedFace, aFirst, aLast);
+  ASSERT_FALSE(aPCurve.IsNull());
+  for (int aSample = 0; aSample < 31; ++aSample)
+  {
+    const double   aParameter = aFirst + (aLast - aFirst) * (aSample + .371) / 31.;
+    const gp_Pnt2d aUV        = aPCurve->Value(aParameter);
+    EXPECT_LE(aShort->Value(aShortU, aParameter).Distance(anAligned->Value(aUV.X(), aUV.Y())),
+              aJoinTolerance);
   }
 }
 

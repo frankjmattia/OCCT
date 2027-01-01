@@ -1077,7 +1077,9 @@ inline TopoDS_Solid BuildRoundedCylinderEnvelope(const RoundedCylinderSector&   
                                                 ContactVelocity::Screw(theAxis, theRise),
                                                 0.05 * theTolerance,
                                                 513,
-                                                aProgress.Next());
+                                                aProgress.Next(),
+                                                3,
+                                                true);
   if (!aProgress.More())
   {
     return {};
@@ -1095,7 +1097,9 @@ inline TopoDS_Solid BuildRoundedCylinderEnvelope(const RoundedCylinderSector&   
                                              theRise,
                                              theAngle,
                                              0.05 * theTolerance,
-                                             aProgress.Next());
+                                             aProgress.Next(),
+                                             5,
+                                             true);
   if (!aProgress.More())
   {
     return {};

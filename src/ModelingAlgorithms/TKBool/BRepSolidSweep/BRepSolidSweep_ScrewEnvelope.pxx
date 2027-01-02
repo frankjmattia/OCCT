@@ -625,6 +625,245 @@ public:
                            + aP.r * (std::cos(aPhi) * radialX + std::sin(aPhi) * radialY));
   }
 
+  //! Interval enclosure of a regular analytical contact generator and its
+  //! derivative in the eased meridian parameter. Merged roots are unresolved
+  //! and require a separate local parameterization.
+  std::optional<BRepSolidSweep::OrbitSupportIsolation::SeriesVector<2>> ContactPointBounds(
+    int                                       thePart,
+    double                                    theA,
+    double                                    theB,
+    int                                       theBranch,
+    BRepSolidSweep::TorusContactFit::Interval theU) const
+  {
+    using namespace BRepSolidSweep::TorusContactFit;
+    auto aBounds = ContactPointSeries(thePart, theA, theB, theBranch, theU);
+    if (!aBounds || theU.Low == theU.High)
+    {
+      return aBounds;
+    }
+    const double aMid    = theU.Low + (theU.High - theU.Low) / 2.0;
+    const auto   aCenter = ContactPointSeries(thePart, theA, theB, theBranch, Interval(aMid));
+    if (!aCenter)
+    {
+      return std::nullopt;
+    }
+    for (std::size_t anIndex = 0; anIndex < aBounds->size(); ++anIndex)
+    {
+      auto&          aCoordinate = (*aBounds)[anIndex];
+      const Interval aMeanValue = (*aCenter)[anIndex][0] + aCoordinate[1] * (theU - Interval(aMid));
+      aCoordinate[0].Low        = std::max(aCoordinate[0].Low, aMeanValue.Low);
+      aCoordinate[0].High       = std::min(aCoordinate[0].High, aMeanValue.High);
+      if (!(aCoordinate[0].Low <= aCoordinate[0].High))
+      {
+        return std::nullopt;
+      }
+    }
+    return aBounds;
+  }
+
+  std::optional<BRepSolidSweep::OrbitSupportIsolation::SeriesVector<2>> ContactPointSeries(
+    int                                       thePart,
+    double                                    theA,
+    double                                    theB,
+    int                                       theBranch,
+    BRepSolidSweep::TorusContactFit::Interval theU) const
+  {
+    using namespace BRepSolidSweep::TorusContactFit;
+    using namespace BRepSolidSweep::OrbitSupportIsolation;
+    using ContactSeries = Series<2>;
+    if (!(theA >= 0.0 && theA < theB && theB <= 1.0)
+        || !(theU.Low >= 0.0 && theU.Low <= theU.High && theU.High <= 1.0)
+        || (theBranch != -1 && theBranch != 1))
+    {
+      return std::nullopt;
+    }
+    const ContactSeries aOne{Interval(1.0), Interval()};
+    const auto&         aBand    = bands[thePart];
+    const auto&         aSurface = *aBand.Surface;
+    const ContactSeries aParameter{theU, Interval(1.0)};
+    const auto [anEasedSin, anEasedCos] = SinCos(Interval(THE_PI) * aParameter);
+    const ContactSeries aStation =
+      Interval(theA) * aOne
+      + (Interval(theB) - Interval(theA)) * Interval(0.5) * (aOne - anEasedCos);
+    const ContactSeries aV =
+      Interval(aSurface.FirstVParameter()) * aOne
+      + (Interval(aSurface.LastVParameter()) - Interval(aSurface.FirstVParameter())) * aStation;
+    gp_Ax3        aFrame;
+    ContactSeries aZ, aRadius, aNormalZ, aNormalR;
+    switch (aSurface.GetType())
+    {
+      case GeomAbs_Cylinder: {
+        const gp_Cylinder aCylinder = aSurface.Cylinder();
+        aFrame                      = aCylinder.Position();
+        aZ                          = aV;
+        aRadius                     = Interval(aCylinder.Radius()) * aOne;
+        aNormalZ                    = ContactSeries{};
+        aNormalR                    = aOne;
+        break;
+      }
+      case GeomAbs_Cone: {
+        const gp_Cone aCone     = aSurface.Cone();
+        aFrame                  = aCone.Position();
+        const auto [aSin, aCos] = SinCos(Interval(aCone.SemiAngle()) * aOne);
+        aZ                      = aV * aCos;
+        aRadius                 = Interval(aCone.RefRadius()) * aOne + aV * aSin;
+        aNormalZ                = Interval(-1.0) * aSin;
+        aNormalR                = aCos;
+        break;
+      }
+      case GeomAbs_Torus: {
+        const gp_Torus aTorus   = aSurface.Torus();
+        aFrame                  = aTorus.Position();
+        const auto [aSin, aCos] = SinCos(aV);
+        aZ                      = Interval(aTorus.MinorRadius()) * aSin;
+        aRadius  = Interval(aTorus.MajorRadius()) * aOne + Interval(aTorus.MinorRadius()) * aCos;
+        aNormalZ = aSin;
+        aNormalR = aCos;
+        break;
+      }
+      default:
+        return std::nullopt;
+    }
+    if (!(aRadius[0].Low > 0.0))
+    {
+      return std::nullopt;
+    }
+    // The parametric normal reverses when the frame or face orientation
+    // reverses. The profile uses the oriented, normalized D1 cross product.
+    const Interval aSense(aFrame.Direct() != aBand.Reversed ? 1.0 : -1.0);
+    aNormalZ = aSense * aNormalZ;
+    aNormalR = aSense * aNormalR;
+    return ContactPointFromProfile(aFrame, aBand.U, aZ, aRadius, aNormalZ, aNormalR, theBranch);
+  }
+
+  std::optional<BRepSolidSweep::OrbitSupportIsolation::SeriesVector<2>> ContactPointFromProfile(
+    const gp_Ax3&                                     theFrame,
+    double                                            theU,
+    const BRepSolidSweep::TorusContactFit::Series<2>& theZ,
+    const BRepSolidSweep::TorusContactFit::Series<2>& theRadius,
+    const BRepSolidSweep::TorusContactFit::Series<2>& theNormalZ,
+    const BRepSolidSweep::TorusContactFit::Series<2>& theNormalR,
+    int                                               theBranch) const
+  {
+    using namespace BRepSolidSweep::TorusContactFit;
+    using namespace BRepSolidSweep::OrbitSupportIsolation;
+    using ContactSeries = Series<2>;
+    const ContactSeries aOne{Interval(1.0), Interval()};
+    const auto [aSinU, aCosU] = SinCos(Interval(theU) * aOne);
+    const Vector aFrameAxis   = Coordinates(theFrame.Direction().XYZ());
+    const Vector aFrameX      = Coordinates(theFrame.XDirection().XYZ());
+    const Vector aFrameY      = Coordinates(theFrame.YDirection().XYZ());
+    const Vector aFrameOrigin =
+      Subtract(Coordinates(theFrame.Location().XYZ()), Coordinates(base.XYZ()));
+    const Vector    aBodyAxis = Coordinates(axis.XYZ());
+    SeriesVector<2> anOffset, aNormal;
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+      const Interval aRadial = aCosU[0] * aFrameX[i] + aSinU[0] * aFrameY[i];
+      anOffset[i]            = aFrameOrigin[i] * aOne + aFrameAxis[i] * theZ + aRadial * theRadius;
+      aNormal[i]             = aFrameAxis[i] * theNormalZ + aRadial * theNormalR;
+    }
+    const ContactSeries aZ = Dot(anOffset, aBodyAxis);
+    SeriesVector<2>     aRadial;
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+      aRadial[i] = anOffset[i] - aBodyAxis[i] * aZ;
+    }
+    const auto aRadialSquare = Dot(aRadial, aRadial);
+    const auto aNormalSquare = Dot(aNormal, aNormal);
+    if (!(aRadialSquare[0].Low > 0.0) || !(aNormalSquare[0].Low > 0.0))
+    {
+      return std::nullopt;
+    }
+    const auto aRadius       = SquareRoot(aRadialSquare);
+    const auto aNormalLength = SquareRoot(aNormalSquare);
+    const auto aNz           = Divide(Dot(aNormal, aBodyAxis), aNormalLength);
+    const auto aNr           = Divide(Dot(aNormal, aRadial), aRadius * aNormalLength);
+    return ContactPointFromMeridian(aZ, aRadius, aNz, aNr, theBranch);
+  }
+
+  std::optional<BRepSolidSweep::OrbitSupportIsolation::SeriesVector<2>> ContactPointFromMeridian(
+    const BRepSolidSweep::TorusContactFit::Series<2>& theZ,
+    const BRepSolidSweep::TorusContactFit::Series<2>& theRadius,
+    const BRepSolidSweep::TorusContactFit::Series<2>& theNz,
+    const BRepSolidSweep::TorusContactFit::Series<2>& theNr,
+    int                                               theBranch) const
+  {
+    using namespace BRepSolidSweep::TorusContactFit;
+    using namespace BRepSolidSweep::OrbitSupportIsolation;
+    const Series<2> aOne{Interval(1.0), Interval()};
+    const Vector    aWorldBase = Coordinates(base.XYZ());
+    const Vector    aVertical  = Coordinates(vertical.XYZ());
+    const Vector    aBodyAxis  = Coordinates(axis.XYZ());
+    const Vector    anX        = Coordinates(radialX.XYZ());
+    const Vector    anY        = Coordinates(radialY.XYZ());
+    const Vector    aCross =
+      Cross(aVertical, Subtract(aWorldBase, Coordinates(rotation.Location().XYZ())));
+    const Vector aLinear = Scale(aVertical, Interval(rise));
+    const Vector aReference{aCross[0] + aLinear[0], aCross[1] + aLinear[1], aCross[2] + aLinear[2]};
+    const Vector aStationAxis = Cross(aVertical, aBodyAxis);
+    const auto   aA      = theNr * (Dot(anX, aReference) * aOne + Dot(anX, aStationAxis) * theZ)
+                           + Dot(aBodyAxis, Cross(aVertical, anX)) * (theNz * theRadius);
+    const auto   aB      = theNr * (Dot(anY, aReference) * aOne + Dot(anY, aStationAxis) * theZ)
+                           + Dot(aBodyAxis, Cross(aVertical, anY)) * (theNz * theRadius);
+    const auto   aC      = Dot(aBodyAxis, aReference) * theNz;
+    const auto   aSquare = aA * aA + aB * aB;
+    const auto   aGap    = aSquare - aC * aC;
+    if (!(aSquare[0].Low > 0.0) || !(aGap[0].Low > 0.0))
+    {
+      return std::nullopt;
+    }
+    const auto      aRoot = Interval(theBranch) * SquareRoot(aGap);
+    const auto      aCos  = Divide(Interval(-1.0) * (aC * aA) - aRoot * aB, aSquare);
+    const auto      aSin  = Divide(Interval(-1.0) * (aC * aB) + aRoot * aA, aSquare);
+    SeriesVector<2> aPoint;
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+      aPoint[i] =
+        aWorldBase[i] * aOne + aBodyAxis[i] * theZ + theRadius * (anX[i] * aCos + anY[i] * aSin);
+    }
+    return aPoint;
+  }
+
+  std::optional<std::array<BRepSolidSweep::TorusContactFit::Series<2>, 2>> ContactKeyBounds(
+    int                                       thePart,
+    double                                    theA,
+    double                                    theB,
+    int                                       theBranch,
+    BRepSolidSweep::TorusContactFit::Interval theU) const
+  {
+    using namespace BRepSolidSweep::TorusContactFit;
+    using namespace BRepSolidSweep::OrbitSupportIsolation;
+    const auto aPoint = ContactPointBounds(thePart, theA, theB, theBranch, theU);
+    if (!aPoint || rise == 0.0 || !std::isfinite(rise))
+    {
+      return std::nullopt;
+    }
+    const gp_Ax2    aFrame(rotation.Location(), rotation.Direction());
+    const Vector    anOrigin = Coordinates(aFrame.Location().XYZ());
+    const Series<2> aOne{Interval(1.0), Interval()};
+    SeriesVector<2> aDisplacement;
+    for (std::size_t anIndex = 0; anIndex < 3; ++anIndex)
+    {
+      aDisplacement[anIndex] = (*aPoint)[anIndex] - anOrigin[anIndex] * aOne;
+    }
+    const auto     anAxial = Dot(aDisplacement, Coordinates(aFrame.Direction().XYZ()));
+    const auto     anX     = Dot(aDisplacement, Coordinates(aFrame.XDirection().XYZ()));
+    const auto     anY     = Dot(aDisplacement, Coordinates(aFrame.YDirection().XYZ()));
+    const Interval aSign(rise > 0.0 ? 1.0 : -1.0);
+    const auto     aPhase         = Divide(aSign * anAxial, Interval(std::abs(rise)) * aOne);
+    const double   anAngularLimit = 1.0 / (64.0 * std::numeric_limits<double>::epsilon());
+    if (!std::isfinite(aPhase[0].Low) || !std::isfinite(aPhase[0].High)
+        || !(aPhase[0].AbsMax() < anAngularLimit) || !std::isfinite(aPhase[1].Low)
+        || !std::isfinite(aPhase[1].High))
+    {
+      return std::nullopt;
+    }
+    const auto [aSin, aCos] = SinCos(aPhase);
+    return std::array<Series<2>, 2>{aCos * anX + aSin * anY,
+                                    Interval(-1.0) * (aSin * anX) + aCos * anY};
+  }
+
   struct EndpointClearance
   {
     double distance;

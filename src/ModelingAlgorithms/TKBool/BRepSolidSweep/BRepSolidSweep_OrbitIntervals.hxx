@@ -4174,6 +4174,9 @@ namespace OrbitSupportIsolation
 using namespace TorusContactFit;
 using Vector = std::array<Interval, 3>;
 
+template <std::size_t N>
+using SeriesVector = std::array<Series<N>, 3>;
+
 inline Vector Coordinates(const gp_XYZ& theXYZ)
 {
   return {Interval(theXYZ.X()), Interval(theXYZ.Y()), Interval(theXYZ.Z())};
@@ -4194,6 +4197,18 @@ inline Interval Dot(const Vector& theA, const Vector& theB)
   return theA[0] * theB[0] + theA[1] * theB[1] + theA[2] * theB[2];
 }
 
+template <std::size_t N>
+inline Series<N> Dot(const SeriesVector<N>& theA, const Vector& theB)
+{
+  return theB[0] * theA[0] + theB[1] * theA[1] + theB[2] * theA[2];
+}
+
+template <std::size_t N>
+inline Series<N> Dot(const SeriesVector<N>& theA, const SeriesVector<N>& theB)
+{
+  return theA[0] * theB[0] + theA[1] * theB[1] + theA[2] * theB[2];
+}
+
 inline Vector Cross(const Vector& theA, const Vector& theB)
 {
   return {theA[1] * theB[2] - theA[2] * theB[1],
@@ -4208,6 +4223,50 @@ inline int Sign(const Interval& theValue)
     return 0;
   }
   return theValue.Low > 0.0 ? 1 : theValue.High < 0.0 ? -1 : 0;
+}
+
+//! Prove a unique zero by a strict interval contraction on the parameter box.
+inline bool CertifyRootContraction(Interval                                      theU,
+                                   Interval                                      theV,
+                                   double                                        theMidU,
+                                   double                                        theMidV,
+                                   const std::array<Interval, 2>&                theError,
+                                   const std::array<std::array<Interval, 2>, 2>& theJacobian)
+{
+  const auto aMid = [](Interval theValue) {
+    return theValue.Low + (theValue.High - theValue.Low) / 2.0;
+  };
+  const double aA = aMid(theJacobian[0][0]), aB = aMid(theJacobian[0][1]);
+  const double aC = aMid(theJacobian[1][0]), aD = aMid(theJacobian[1][1]);
+  const double aDet = aA * aD - aB * aC;
+  if (!std::isfinite(aDet) || aDet == 0.0)
+  {
+    return false;
+  }
+  const std::array<std::array<Interval, 2>, 2> anInverse{
+    {{Interval(aD / aDet), Interval(-aB / aDet)}, {Interval(-aC / aDet), Interval(aA / aDet)}}};
+  const std::array<Interval, 2> aBox{theU, theV};
+  const std::array<Interval, 2> aCenter{Interval(theMidU), Interval(theMidV)};
+  const std::array<Interval, 2> aDisplacement{theU - aCenter[0], theV - aCenter[1]};
+  for (std::size_t anIndex = 0; anIndex < 2; ++anIndex)
+  {
+    Interval anImage =
+      aCenter[anIndex] - anInverse[anIndex][0] * theError[0] - anInverse[anIndex][1] * theError[1];
+    Interval aNorm;
+    for (std::size_t aColumn = 0; aColumn < 2; ++aColumn)
+    {
+      const Interval aResidual = Interval(anIndex == aColumn ? 1.0 : 0.0)
+                                 - anInverse[anIndex][0] * theJacobian[0][aColumn]
+                                 - anInverse[anIndex][1] * theJacobian[1][aColumn];
+      aNorm                    = aNorm + Interval(aResidual.AbsMax());
+      anImage                  = anImage + aResidual * aDisplacement[aColumn];
+    }
+    if (!(aNorm.High < 1.0 && anImage.Low > aBox[anIndex].Low && anImage.High < aBox[anIndex].High))
+    {
+      return false;
+    }
+  }
+  return true;
 }
 
 //! Implicit support equation and its derivative over a screw-angle interval.
@@ -4593,6 +4652,17 @@ struct OrbitTrace
   bool                                    UsedNearAxisApproximation = false;
 };
 
+//! A strict source-interior witness establishes swept interior. Exterior
+//! requires complete support discovery and a resolved classification of
+//! every interval. A finite boundary witness alone does not prove exterior.
+enum class OrbitOccupancyState
+{
+  Interior,
+  Exterior,
+  SourceBoundaryContact,
+  Indeterminate
+};
+
 //! Intersect the stationary solid with an exact screw orbit in an angular window.
 class OrbitIntersector
 {
@@ -4940,6 +5010,64 @@ public:
       anOccupied.push_back({anInterval.First, anInterval.Last});
     }
     return anOccupied;
+  }
+
+  //! Classify the swept membership of a point while retaining the evidence
+  //! needed to trace exposure transitions. An empty legacy interval result
+  //! alone is insufficient to establish exterior membership. Intersection
+  //! or solid classification failures report an explicit exception.
+  OrbitOccupancyState Classify(const gp_Pnt& thePoint,
+                               const gp_Ax1& theAxis,
+                               double        theRise,
+                               double        theFirst,
+                               double        theLast,
+                               OrbitTrace&   theTrace)
+  {
+    Occupied(thePoint, theAxis, theRise, theFirst, theLast, true, &theTrace);
+    const gp_Vec anAxis(theAxis.Direction());
+    const auto   aStateAt = [&](double theLag) {
+      myClassifier.Perform(
+        thePoint.Rotated(theAxis, theLag).Translated((theRise * theLag) * anAxis),
+        myTolerance);
+      return myClassifier.Rejected() ? TopAbs_UNKNOWN : myClassifier.State();
+    };
+    const auto aFirstState = aStateAt(theFirst);
+    const auto aLastState  = aStateAt(theLast);
+    if (aFirstState == TopAbs_IN || aLastState == TopAbs_IN)
+    {
+      return OrbitOccupancyState::Interior;
+    }
+    bool hasUnverifiedWitness = false;
+    for (const auto& aSpan : theTrace.Spans)
+    {
+      if (aSpan.State != TopAbs_IN)
+      {
+        continue;
+      }
+      if (aSpan.WitnessLag && aStateAt(*aSpan.WitnessLag) == TopAbs_IN)
+      {
+        return OrbitOccupancyState::Interior;
+      }
+      hasUnverifiedWitness = true;
+    }
+    if (hasUnverifiedWitness || aFirstState == TopAbs_UNKNOWN || aLastState == TopAbs_UNKNOWN
+        || theTrace.UsedNearAxisApproximation || !theTrace.UnresolvedPlanarEvents.IsEmpty()
+        || !theTrace.UnresolvedNonplanarEvents.IsEmpty()
+        || !theTrace.UnresolvedClassification.IsEmpty())
+    {
+      return OrbitOccupancyState::Indeterminate;
+    }
+    if (!theTrace.Hits.IsEmpty())
+    {
+      // A transverse regular-face crossing requires an interior interval
+      // on one side. Missing that witness is contradictory evidence.
+      return OrbitOccupancyState::Indeterminate;
+    }
+    if (aFirstState == TopAbs_ON || aLastState == TopAbs_ON)
+    {
+      return OrbitOccupancyState::SourceBoundaryContact;
+    }
+    return OrbitOccupancyState::Exterior;
   }
 
 private:

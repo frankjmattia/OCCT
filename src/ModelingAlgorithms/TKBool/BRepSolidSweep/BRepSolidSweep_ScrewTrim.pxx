@@ -500,6 +500,52 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
 
   std::vector<LateralJoin> backJoins;
 
+  //! Prove that two nearby numerical refinements refer to the same isolated
+  //! orbit-key intersection. The interval Newton contraction uses the
+  //! original analytical contact generators, not their fitted ribbons.
+  bool sameIsolatedJoin(const LateralJoin& theJoin,
+                        double             theU,
+                        double             theV,
+                        double             theNeighborhood) const
+  {
+    using namespace BRepSolidSweep::TorusContactFit;
+    const Interval aU = Enclose(std::min(theJoin.u, theU) - theNeighborhood,
+                                std::max(theJoin.u, theU) + theNeighborhood);
+    const Interval aV = Enclose(std::min(theJoin.v, theV) - theNeighborhood,
+                                std::max(theJoin.v, theV) + theNeighborhood);
+    if (!(aU.Low > 0.0 && aU.High < 1.0 && aV.Low > 0.0 && aV.High < 1.0))
+    {
+      return false;
+    }
+    const double aMidU   = aU.Low + (aU.High - aU.Low) / 2.0;
+    const double aMidV   = aV.Low + (aV.High - aV.Low) / 2.0;
+    const auto   aBounds = [&](const InputPatch& thePatch, Interval theRange) {
+      return ContactKeyBounds(thePatch.part,
+                              thePatch.first,
+                              thePatch.last,
+                              thePatch.side,
+                              theRange);
+    };
+    const auto anA   = aBounds(*theJoin.first, aU);
+    const auto aB    = aBounds(*theJoin.second, aV);
+    const auto aMidA = aBounds(*theJoin.first, Interval(aMidU));
+    const auto aMidB = aBounds(*theJoin.second, Interval(aMidV));
+    if (!anA || !aB || !aMidA || !aMidB)
+    {
+      return false;
+    }
+    const std::array<Interval, 2>                anError{(*aMidA)[0][0] - (*aMidB)[0][0],
+                                                         (*aMidA)[1][0] - (*aMidB)[1][0]};
+    const std::array<std::array<Interval, 2>, 2> aJacobian{
+      {{(*anA)[0][1], Interval(-1.0) * (*aB)[0][1]}, {(*anA)[1][1], Interval(-1.0) * (*aB)[1][1]}}};
+    return BRepSolidSweep::OrbitSupportIsolation::CertifyRootContraction(aU,
+                                                                         aV,
+                                                                         aMidU,
+                                                                         aMidV,
+                                                                         anError,
+                                                                         aJacobian);
+  }
+
   void findBackTrimJoins(const TopoDS_Solid& theBody)
   {
     // Removing the axial advance and rotation maps each screw orbit to one
@@ -633,6 +679,22 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
             if (anA.patch->part >= 0 && aB.patch->part >= 0 && aSidesA[0] != aSidesA[1]
                 && aSidesB[0] != aSidesB[1])
             {
+              // Different polyline intersections can refine to the same contact root.
+              constexpr double aRootTolerance = 1e-9;
+              const bool       isDuplicate =
+                std::any_of(backJoins.begin(), backJoins.end(), [&](const auto& theJoin) {
+                  return theJoin.first == anA.patch && theJoin.second == aB.patch
+                         && std::abs(theJoin.u - aU) <= aRootTolerance
+                         && std::abs(theJoin.v - aV) <= aRootTolerance
+                         && std::abs(theJoin.lag - aLag) <= aRootTolerance
+                         && theJoin.keepLowFirst == (aSidesA[0] == 'E')
+                         && theJoin.keepLowSecond == (aSidesB[0] == 'E')
+                         && sameIsolatedJoin(theJoin, aU, aV, aRootTolerance);
+                });
+              if (isDuplicate)
+              {
+                continue;
+              }
               backJoins.push_back(
                 {anA.patch, aB.patch, aU, aV, aLag, aSidesA[0] == 'E', aSidesB[0] == 'E'});
             }

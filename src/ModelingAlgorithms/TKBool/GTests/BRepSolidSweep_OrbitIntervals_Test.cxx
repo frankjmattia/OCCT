@@ -365,6 +365,43 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, CurvedScrewOrbitClassifiesResolvedPeriod
   EXPECT_NEAR(anInside.Y(), 5.069, 1e-12);
 }
 
+TEST(BRepSolidSweep_OrbitIntervalsTest, OrbitClassificationDistinguishesUnresolvedContact)
+{
+  const gp_Ax1 anAxis(gp::Origin(), gp::DZ());
+  const gp_Pnt aPoint(1.0, 0.0, 0.0);
+  const auto   aSolid = BRepPrimAPI_MakeBox(gp_Pnt(1.0, -0.2, -0.2), gp_Pnt(1.5, 0.2, 0.2)).Solid();
+  BRepSolidSweep::OrbitIntersector anOracle(aSolid, 1e-7);
+  BRepSolidSweep::OrbitTrace       aTrace;
+  using State = BRepSolidSweep::OrbitOccupancyState;
+  EXPECT_EQ(anOracle.Classify(aPoint, anAxis, 0.0, -1.0, 1.0, aTrace), State::Indeterminate);
+  EXPECT_EQ(anOracle.Classify(gp_Pnt(0.9, 0.0, 0.0), anAxis, 0.0, -1.0, 1.0, aTrace),
+            State::Exterior);
+  EXPECT_EQ(anOracle.Classify(gp_Pnt(1.1, 0.0, 0.0), anAxis, 0.0, -1.0, 1.0, aTrace),
+            State::Interior);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, OrbitKeyContractionDistinguishesNearbyRoots)
+{
+  using namespace BRepSolidSweep::OrbitSupportIsolation;
+  const double aGap = 1.0e-8;
+  // F(u, v) = (u^2 - gap^2, v). Each small box around one root
+  // contracts, while a box containing both roots cannot certify uniqueness.
+  const std::array<Interval, 2> anError{Interval(), Interval()};
+  const auto                    aJacobian = [](Interval theU) {
+    return std::array<std::array<Interval, 2>, 2>{
+      {{Interval(2.0) * theU, Interval()}, {Interval(), Interval(1.0)}}};
+  };
+  const Interval aV(-aGap, aGap);
+  for (double aRoot : {-aGap, aGap})
+  {
+    const Interval aU(aRoot - 0.1 * aGap, aRoot + 0.1 * aGap);
+    EXPECT_TRUE(CertifyRootContraction(aU, aV, aRoot, 0.0, anError, aJacobian(aU)));
+  }
+  const Interval                aBoth(-2.0 * aGap, 2.0 * aGap);
+  const std::array<Interval, 2> aBothError{Interval(-aGap * aGap), Interval()};
+  EXPECT_FALSE(CertifyRootContraction(aBoth, aV, 0.0, 0.0, aBothError, aJacobian(aBoth)));
+}
+
 TEST(BRepSolidSweep_OrbitIntervalsTest, RoundedSectorReadsSharedTopology)
 {
   const double aPi          = std::acos(-1.0);

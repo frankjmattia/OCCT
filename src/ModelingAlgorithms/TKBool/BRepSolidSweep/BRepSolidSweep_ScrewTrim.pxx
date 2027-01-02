@@ -1081,6 +1081,15 @@ struct IntersectingScrewEnvelope : ScrewEnvelope
               {
                 return RealLast();
               }
+              // A projection can approximate the edge while covering only part of its range.
+              const double aParameterTolerance = Precision::PConfusion();
+              if (theProjected->IsPeriodic()
+                    ? aTo - aFrom > theProjected->Period() + aParameterTolerance
+                    : aFrom < theProjected->FirstParameter() - aParameterTolerance
+                        || aTo > theProjected->LastParameter() + aParameterTolerance)
+              {
+                return RealLast();
+              }
               double aResidual = 0.0;
               for (int anIndex = 0; anIndex <= 64; ++anIndex)
               {

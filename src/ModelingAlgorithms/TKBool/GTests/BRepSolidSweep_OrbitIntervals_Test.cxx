@@ -2300,7 +2300,7 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
             continue;
           }
           ++aRootCount;
-          const gp_Pnt aPoint = ElSLib::Value(*aRoot, aV, aConeSupport);
+          const gp_Pnt aPoint           = ElSLib::Value(*aRoot, aV, aConeSupport);
           const auto   aConeContactBand = BRepSolidSweep::FiniteContactBand(
             anOracle.Occupied(aPoint, anAxis, aRise, -anAngle, anAngle, true),
             anAngle);
@@ -2841,9 +2841,9 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       ASSERT_FALSE(anEntryCurve.IsNull());
       for (int anIndex = 1; anIndex <= 29; ++anIndex)
       {
-        const double aLag       = aBackEntry * anIndex / 30.;
-        const auto   aRoot      = aBackLine.Evaluate(Jet(aLag));
-        const double aFraction  = aRoot.Fraction.Value.Mid();
+        const double aLag      = aBackEntry * anIndex / 30.;
+        const auto   aRoot     = aBackLine.Evaluate(Jet(aLag));
+        const double aFraction = aRoot.Fraction.Value.Mid();
         const gp_Pnt aBackGeneratorPoint =
           aBackRoot.Translated(aFraction * gp_Vec(aBackRoot, aBackRim));
         const auto aBackContactBand = BRepSolidSweep::FiniteContactBand(
@@ -3604,10 +3604,10 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       EXPECT_TRUE(BRepCheck_Analyzer(anOrientedHighRadial).IsValid());
       for (int anIndex = 1; anIndex < 19; ++anIndex)
       {
-        const double aD         = aJD * anIndex / 19.;
-        const double aLag       = aRadialTorusBranch.Root(aD);
-        const auto   aRoot      = aRadialTorusBranch.Evaluate(Jet(aD), Jet(aLag));
-        const double aRadius    = aRoot.Radius.Value.Mid();
+        const double aD                    = aJD * anIndex / 19.;
+        const double aLag                  = aRadialTorusBranch.Root(aD);
+        const auto   aRoot                 = aRadialTorusBranch.Evaluate(Jet(aD), Jet(aLag));
+        const double aRadius               = aRoot.Radius.Value.Mid();
         const gp_Pnt aRadialGeneratorPoint = aBase.Translated(aRadius * aHighRadialDirection);
         const auto   aRadialContactBand    = BRepSolidSweep::FiniteContactBand(
           anOracle.Occupied(aRadialGeneratorPoint, anAxis, aRise, -anAngle, anAngle, true),

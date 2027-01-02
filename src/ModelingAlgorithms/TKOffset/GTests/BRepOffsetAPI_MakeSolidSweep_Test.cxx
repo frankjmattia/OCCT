@@ -1095,6 +1095,10 @@ void checkRevolvingBox(double theRadialDrift)
                                                               1e-5};
   const auto aSweep = BRepOffsetAPI_MakeSolidSweep::Sweep(aBox, aMotion);
   ASSERT_TRUE(BRepCheck_Analyzer(aSweep).IsValid());
+  EXPECT_TRUE(BRepAlgoAPI_Check(aSweep, false, true).IsValid());
+  BRepAlgoAPI_Common anInitialCommon(aBox, aSweep);
+  ASSERT_TRUE(anInitialCommon.IsDone());
+  EXPECT_NEAR(volume(anInitialCommon.Shape()), volume(aBox), 1.0e-6);
   BRepClass3d_SolidClassifier aClassifier(aSweep);
   int                         anInside = 0, anOutside = 0;
   for (double anX : {0.19, 0.6, 1.2, 1.65, 2.2})

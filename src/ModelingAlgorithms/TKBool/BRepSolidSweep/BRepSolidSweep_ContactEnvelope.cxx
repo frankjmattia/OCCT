@@ -51,6 +51,7 @@
 #include <TopExp.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS_Shell.hxx>
+#include <TopoDS_Compound.hxx>
 #include <gp_Trsf.hxx>
 
 #include <iterator>
@@ -247,14 +248,14 @@ std::vector<ContactGenerator> collectGenerators(const TopoDS_Solid&             
   return aGenerators;
 }
 
-void addRibbon(BRepBuilderAPI_Sewing& theSewing, const occ::handle<Geom_BSplineSurface>& theSurface)
+TopoDS_Face makeRibbon(const occ::handle<Geom_BSplineSurface>& theSurface)
 {
   BRepBuilderAPI_MakeFace aFace(theSurface, Precision::Confusion());
   if (!aFace.IsDone() || !BRepCheck_Analyzer(aFace.Face()).IsValid())
   {
     throw Standard_ConstructionError("Could not build a valid contact ribbon");
   }
-  theSewing.Add(aFace.Face());
+  return aFace.Face();
 }
 
 void addCaps(BRepBuilderAPI_Sewing&                 theASewing,
@@ -363,11 +364,11 @@ TopoDS_Solid closeEnvelope(BRepBuilderAPI_Sewing&       theSewing,
 }
 
 template <class PlacementLaw>
-TopoDS_Solid trimSewnMovingEnvelope(const TopoDS_Shape&          theCandidate,
-                                    const TopoDS_Solid&          theSolid,
-                                    const PlacementLaw&          thePlacement,
-                                    double                       theTolerance,
-                                    const Message_ProgressRange& theRange)
+TopoDS_Solid trimCandidateEnvelope(const TopoDS_Shape&          theCandidate,
+                                   const TopoDS_Solid&          theSolid,
+                                   const PlacementLaw&          thePlacement,
+                                   double                       theTolerance,
+                                   const Message_ProgressRange& theRange)
 {
   Message_ProgressScope aProgress(theRange, "Trim sweep envelope cells", 4);
   if (!aProgress.More())
@@ -607,11 +608,11 @@ TopoDS_Solid trimMovingEnvelope(BRepBuilderAPI_Sewing&       theCandidate,
   {
     return {};
   }
-  return trimSewnMovingEnvelope(theCandidate.SewedShape(),
-                                theSolid,
-                                thePlacement,
-                                theTolerance,
-                                aProgress.Next(4));
+  return trimCandidateEnvelope(theCandidate.SewedShape(),
+                               theSolid,
+                               thePlacement,
+                               theTolerance,
+                               aProgress.Next(4));
 }
 
 TopoDS_Solid sweepStraightContact(const TopoDS_Solid& theSolid,
@@ -726,14 +727,13 @@ TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(const TopoDS_Solid&            
       {
         return {};
       }
-      addRibbon(aSewing,
-                BRepSolidSweep::FitScrewContactRibbon(aGenerator.Curve,
-                                                      theMotion.Axis,
-                                                      aRise,
-                                                      theMotion.Angle,
-                                                      0.8 * aTolerance,
-                                                      {},
-                                                      3));
+      aSewing.Add(makeRibbon(BRepSolidSweep::FitScrewContactRibbon(aGenerator.Curve,
+                                                                   theMotion.Axis,
+                                                                   aRise,
+                                                                   theMotion.Angle,
+                                                                   0.8 * aTolerance,
+                                                                   {},
+                                                                   3)));
       aRibbons.Next();
     }
   }
@@ -796,7 +796,7 @@ TopoDS_Solid BRepSolidSweep_BuildContactEnvelope(const TopoDS_Solid&            
     }
   }
 
-  return trimSewnMovingEnvelope(
+  return trimCandidateEnvelope(
     aSewing.SewedShape(),
     theSolid,
     [&](double theFraction) { return aSpan.Transformation(theFraction); },
@@ -939,23 +939,30 @@ TopoDS_Solid BRepSolidSweep_Sweep::Sweep(const TopoDS_Solid& theSolid, const Rig
     return aMoved;
   };
 
-  BRepBuilderAPI_Sewing aSewing(aTolerance);
+  // Preserve independent ribbon boundaries until the complete arrangement
+  // has been intersected. Sewing first can weld edges of buried sheets.
+  BRep_Builder    aBuilder;
+  TopoDS_Compound aCandidate;
+  aBuilder.MakeCompound(aCandidate);
   for (const auto& aSurface : BRepSolidSweep::FitMovingRibbons(anEvaluate, aTolerance))
   {
-    addRibbon(aSewing, aSurface);
+    aBuilder.Add(aCandidate, makeRibbon(aSurface));
   }
-  const TopLoc_Location aStartLocation(aStartPose.Placement), anEndLocation(anEndPose.Placement);
-  addCaps(aSewing,
-          theSolid,
-          aStartGenerators,
-          aStartVelocity,
-          aTolerance,
-          &aStartLocation,
-          nullptr);
-  addCaps(aSewing, theSolid, anEndGenerators, anEndVelocity, aTolerance, nullptr, &anEndLocation);
-  return trimMovingEnvelope(
-    aSewing,
-    theSolid,
-    [&](double theTime) { return aPoseAt(theTime).Placement; },
-    aTolerance);
+  // Retain the complete exact endpoint skins for the finite arrangement.
+  // Local normal velocity alone cannot determine finite exposure when
+  // moving contact sheets fold or return to an earlier occupied region.
+  BRepBuilderAPI_Copy aCopy(theSolid, false);
+  for (const auto& aPlacement : {aStartPose.Placement, anEndPose.Placement})
+  {
+    const TopLoc_Location aLocation(aPlacement);
+    for (TopExp_Explorer anIt(aCopy.Shape(), TopAbs_FACE); anIt.More(); anIt.Next())
+    {
+      aBuilder.Add(aCandidate, anIt.Current().Moved(aLocation));
+    }
+  }
+  return trimCandidateEnvelope(aCandidate,
+                               theSolid,
+                               [&](double theTime) { return aPoseAt(theTime).Placement; },
+                               aTolerance,
+                               {});
 }

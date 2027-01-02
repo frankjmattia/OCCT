@@ -290,6 +290,81 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, StrictInteriorExcludesStationaryBoundary
   EXPECT_DOUBLE_EQ(anInterior[0].Last, 1.0);
 }
 
+TEST(BRepSolidSweep_OrbitIntervalsTest, CurvedScrewOrbitIsolatesNarrowCylinderVisit)
+{
+  const gp_Pnt                     aPoint(1.0, 0.0, 0.0);
+  const gp_Ax1                     anAxis(gp::Origin(), gp::DZ());
+  const double                     aRadius = 0.5001;
+  const gp_Ax2                     aFrame(gp_Pnt(1.5, 0.0, -0.5), gp::DZ());
+  const auto                       aSolid = BRepPrimAPI_MakeCylinder(aFrame, aRadius, 1.0).Solid();
+  const double                     anExpected = std::acos((3.25 - aRadius * aRadius) / 3.0);
+  BRepSolidSweep::OrbitIntersector anOracle(aSolid, 1e-7);
+  BRepSolidSweep::OrbitTrace       aTrace;
+  const auto anInterior = anOracle.Occupied(aPoint, anAxis, 0.03, -1.0, 1.0, true, &aTrace);
+  ASSERT_EQ(anInterior.size(), 1u);
+  EXPECT_NEAR(anInterior.front().First, -anExpected, 1e-10);
+  EXPECT_NEAR(anInterior.front().Last, anExpected, 1e-10);
+  ASSERT_EQ(aTrace.Hits.Size(), 2);
+  EXPECT_TRUE(aTrace.Hits.Value(0).IsolationBounds.has_value());
+  EXPECT_TRUE(aTrace.Hits.Value(1).IsolationBounds.has_value());
+  EXPECT_TRUE(aTrace.UnresolvedNonplanarEvents.IsEmpty());
+  BRepClass3d_SolidClassifier aDirect(aSolid);
+  aDirect.Perform(aPoint, 1e-7);
+  EXPECT_EQ(aDirect.State(), TopAbs_IN);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, CurvedScrewOrbitSeparatesConeAndTorusCrossings)
+{
+  const gp_Pnt  aPoint(1.0, 0.0, 0.0);
+  const gp_Ax1  anAxis(gp::Origin(), gp::DZ());
+  const gp_Ax3  aFrame(gp_Pnt(1.45, 0.0, 0.0), gp::DZ());
+  const gp_Cone aCone(aFrame, 0.2, 0.6);
+  const auto    aConeFace =
+    BRepBuilderAPI_MakeFace(aCone, 0.0, 2.0 * std::acos(-1.0), -0.2, 0.2).Face();
+  const auto aConeEvents = BRepSolidSweep::IntersectCurvedScrewOrbit(aPoint,
+                                                                     anAxis,
+                                                                     0.0,
+                                                                     BRepAdaptor_Surface(aConeFace),
+                                                                     -1.0,
+                                                                     1.0);
+  ASSERT_EQ(aConeEvents.Crossings.size(), 2u);
+  EXPECT_TRUE(aConeEvents.Unresolved.empty());
+  const double aConeLag = std::acos((1.0 + 1.45 * 1.45 - 0.6 * 0.6) / 2.9);
+  EXPECT_NEAR(aConeEvents.Crossings[0].Lag, -aConeLag, 1e-10);
+  EXPECT_NEAR(aConeEvents.Crossings[1].Lag, aConeLag, 1e-10);
+
+  const gp_Torus aTorus(aFrame, 0.6, 0.1);
+  const auto     aTorusFace = BRepBuilderAPI_MakeFace(aTorus).Face();
+  const auto     aTorusEvents =
+    BRepSolidSweep::IntersectCurvedScrewOrbit(aPoint,
+                                              anAxis,
+                                              0.0,
+                                              BRepAdaptor_Surface(aTorusFace),
+                                              -1.0,
+                                              1.0);
+  ASSERT_EQ(aTorusEvents.Crossings.size(), 4u);
+  EXPECT_TRUE(aTorusEvents.Unresolved.empty());
+  const double anInnerLag = std::acos((1.0 + 1.45 * 1.45 - 0.5 * 0.5) / 2.9);
+  const double anOuterLag = std::acos((1.0 + 1.45 * 1.45 - 0.7 * 0.7) / 2.9);
+  EXPECT_NEAR(aTorusEvents.Crossings[0].Lag, -anOuterLag, 1e-10);
+  EXPECT_NEAR(aTorusEvents.Crossings[1].Lag, -anInnerLag, 1e-10);
+  EXPECT_NEAR(aTorusEvents.Crossings[2].Lag, anInnerLag, 1e-10);
+  EXPECT_NEAR(aTorusEvents.Crossings[3].Lag, anOuterLag, 1e-10);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, CurvedScrewOrbitClassifiesResolvedPeriodicFaceChart)
+{
+  const double   aPi = std::acos(-1.0);
+  const gp_Torus aTorus(gp_Ax3(gp::Origin(), gp::DZ()), 3.0, 0.1);
+  const auto aFace = BRepBuilderAPI_MakeFace(aTorus, 0.0, 2.0 * aPi, 1.5 * aPi, 2.0 * aPi).Face();
+  const BRepAdaptor_Surface aSurface(aFace);
+  gp_Pnt2d                  anOutside(2.0, 1.169);
+  EXPECT_EQ(BRepSolidSweep::ClassifyOrbitFace(aFace, aSurface, 1e-7, anOutside), TopAbs_OUT);
+  gp_Pnt2d anInside(2.0, 5.069 - 2.0 * aPi);
+  EXPECT_EQ(BRepSolidSweep::ClassifyOrbitFace(aFace, aSurface, 1e-7, anInside), TopAbs_IN);
+  EXPECT_NEAR(anInside.Y(), 5.069, 1e-12);
+}
+
 TEST(BRepSolidSweep_OrbitIntervalsTest, RoundedSectorReadsSharedTopology)
 {
   const double aPi          = std::acos(-1.0);

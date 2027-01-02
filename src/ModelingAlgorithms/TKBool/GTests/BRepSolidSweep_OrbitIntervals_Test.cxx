@@ -1853,14 +1853,14 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       bool    hasCircle = false;
       for (TopExp_Explorer anExplorer(aFace, TopAbs_EDGE); anExplorer.More(); anExplorer.Next())
       {
-        const BRepAdaptor_Curve aCurve(TopoDS::Edge(anExplorer.Current()));
-        if (aCurve.GetType() == GeomAbs_Circle)
+        const BRepAdaptor_Curve aCapCircleCurve(TopoDS::Edge(anExplorer.Current()));
+        if (aCapCircleCurve.GetType() == GeomAbs_Circle)
         {
           ASSERT_FALSE(hasCircle);
           hasCircle    = true;
-          aCapCircle   = aCurve.Circle();
-          aCircleFirst = aCurve.FirstParameter();
-          aCircleLast  = aCurve.LastParameter();
+          aCapCircle   = aCapCircleCurve.Circle();
+          aCircleFirst = aCapCircleCurve.FirstParameter();
+          aCircleLast  = aCapCircleCurve.LastParameter();
         }
       }
       ASSERT_TRUE(hasCircle);
@@ -1999,17 +1999,17 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         aTorusIso(aMovedTorus, false, aDomain.V0, aGeneratorU, aHighU, aConeEnd, aHighCone);
       const TopoDS_Edge aTerminalSideArc =
         aTorusIso(aMovedTorus, true, aHighU, aDomain.V0, aDomain.V1, aHighCone, aHighTerminal);
-      for (const TopoDS_Edge& anEdge :
+      for (const TopoDS_Edge& anInitialTorusEdge :
            {anInitialConeArc, aTorusInitial, anInitialRim, anInitialSideArc})
       {
-        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachTorusPCurve(anEdge,
+        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachTorusPCurve(anInitialTorusEdge,
                                                                       aSourceTorusFace,
                                                                       aJoinTolerance));
       }
-      for (const TopoDS_Edge& anEdge :
+      for (const TopoDS_Edge& aTerminalTorusEdge :
            {aTerminalConeArc, aTerminalSideArc, aTerminalRim, aTorusTerminal})
       {
-        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachTorusPCurve(anEdge,
+        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachTorusPCurve(aTerminalTorusEdge,
                                                                       aTerminalTorusFace,
                                                                       aJoinTolerance));
       }
@@ -2115,18 +2115,18 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       EXPECT_EQ(aSharedCount, 10);
       EXPECT_EQ(aBoundaryCount, 9);
       BRepBuilderAPI_MakeWire anOuterPatchWire;
-      for (const TopoDS_Edge& anEdge : {anInitialRadial,
-                                        anInitialSideArc,
-                                        anInitialConeArc,
-                                        aConeJoin,
-                                        aTerminalConeArc,
-                                        aTerminalSideArc,
-                                        aTerminalHighRadial,
-                                        aTerminalRadial,
-                                        anOuterEdge})
+      for (const TopoDS_Edge& anOuterPatchEdge : {anInitialRadial,
+                                                  anInitialSideArc,
+                                                  anInitialConeArc,
+                                                  aConeJoin,
+                                                  aTerminalConeArc,
+                                                  aTerminalSideArc,
+                                                  aTerminalHighRadial,
+                                                  aTerminalRadial,
+                                                  anOuterEdge})
       {
-        ASSERT_TRUE(aPatchEdges.Contains(anEdge));
-        anOuterPatchWire.Add(anEdge);
+        ASSERT_TRUE(aPatchEdges.Contains(anOuterPatchEdge));
+        anOuterPatchWire.Add(anOuterPatchEdge);
         ASSERT_TRUE(anOuterPatchWire.IsDone());
       }
       EXPECT_TRUE(anOuterPatchWire.Wire().Closed());
@@ -2253,18 +2253,19 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       const TopoDS_Edge anInitialConeSide = BRepBuilderAPI_MakeEdge(aLowCone, aLowBackCone).Edge();
       const TopoDS_Edge aTerminalConeSide =
         BRepBuilderAPI_MakeEdge(aHighBackCone, aHighCone).Edge();
-      for (const TopoDS_Edge& anEdge :
+      for (const TopoDS_Edge& anInitialConeEdge :
            {anInitialBackArc, aConeInitial, anInitialConeArc, anInitialConeSide})
       {
-        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge,
+        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anInitialConeEdge,
                                                                          aConeSource,
                                                                          aJoinTolerance));
       }
-      for (const TopoDS_Edge& anEdge :
+      for (const TopoDS_Edge& aTerminalConeEdge :
            {aTerminalBackArc, aTerminalConeSide, aTerminalConeArc, aConeTerminal})
       {
-        ASSERT_TRUE(
-          BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge, aConeMoved, aJoinTolerance));
+        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(aTerminalConeEdge,
+                                                                         aConeMoved,
+                                                                         aJoinTolerance));
       }
       const TopoDS_Wire anInitialConeWire =
         FiniteTopology::MakeClosedWire({anInitialBackArc,
@@ -2300,12 +2301,12 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
           }
           ++aRootCount;
           const gp_Pnt aPoint = ElSLib::Value(*aRoot, aV, aConeSupport);
-          const auto   aBand  = BRepSolidSweep::FiniteContactBand(
+          const auto   aConeContactBand = BRepSolidSweep::FiniteContactBand(
             anOracle.Occupied(aPoint, anAxis, aRise, -anAngle, anAngle, true),
             anAngle);
-          ASSERT_TRUE(aBand.has_value());
-          EXPECT_NEAR(aBand->First, 0., 1.e-7);
-          EXPECT_NEAR(aBand->Last, anAngle, 1.e-7);
+          ASSERT_TRUE(aConeContactBand.has_value());
+          EXPECT_NEAR(aConeContactBand->First, 0., 1.e-7);
+          EXPECT_NEAR(aConeContactBand->Last, anAngle, 1.e-7);
           const GeomAPI_ProjectPointOnCurve aProject(aPoint, aConeGenerator);
           ASSERT_GT(aProject.NbPoints(), 0);
           EXPECT_LT(aProject.LowerDistance(), aJoinTolerance);
@@ -2432,20 +2433,21 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       {
         anOrientedSpindle.Reverse();
       }
-      for (const auto& aGenerator : {aRadialGenerator, aSpindleGenerator})
+      for (const auto& aSharpGenerator : {aRadialGenerator, aSpindleGenerator})
       {
         for (int anIndex = 1; anIndex <= 19; ++anIndex)
         {
           const double aParameter =
-            aGenerator->FirstParameter()
-            + (aGenerator->LastParameter() - aGenerator->FirstParameter()) * anIndex / 20.;
-          const auto aBand = BRepSolidSweep::FiniteContactBand(
+            aSharpGenerator->FirstParameter()
+            + (aSharpGenerator->LastParameter() - aSharpGenerator->FirstParameter()) * anIndex
+                / 20.;
+          const auto aSharpContactBand = BRepSolidSweep::FiniteContactBand(
             anOracle
-              .Occupied(aGenerator->Value(aParameter), anAxis, aRise, -anAngle, anAngle, true),
+              .Occupied(aSharpGenerator->Value(aParameter), anAxis, aRise, -anAngle, anAngle, true),
             anAngle);
-          ASSERT_TRUE(aBand.has_value());
-          EXPECT_NEAR(aBand->First, 0., 1.e-7);
-          EXPECT_NEAR(aBand->Last, anAngle, 1.e-7);
+          ASSERT_TRUE(aSharpContactBand.has_value());
+          EXPECT_NEAR(aSharpContactBand->First, 0., 1.e-7);
+          EXPECT_NEAR(aSharpContactBand->Last, anAngle, 1.e-7);
         }
       }
       EXPECT_TRUE(BRepCheck_Analyzer(anOrientedRadial).IsValid());
@@ -2842,13 +2844,14 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         const double aLag       = aBackEntry * anIndex / 30.;
         const auto   aRoot      = aBackLine.Evaluate(Jet(aLag));
         const double aFraction  = aRoot.Fraction.Value.Mid();
-        const gp_Pnt aGenerator = aBackRoot.Translated(aFraction * gp_Vec(aBackRoot, aBackRim));
-        const auto   aBand      = BRepSolidSweep::FiniteContactBand(
-          anOracle.Occupied(aGenerator, anAxis, aRise, -anAngle, anAngle, true),
+        const gp_Pnt aBackGeneratorPoint =
+          aBackRoot.Translated(aFraction * gp_Vec(aBackRoot, aBackRim));
+        const auto aBackContactBand = BRepSolidSweep::FiniteContactBand(
+          anOracle.Occupied(aBackGeneratorPoint, anAxis, aRise, -anAngle, anAngle, true),
           anAngle);
-        ASSERT_TRUE(aBand.has_value());
-        EXPECT_NEAR(aBand->First, 0., 1.e-7);
-        EXPECT_NEAR(aBand->Last, aLag, 1.e-7);
+        ASSERT_TRUE(aBackContactBand.has_value());
+        EXPECT_NEAR(aBackContactBand->First, 0., 1.e-7);
+        EXPECT_NEAR(aBackContactBand->Last, aLag, 1.e-7);
         EXPECT_LT(anEntryCurve->Value(aLag).Distance(
                     BRepSolidSweep::TorusPlaneTrim::Point(aRoot.Recontact)),
                   aJoinTolerance);
@@ -3200,19 +3203,20 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                                                                          513);
       ASSERT_EQ(aBackGenerators.size(), 2u);
       occ::handle<Geom_BSplineCurve> aLowTorusCurve, aHighTorusCurve;
-      for (const auto& aGenerator : aBackGenerators)
+      for (const auto& aBackTorusGenerator : aBackGenerators)
       {
-        if (aGenerator->Value(aGenerator->FirstParameter()).Distance(BRep_Tool::Pnt(aLowBackFillet))
+        if (aBackTorusGenerator->Value(aBackTorusGenerator->FirstParameter())
+              .Distance(BRep_Tool::Pnt(aLowBackFillet))
             < aJoinTolerance)
         {
-          aLowTorusCurve = aGenerator;
+          aLowTorusCurve = aBackTorusGenerator;
         }
-        else if (aGenerator->Value(aGenerator->LastParameter())
+        else if (aBackTorusGenerator->Value(aBackTorusGenerator->LastParameter())
                    .Transformed(aTerminalPlacement)
                    .Distance(BRep_Tool::Pnt(aHighBackFillet))
                  < aJoinTolerance)
         {
-          aHighTorusCurve = aGenerator;
+          aHighTorusCurve = aBackTorusGenerator;
         }
       }
       ASSERT_FALSE(aLowTorusCurve.IsNull());
@@ -3604,18 +3608,19 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         const double aLag       = aRadialTorusBranch.Root(aD);
         const auto   aRoot      = aRadialTorusBranch.Evaluate(Jet(aD), Jet(aLag));
         const double aRadius    = aRoot.Radius.Value.Mid();
-        const gp_Pnt aGenerator = aBase.Translated(aRadius * aHighRadialDirection);
-        const auto   aBand      = BRepSolidSweep::FiniteContactBand(
-          anOracle.Occupied(aGenerator, anAxis, aRise, -anAngle, anAngle, true),
+        const gp_Pnt aRadialGeneratorPoint = aBase.Translated(aRadius * aHighRadialDirection);
+        const auto   aRadialContactBand    = BRepSolidSweep::FiniteContactBand(
+          anOracle.Occupied(aRadialGeneratorPoint, anAxis, aRise, -anAngle, anAngle, true),
           anAngle);
-        ASSERT_TRUE(aBand.has_value());
-        EXPECT_NEAR(aBand->First, anAngle + aLag, 1.e-7);
-        EXPECT_NEAR(aBand->Last, anAngle, 1.e-7);
-        double     aFirst, aLast;
-        const auto aCurve = BRep_Tool::Curve(aHighRadialTorusRecontact, aFirst, aLast);
-        EXPECT_LT(
-          aCurve->Value(aD).Distance(Point(aRoot.Recontact).Transformed(aTerminalPlacement)),
-          aJoinTolerance);
+        ASSERT_TRUE(aRadialContactBand.has_value());
+        EXPECT_NEAR(aRadialContactBand->First, anAngle + aLag, 1.e-7);
+        EXPECT_NEAR(aRadialContactBand->Last, anAngle, 1.e-7);
+        double     aRecontactFirst, aRecontactLast;
+        const auto aRecontactCurve =
+          BRep_Tool::Curve(aHighRadialTorusRecontact, aRecontactFirst, aRecontactLast);
+        EXPECT_LT(aRecontactCurve->Value(aD).Distance(
+                    Point(aRoot.Recontact).Transformed(aTerminalPlacement)),
+                  aJoinTolerance);
       }
       aPatchBuilder.Add(aPatch, anOrientedHighRadial);
       std::clog << "Back reconstruction: high radial ribbon closed" << std::endl;
@@ -3715,12 +3720,12 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
         ASSERT_TRUE(aFraction.has_value());
         const gp_Pnt aPoint =
           aBackChordP0.Translated(*aFraction * gp_Vec(aBackChordP0, aBackChordP1));
-        const auto aBand = BRepSolidSweep::FiniteContactBand(
+        const auto aBackPlanarBand = BRepSolidSweep::FiniteContactBand(
           anOracle.Occupied(aPoint, anAxis, aRise, -anAngle, anAngle, true),
           anAngle);
-        ASSERT_TRUE(aBand.has_value());
-        EXPECT_NEAR(aBand->First, anAngle + aLag, 1.e-6);
-        EXPECT_NEAR(aBand->Last, anAngle, 1.e-7);
+        ASSERT_TRUE(aBackPlanarBand.has_value());
+        EXPECT_NEAR(aBackPlanarBand->First, anAngle + aLag, 1.e-6);
+        EXPECT_NEAR(aBackPlanarBand->Last, anAngle, 1.e-7);
         const double aU = aBackChordFirst + *aFraction * (aBackChordLast - aBackChordFirst);
         EXPECT_EQ(BRepClass_FaceClassifier(anOrientedBackPlanar,
                                            gp_Pnt2d(aU, anAngle + 0.5 * aLag),
@@ -3772,20 +3777,20 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
                   anOrientedBackTerminalPlane = aBackTerminalPlaneSkin.Face();
       anOrientedBackInitialPlane.Orientation(aBackPlaneFace.Orientation());
       anOrientedBackTerminalPlane.Orientation(aBackPlaneMoved.Orientation());
-      for (const TopoDS_Edge& anEdge :
+      for (const TopoDS_Edge& anInitialBackTorusEdge :
            {aLowTorusInitial, anInitialBackArc, anInitialBackFilletSide})
       {
-        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge,
+        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anInitialBackTorusEdge,
                                                                          aBackTorusFace,
                                                                          aJoinTolerance));
       }
-      for (const TopoDS_Edge& anEdge : {aBackTerminalRim,
-                                        aHighTorusTerminal,
-                                        aTerminalBackFilletSide,
-                                        aTerminalBackArc,
-                                        aLowTorusTerminal})
+      for (const TopoDS_Edge& aTerminalBackTorusEdge : {aBackTerminalRim,
+                                                        aHighTorusTerminal,
+                                                        aTerminalBackFilletSide,
+                                                        aTerminalBackArc,
+                                                        aLowTorusTerminal})
       {
-        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(anEdge,
+        ASSERT_TRUE(BRepSolidSweep::TorusPlaneTrim::AttachRevolvedPCurve(aTerminalBackTorusEdge,
                                                                          aBackTorusMoved,
                                                                          aJoinTolerance));
       }
@@ -3875,9 +3880,10 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
             ASSERT_EQ(aClassifier.State(), TopAbs_IN);
             for (double aTime : {0., 0.25 * anAngle, 0.5 * anAngle, 0.75 * anAngle, anAngle})
             {
-              const gp_Pnt aMoved = aInterior.Rotated(anAxis, aTime)
-                                      .Translated((aTime * aRise) * gp_Vec(anAxis.Direction()));
-              aCutterClassifier.Perform(aMoved, Precision::Confusion());
+              const gp_Pnt aMovedInterior =
+                aInterior.Rotated(anAxis, aTime)
+                  .Translated((aTime * aRise) * gp_Vec(anAxis.Direction()));
+              aCutterClassifier.Perform(aMovedInterior, Precision::Confusion());
               EXPECT_EQ(aCutterClassifier.State(), TopAbs_IN);
             }
           }
@@ -3974,9 +3980,9 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
           if (aU == 0.3 && aV == 0.1)
           {
             EXPECT_NEAR(aNormalSpeed, -0.0001411151728508142, 1.0e-10);
-            const gp_Pnt aMoved =
+            const gp_Pnt aMovedTorusSample =
               aTorusPoint.Rotated(anAxis, 0.0001).Translated((aRise * 0.0001) * anOmega);
-            const gp_Vec anOffset(aSkinTorus.Location(), aMoved);
+            const gp_Vec anOffset(aSkinTorus.Location(), aMovedTorusSample);
             const double aZ = anOffset.Dot(gp_Vec(aSkinTorus.Axis().Direction()));
             const double aR = (anOffset - aZ * gp_Vec(aSkinTorus.Axis().Direction())).Magnitude();
             EXPECT_NEAR(std::hypot(aR - aSkinTorus.MajorRadius(), aZ) - aSkinTorus.MinorRadius(),
@@ -4015,21 +4021,22 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, ObliqueRoundedSectorFiniteCapVisibility)
       }
       for (double aU : {0.1, 0.3, 0.5, 0.7, 0.85, 0.9, 0.95, 0.98})
       {
-        const gp_Pnt aGenerator = aTorusRibbon->Value(aU, 0.0);
-        const auto   aBand      = BRepSolidSweep::FiniteContactBand(
-          anOracle.Occupied(aGenerator, anAxis, aRise, -anAngle, anAngle, true),
+        const gp_Pnt aTorusGeneratorPoint = aTorusRibbon->Value(aU, 0.0);
+        const auto   aTorusContactBand    = BRepSolidSweep::FiniteContactBand(
+          anOracle.Occupied(aTorusGeneratorPoint, anAxis, aRise, -anAngle, anAngle, true),
           anAngle);
-        ASSERT_TRUE(aBand.has_value()) << aU;
-        EXPECT_EQ(BRepClass_FaceClassifier(aTrimmedTorus.Face(),
-                                           gp_Pnt2d(aU, 0.5 * (aBand->First + aBand->Last)),
-                                           Precision::PConfusion())
+        ASSERT_TRUE(aTorusContactBand.has_value()) << aU;
+        EXPECT_EQ(BRepClass_FaceClassifier(
+                    aTrimmedTorus.Face(),
+                    gp_Pnt2d(aU, 0.5 * (aTorusContactBand->First + aTorusContactBand->Last)),
+                    Precision::PConfusion())
                     .State(),
                   TopAbs_IN)
           << aU;
-        if (aBand->First > 0.001)
+        if (aTorusContactBand->First > 0.001)
         {
           EXPECT_EQ(BRepClass_FaceClassifier(aTrimmedTorus.Face(),
-                                             gp_Pnt2d(aU, 0.5 * aBand->First),
+                                             gp_Pnt2d(aU, 0.5 * aTorusContactBand->First),
                                              Precision::PConfusion())
                       .State(),
                     TopAbs_OUT)

@@ -3959,20 +3959,225 @@ struct OrbitHit
   TopoDS_Face                       Face;
   TopAbs_State                      State;
   IntCurveSurface_TransitionOnCurve Transition;
+  std::optional<OrbitInterval>      IsolationBounds;
 };
 
 //! Open interval between consecutive intersection events and its solid classification.
 struct OrbitSpan
 {
-  OrbitInterval Limits;
-  TopAbs_State  State;
+  OrbitInterval         Limits;
+  TopAbs_State          State;
+  std::optional<double> WitnessLag;
 };
+
+//! A transverse plane intersection isolated on a monotone angular interval.
+struct PlanarOrbitCrossing
+{
+  double        Lag;
+  OrbitInterval MonotoneSpan;
+  OrbitInterval RootBounds;
+  bool          Increasing;
+};
+
+struct PlanarOrbitEvents
+{
+  std::vector<PlanarOrbitCrossing> Crossings;
+  std::vector<OrbitInterval>       Unresolved;
+};
+
+//! Isolate the crossings of a screw trajectory with an infinite plane. The
+//! derivative of the signed plane distance is a constant plus one harmonic,
+//! so all monotonic intervals can be enumerated without sampling the orbit.
+//! Tangencies and signs within the arithmetic uncertainty remain unresolved;
+//! they must not be interpreted as proof of exterior occupancy.
+inline PlanarOrbitEvents IntersectPlanarScrewOrbit(const gp_Pnt& thePoint,
+                                                   const gp_Ax1& theAxis,
+                                                   double        theRise,
+                                                   const gp_Pln& thePlane,
+                                                   double        theFirst,
+                                                   double        theLast)
+{
+  if (!(theFirst < theLast) || !std::isfinite(theFirst) || !std::isfinite(theLast)
+      || !std::isfinite(theRise))
+  {
+    throw Standard_ConstructionError("Invalid planar screw orbit range");
+  }
+
+  const gp_Vec anAxis(theAxis.Direction());
+  const gp_Vec aNormal(thePlane.Axis().Direction());
+  const gp_Vec anOffset(theAxis.Location(), thePoint);
+  const gp_Vec aRadial     = anOffset - anOffset.Dot(anAxis) * anAxis;
+  const gp_Vec aTangent    = anAxis.Crossed(aRadial);
+  const double aConstant   = gp_Vec(thePlane.Location(), thePoint).Dot(aNormal);
+  const double aCos        = aRadial.Dot(aNormal);
+  const double aSin        = aTangent.Dot(aNormal);
+  const double aLinear     = theRise * anAxis.Dot(aNormal);
+  const double anAmplitude = std::hypot(aCos, aSin);
+  const double aPeriod     = 2.0 * std::acos(-1.0);
+  // Expanded arithmetic estimate for cancellation and argument evaluation;
+  // this is not the spatial modeling tolerance.
+  const double anError =
+    64.0 * std::numeric_limits<double>::epsilon()
+    * (1.0 + thePoint.XYZ().Modulus() + theAxis.Location().XYZ().Modulus()
+       + thePlane.Location().XYZ().Modulus() + 2.0 * aRadial.Magnitude() + aTangent.Magnitude()
+       + std::abs(theRise) * std::max(std::abs(theFirst), std::abs(theLast)));
+  if (!std::isfinite(anError))
+  {
+    throw Standard_ConstructionError("Planar screw orbit exceeds arithmetic range");
+  }
+  const auto aValue = [&](double theLag) {
+    const double aHalfSin = std::sin(0.5 * theLag);
+    return std::fma(aCos,
+                    -2.0 * aHalfSin * aHalfSin,
+                    std::fma(aSin, std::sin(theLag), std::fma(aLinear, theLag, aConstant)));
+  };
+  const auto aSign = [&](double theValue) {
+    return theValue > anError ? 1 : theValue < -anError ? -1 : 0;
+  };
+
+  PlanarOrbitEvents   aResult;
+  std::vector<double> aCuts{theFirst, theLast};
+  if (anAmplitude == 0.0 && aLinear == 0.0)
+  {
+    if (aSign(aConstant) == 0)
+    {
+      aResult.Unresolved.push_back({theFirst, theLast});
+    }
+    return aResult;
+  }
+  if (anAmplitude > 0.0 && std::abs(std::abs(aLinear) - anAmplitude) <= anError)
+  {
+    // The number of derivative zeros is not resolved at this precision.
+    aResult.Unresolved.push_back({theFirst, theLast});
+    return aResult;
+  }
+  if (anAmplitude > 0.0 && std::abs(aLinear) <= anAmplitude)
+  {
+    const double aPhase = std::atan2(-aCos, aSin);
+    const double aHalf  = std::acos(std::clamp(-aLinear / anAmplitude, -1.0, 1.0));
+    for (const double aCritical : {aPhase - aHalf, aPhase + aHalf})
+    {
+      double aTurn = std::ceil((theFirst - aCritical) / aPeriod) - 1.0;
+      double aLag  = std::fma(aPeriod, aTurn, aCritical);
+      while (aLag <= theLast)
+      {
+        if (aLag > theFirst && aLag < theLast)
+        {
+          aCuts.push_back(aLag);
+        }
+        const double aNextTurn = aTurn + 1.0;
+        const double aNext     = std::fma(aPeriod, aNextTurn, aCritical);
+        if (!(aNextTurn > aTurn && aNext > aLag))
+        {
+          throw Standard_ConstructionError("Planar screw orbit exceeds angular precision");
+        }
+        aTurn = aNextTurn;
+        aLag  = aNext;
+      }
+    }
+  }
+  std::sort(aCuts.begin(), aCuts.end());
+  aCuts.erase(std::unique(aCuts.begin(), aCuts.end()), aCuts.end());
+
+  for (std::size_t anIndex = 1; anIndex < aCuts.size(); ++anIndex)
+  {
+    const double aFirst = aCuts[anIndex - 1], aLast = aCuts[anIndex];
+    const int    aFirstSign = aSign(aValue(aFirst)), aLastSign = aSign(aValue(aLast));
+    if (aFirstSign == 0 || aLastSign == 0)
+    {
+      // On a monotone interval an uncertain endpoint can hide a root close
+      // to that endpoint. Retain the unresolved interval, not a guessed hit.
+      double aLow = aFirst, aHigh = aLast;
+      if (aFirstSign != aLastSign)
+      {
+        while (true)
+        {
+          const double aMiddle = aLow + (aHigh - aLow) / 2.0;
+          if (!(aLow < aMiddle && aMiddle < aHigh))
+          {
+            break;
+          }
+          if (aSign(aValue(aMiddle)) == aFirstSign)
+          {
+            aLow = aMiddle;
+          }
+          else
+          {
+            aHigh = aMiddle;
+          }
+        }
+      }
+      aResult.Unresolved.push_back(
+        {aFirstSign == 0 ? aFirst : aLow, aLastSign == 0 ? aLast : aHigh});
+      continue;
+    }
+    if (aFirstSign == aLastSign)
+    {
+      continue;
+    }
+
+    double     aLow = aFirst, aHigh = aLast;
+    const auto narrow = [&](double theLow, double theHigh, int theSign, bool theFromLow) {
+      while (true)
+      {
+        const double aMiddle = theLow + (theHigh - theLow) / 2.0;
+        if (!(theLow < aMiddle && aMiddle < theHigh))
+        {
+          break;
+        }
+        if ((aSign(aValue(aMiddle)) == theSign) == theFromLow)
+        {
+          theLow = aMiddle;
+        }
+        else
+        {
+          theHigh = aMiddle;
+        }
+      }
+      return theFromLow ? theLow : theHigh;
+    };
+    aLow  = narrow(aFirst, aLast, aFirstSign, true);
+    aHigh = narrow(aLow, aLast, aLastSign, false);
+    const OrbitInterval aRootBounds{aLow, aHigh};
+    while (true)
+    {
+      const double aMiddle = aLow + (aHigh - aLow) / 2.0;
+      if (!(aLow < aMiddle && aMiddle < aHigh))
+      {
+        break;
+      }
+      const double aDistance = aValue(aMiddle);
+      if (aDistance == 0.0)
+      {
+        aLow = aHigh = aMiddle;
+        break;
+      }
+      if ((aDistance > 0.0) == (aFirstSign > 0))
+      {
+        aLow = aMiddle;
+      }
+      else
+      {
+        aHigh = aMiddle;
+      }
+    }
+    aResult.Crossings.push_back(
+      {aLow + (aHigh - aLow) / 2.0, {aFirst, aLast}, aRootBounds, aFirstSign < aLastSign});
+  }
+  return aResult;
+}
 
 //! Retain face provenance, singleton contacts and tied events before interval merging.
 struct OrbitTrace
 {
   NCollection_LinearVector<OrbitHit>  Hits;
   NCollection_LinearVector<OrbitSpan> Spans;
+  //! Planar intervals where complete root isolation was not established.
+  NCollection_LinearVector<std::pair<TopoDS_Face, OrbitInterval>> UnresolvedPlanarEvents;
+  //! Strict classifications that cannot use a witness between disjoint root bounds,
+  //! or whose witness lies within the source boundary tolerance.
+  NCollection_LinearVector<OrbitInterval> UnresolvedClassification;
+  bool                                    UsedNearAxisApproximation = false;
 };
 
 //! Intersect the stationary solid with an exact screw orbit in an angular window.
@@ -3984,8 +4189,19 @@ public:
         myTolerance(theTolerance)
   {
     myIntersector.Load(theSolid, theTolerance);
+    for (TopExp_Explorer anExplorer(theSolid, TopAbs_FACE); anExplorer.More(); anExplorer.Next())
+    {
+      const auto aFace = TopoDS::Face(anExplorer.Current());
+      if (BRepAdaptor_Surface(aFace).GetType() == GeomAbs_Plane)
+      {
+        myPlanarFaces.push_back(aFace);
+      }
+    }
   }
 
+  //! Legacy interval result. A trace retains unresolved planar events and
+  //! classification uncertainty; an empty result is not a certificate of
+  //! exclusion when this evidence is unresolved or nonplanar discovery is incomplete.
   std::vector<OrbitInterval> Occupied(const gp_Pnt& thePoint,
                                       const gp_Ax1& theAxis,
                                       double        theRise,
@@ -4004,12 +4220,20 @@ public:
     {
       theTrace->Hits.Clear();
       theTrace->Spans.Clear();
+      theTrace->UnresolvedPlanarEvents.Clear();
+      theTrace->UnresolvedClassification.Clear();
+      theTrace->UsedNearAxisApproximation = false;
     }
 
     const gp_Vec aDirection(theAxis.Direction());
     const gp_Vec anOffset(theAxis.Location(), thePoint);
     const gp_Vec aRadial = anOffset - anOffset.Dot(aDirection) * aDirection;
     const double aRadius = aRadial.Magnitude();
+    if (theTrace != nullptr && aRadius <= Precision::Confusion())
+    {
+      theTrace->UsedNearAxisApproximation =
+        aRadius != 0.0 || (theRise != 0.0 && std::abs(theRise) <= Precision::Confusion());
+    }
     if (aRadius <= Precision::Confusion() && std::abs(theRise) <= Precision::Confusion())
     {
       myClassifier.Perform(thePoint, myTolerance);
@@ -4020,7 +4244,14 @@ public:
       }
       if (theTrace != nullptr)
       {
-        theTrace->Spans.Append(OrbitSpan{{theFirst, theLast}, aState});
+        theTrace->Spans.Append(OrbitSpan{
+          {theFirst, theLast},
+          aState,
+          theTrace->UsedNearAxisApproximation ? std::nullopt : std::optional<double>(theFirst)});
+        if (theStrictInterior && aState == TopAbs_ON)
+        {
+          theTrace->UnresolvedClassification.Append({theFirst, theLast});
+        }
       }
       return (myClassifier.State() == TopAbs_OUT
               || (theStrictInterior && myClassifier.State() != TopAbs_IN))
@@ -4054,8 +4285,12 @@ public:
 
     std::vector<double>        aBreaks{theFirst, theLast};
     std::vector<OrbitInterval> anOccupied;
+    std::vector<OrbitHit>      aHits;
     const double               aParamTolerance = myTolerance / std::hypot(aRadius, theRise);
     const double               aQuarterTurn    = std::acos(-1.0) / 2.0;
+    const auto                 aPointAt        = [&](double theLag) {
+      return thePoint.Rotated(theAxis, theLag).Translated((theRise * theLag) * aDirection);
+    };
     for (double aStart = theFirst; aStart < theLast;)
     {
       const double anEnd = std::min(aStart + aQuarterTurn, theLast);
@@ -4072,22 +4307,104 @@ public:
       for (int anIndex = 1; anIndex <= myIntersector.NbPnt(); ++anIndex)
       {
         const double aHit = std::clamp(myIntersector.WParameter(anIndex) / aScale, aStart, anEnd);
-        aBreaks.push_back(aHit);
-        if (theTrace != nullptr)
-        {
-          theTrace->Hits.Append(
-            OrbitHit{aHit,
-                     gp_Pnt2d(myIntersector.UParameter(anIndex), myIntersector.VParameter(anIndex)),
-                     myIntersector.Face(anIndex),
-                     myIntersector.State(anIndex),
-                     myIntersector.Transition(anIndex)});
-        }
-        if (!theStrictInterior)
-        {
-          anOccupied.push_back({aHit, aHit});
-        }
+        aHits.push_back(
+          {aHit,
+           gp_Pnt2d(myIntersector.UParameter(anIndex), myIntersector.VParameter(anIndex)),
+           myIntersector.Face(anIndex),
+           myIntersector.State(anIndex),
+           myIntersector.Transition(anIndex),
+           std::nullopt});
       }
       aStart = anEnd;
+    }
+
+    // A generic curve/surface intersection can miss a planar crossing when
+    // the orbit passes close to a tangential contact. Isolate the planar
+    // events directly in the finite, unwrapped screw parameter instead.
+    for (const auto& aFace : myPlanarFaces)
+    {
+      const gp_Pln aPlane = BRepAdaptor_Surface(aFace).Plane();
+      auto         aPlanar =
+        IntersectPlanarScrewOrbit(thePoint, theAxis, theRise, aPlane, theFirst, theLast);
+      std::vector<OrbitHit> aPlanarHits;
+      for (const auto& aCrossing : aPlanar.Crossings)
+      {
+        const double aLagUncertainty = std::max(aCrossing.Lag - aCrossing.RootBounds.First,
+                                                aCrossing.RootBounds.Last - aCrossing.Lag);
+        const double anArithmeticError =
+          64.0 * std::numeric_limits<double>::epsilon()
+          * (1.0 + thePoint.XYZ().Modulus() + theAxis.Location().XYZ().Modulus() + aRadius
+             + std::abs(theRise * aCrossing.Lag));
+        if (std::hypot(aRadius, theRise) * aLagUncertainty + anArithmeticError > 0.5 * myTolerance)
+        {
+          aPlanar.Unresolved.push_back(aCrossing.RootBounds);
+          continue;
+        }
+        const gp_Pnt aPoint = aPointAt(aCrossing.Lag);
+        const auto   aState = BRepClass_FaceClassifier(aFace, aPoint, myTolerance).State();
+        if (aState == TopAbs_UNKNOWN)
+        {
+          aPlanar.Unresolved.push_back(aCrossing.RootBounds);
+          continue;
+        }
+        if (aState != TopAbs_IN && aState != TopAbs_ON)
+        {
+          continue;
+        }
+        double aU, aV;
+        ElSLib::Parameters(aPlane, aPoint, aU, aV);
+        const bool isReversed =
+          aPlane.Position().Direct() == (aFace.Orientation() == TopAbs_REVERSED);
+        const bool isOut = aCrossing.Increasing != isReversed;
+        aPlanarHits.push_back({aCrossing.Lag,
+                               gp_Pnt2d(aU, aV),
+                               aFace,
+                               aState,
+                               isOut ? IntCurveSurface_Out : IntCurveSurface_In,
+                               aCrossing.RootBounds});
+      }
+
+      // Replace legacy plane events only when their isolation is resolved.
+      // In an unresolved span preserve the existing intersection results and
+      // retain the uncertainty for the exposure-boundary classifier.
+      aHits.erase(std::remove_if(aHits.begin(),
+                                 aHits.end(),
+                                 [&](const OrbitHit& theHit) {
+                                   if (!theHit.Face.IsSame(aFace))
+                                   {
+                                     return false;
+                                   }
+                                   return std::none_of(aPlanar.Unresolved.begin(),
+                                                       aPlanar.Unresolved.end(),
+                                                       [&](const OrbitInterval& theSpan) {
+                                                         return theHit.Lag >= theSpan.First
+                                                                && theHit.Lag <= theSpan.Last;
+                                                       });
+                                 }),
+                  aHits.end());
+      aHits.insert(aHits.end(), aPlanarHits.begin(), aPlanarHits.end());
+      if (theTrace != nullptr)
+      {
+        for (const auto& aSpan : aPlanar.Unresolved)
+        {
+          theTrace->UnresolvedPlanarEvents.Append({aFace, aSpan});
+        }
+      }
+    }
+    std::stable_sort(aHits.begin(), aHits.end(), [](const OrbitHit& theA, const OrbitHit& theB) {
+      return theA.Lag < theB.Lag;
+    });
+    for (const auto& aHit : aHits)
+    {
+      aBreaks.push_back(aHit.Lag);
+      if (theTrace != nullptr)
+      {
+        theTrace->Hits.Append(aHit);
+      }
+      if (!theStrictInterior)
+      {
+        anOccupied.push_back({aHit.Lag, aHit.Lag});
+      }
     }
 
     std::sort(aBreaks.begin(), aBreaks.end());
@@ -4098,12 +4415,40 @@ public:
       {
         continue;
       }
-      const double aMiddle = anA + (aB - anA) / 2.0;
+      double     aWitnessFirst = anA, aWitnessLast = aB;
+      const auto aLimitWitness = [&](double theLag, bool isFirst) {
+        auto anIt = std::lower_bound(
+          aHits.begin(),
+          aHits.end(),
+          theLag,
+          [](const OrbitHit& theHit, double theValue) { return theHit.Lag < theValue; });
+        for (; anIt != aHits.end() && anIt->Lag == theLag; ++anIt)
+        {
+          if (!anIt->IsolationBounds)
+          {
+            continue;
+          }
+          if (isFirst)
+          {
+            aWitnessFirst = std::max(aWitnessFirst, anIt->IsolationBounds->Last);
+          }
+          else
+          {
+            aWitnessLast = std::min(aWitnessLast, anIt->IsolationBounds->First);
+          }
+        }
+      };
+      aLimitWitness(anA, true);
+      aLimitWitness(aB, false);
+      const double aBoundedMiddle = aWitnessFirst + (aWitnessLast - aWitnessFirst) / 2.0;
+      const bool   hasDisjointBounds =
+        aWitnessFirst < aBoundedMiddle && aBoundedMiddle < aWitnessLast;
+      const double aMiddle = hasDisjointBounds ? aBoundedMiddle : anA + (aB - anA) / 2.0;
       if (theStrictInterior && !(anA < aMiddle && aMiddle < aB))
       {
         throw Standard_ConstructionError("Screw orbit interval exceeds parameter precision");
       }
-      myClassifier.Perform(aCurve->Value(aScale * aMiddle), myTolerance);
+      myClassifier.Perform(aPointAt(aMiddle), myTolerance);
       const TopAbs_State aState = myClassifier.State();
       if (theStrictInterior && aState == TopAbs_UNKNOWN)
       {
@@ -4111,7 +4456,11 @@ public:
       }
       if (theTrace != nullptr)
       {
-        theTrace->Spans.Append(OrbitSpan{{anA, aB}, aState});
+        theTrace->Spans.Append(OrbitSpan{{anA, aB}, aState, aMiddle});
+        if (theStrictInterior && (!hasDisjointBounds || aState == TopAbs_ON))
+        {
+          theTrace->UnresolvedClassification.Append({anA, aB});
+        }
       }
       if (myClassifier.State() == TopAbs_IN
           || (!theStrictInterior && myClassifier.State() == TopAbs_ON))
@@ -4133,6 +4482,7 @@ private:
   IntCurvesFace_ShapeIntersector myIntersector;
   BRepClass3d_SolidClassifier    myClassifier;
   double                         myTolerance;
+  std::vector<TopoDS_Face>       myPlanarFaces;
 };
 } // namespace BRepSolidSweep
 

@@ -152,6 +152,127 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, FiniteContactBandUsesNearestInteriorVisi
   EXPECT_THROW(BRepSolidSweep::FiniteContactBand({{2.0, 1.0}}, 2.0), Standard_ConstructionError);
 }
 
+TEST(BRepSolidSweep_OrbitIntervalsTest, PlanarScrewOrbitSeparatesCloseCrossingsAndTangency)
+{
+  const gp_Pnt aPoint(1.0, 0.0, 0.0);
+  const gp_Ax1 anAxis(gp::Origin(), gp::DZ());
+  const double aPlaneX = 0.999999;
+  const auto   anEvents =
+    BRepSolidSweep::IntersectPlanarScrewOrbit(aPoint,
+                                              anAxis,
+                                              0.0,
+                                              gp_Pln(gp_Pnt(aPlaneX, 0.0, 0.0), gp::DX()),
+                                              -1.0,
+                                              1.0);
+  ASSERT_EQ(anEvents.Crossings.size(), 2u);
+  EXPECT_TRUE(anEvents.Unresolved.empty());
+  EXPECT_NEAR(anEvents.Crossings[0].Lag, -std::acos(aPlaneX), 1e-10);
+  EXPECT_NEAR(anEvents.Crossings[1].Lag, std::acos(aPlaneX), 1e-10);
+  EXPECT_TRUE(anEvents.Crossings[0].Increasing);
+  EXPECT_FALSE(anEvents.Crossings[1].Increasing);
+  EXPECT_LT(anEvents.Crossings[0].RootBounds.Last, anEvents.Crossings[1].RootBounds.First);
+
+  const auto aTangent = BRepSolidSweep::IntersectPlanarScrewOrbit(aPoint,
+                                                                  anAxis,
+                                                                  0.0,
+                                                                  gp_Pln(aPoint, gp::DX()),
+                                                                  -1.0,
+                                                                  1.0);
+  EXPECT_TRUE(aTangent.Crossings.empty());
+  EXPECT_FALSE(aTangent.Unresolved.empty());
+
+  const auto anOutside =
+    BRepSolidSweep::IntersectPlanarScrewOrbit(aPoint,
+                                              anAxis,
+                                              0.0,
+                                              gp_Pln(gp_Pnt(1.000001, 0.0, 0.0), gp::DX()),
+                                              -1.0,
+                                              1.0);
+  EXPECT_TRUE(anOutside.Crossings.empty());
+  EXPECT_TRUE(anOutside.Unresolved.empty());
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, PlanarScrewOrbitKeepsUnwrappedLinearAndCoincidentEvents)
+{
+  const gp_Pnt aPoint(1.0, 0.0, 1.0);
+  const gp_Ax1 anAxis(gp::Origin(), gp::DZ());
+  const double aPi      = std::acos(-1.0);
+  const auto   anEvents = BRepSolidSweep::IntersectPlanarScrewOrbit(aPoint,
+                                                                    anAxis,
+                                                                    0.3,
+                                                                    gp_Pln(gp::Origin(), gp::DX()),
+                                                                    -4.0 * aPi,
+                                                                    4.0 * aPi);
+  ASSERT_EQ(anEvents.Crossings.size(), 8u);
+  EXPECT_TRUE(anEvents.Unresolved.empty());
+  for (std::size_t anIndex = 0; anIndex < anEvents.Crossings.size(); ++anIndex)
+  {
+    EXPECT_NEAR(anEvents.Crossings[anIndex].Lag, (double(anIndex) - 3.5) * aPi, 1e-12);
+  }
+
+  const gp_Pln aPlane(gp::Origin(), gp::DZ());
+  const auto   aLinear =
+    BRepSolidSweep::IntersectPlanarScrewOrbit(aPoint, anAxis, -1.0, aPlane, 0.0, 2.0);
+  ASSERT_EQ(aLinear.Crossings.size(), 1u);
+  EXPECT_NEAR(aLinear.Crossings.front().Lag, 1.0, 1e-12);
+  EXPECT_FALSE(aLinear.Crossings.front().Increasing);
+  EXPECT_TRUE(aLinear.Unresolved.empty());
+
+  const auto anEndpoint =
+    BRepSolidSweep::IntersectPlanarScrewOrbit(aPoint, anAxis, -1.0, aPlane, 1.0, 2.0);
+  EXPECT_TRUE(anEndpoint.Crossings.empty());
+  EXPECT_FALSE(anEndpoint.Unresolved.empty());
+
+  const auto aCoincident = BRepSolidSweep::IntersectPlanarScrewOrbit(gp_Pnt(1.0, 0.0, 0.0),
+                                                                     anAxis,
+                                                                     0.0,
+                                                                     aPlane,
+                                                                     -1.0,
+                                                                     1.0);
+  EXPECT_TRUE(aCoincident.Crossings.empty());
+  ASSERT_EQ(aCoincident.Unresolved.size(), 1u);
+  EXPECT_DOUBLE_EQ(aCoincident.Unresolved.front().First, -1.0);
+  EXPECT_DOUBLE_EQ(aCoincident.Unresolved.front().Last, 1.0);
+}
+
+TEST(BRepSolidSweep_OrbitIntervalsTest, PlanarScrewOrbitClassifiesFiniteFaceAndStrictVisit)
+{
+  const gp_Pnt aPoint(1.0, 0.0, 0.0);
+  const gp_Ax1 anAxis(gp::Origin(), gp::DZ());
+  const double aPlaneX = 0.9999;
+  const auto aBox = BRepPrimAPI_MakeBox(gp_Pnt(aPlaneX, -0.2, -0.2), gp_Pnt(1.5, 0.2, 0.2)).Solid();
+  BRepSolidSweep::OrbitIntersector anOracle(aBox, 1e-7);
+  BRepSolidSweep::OrbitTrace       aTrace;
+  const auto anInterior = anOracle.Occupied(aPoint, anAxis, 0.0, -1.0, 1.0, true, &aTrace);
+  ASSERT_EQ(anInterior.size(), 1u);
+  EXPECT_NEAR(anInterior.front().First, -std::acos(aPlaneX), 1e-10);
+  EXPECT_NEAR(anInterior.front().Last, std::acos(aPlaneX), 1e-10);
+  ASSERT_EQ(aTrace.Hits.Size(), 2);
+  EXPECT_TRUE(aTrace.Hits.Value(0).IsolationBounds.has_value());
+  EXPECT_TRUE(aTrace.Hits.Value(1).IsolationBounds.has_value());
+  EXPECT_TRUE(aTrace.UnresolvedPlanarEvents.IsEmpty());
+  EXPECT_TRUE(aTrace.UnresolvedClassification.IsEmpty());
+  BRepClass3d_SolidClassifier aDirect(aBox);
+  aDirect.Perform(aPoint, 1e-7);
+  EXPECT_EQ(aDirect.State(), TopAbs_IN);
+
+  const auto aTrimmedBox =
+    BRepPrimAPI_MakeBox(gp_Pnt(aPlaneX, 0.05, -0.2), gp_Pnt(1.5, 0.1, 0.2)).Solid();
+  BRepSolidSweep::OrbitIntersector aTrimmedOracle(aTrimmedBox, 1e-7);
+  EXPECT_TRUE(aTrimmedOracle.Occupied(aPoint, anAxis, 0.0, -1.0, 1.0, true).empty());
+
+  const auto aTangentBox =
+    BRepPrimAPI_MakeBox(gp_Pnt(1.0, -0.2, -0.2), gp_Pnt(1.5, 0.2, 0.2)).Solid();
+  BRepSolidSweep::OrbitIntersector aTangentOracle(aTangentBox, 1e-7);
+  EXPECT_TRUE(aTangentOracle.Occupied(aPoint, anAxis, 0.0, -1.0, 1.0, true, &aTrace).empty());
+  ASSERT_FALSE(aTrace.UnresolvedPlanarEvents.IsEmpty());
+  EXPECT_TRUE(std::any_of(aTrace.UnresolvedPlanarEvents.begin(),
+                          aTrace.UnresolvedPlanarEvents.end(),
+                          [](const auto& theEvent) {
+                            return theEvent.second.First <= 0.0 && theEvent.second.Last >= 0.0;
+                          }));
+}
+
 TEST(BRepSolidSweep_OrbitIntervalsTest, StrictInteriorExcludesStationaryBoundary)
 {
   const TopoDS_Solid aBox = BRepPrimAPI_MakeBox(gp_Pnt(0.0, -1.0, -1.0), 2.0, 2.0, 2.0).Solid();
@@ -159,7 +280,9 @@ TEST(BRepSolidSweep_OrbitIntervalsTest, StrictInteriorExcludesStationaryBoundary
   const gp_Ax1                     anAxis(gp::Origin(), gp::DZ());
   const auto aBoundary = anIntersector.Occupied(gp::Origin(), anAxis, 0.0, -1.0, 1.0);
   ASSERT_EQ(aBoundary.size(), 1u);
-  EXPECT_TRUE(anIntersector.Occupied(gp::Origin(), anAxis, 0.0, -1.0, 1.0, true).empty());
+  BRepSolidSweep::OrbitTrace aTrace;
+  EXPECT_TRUE(anIntersector.Occupied(gp::Origin(), anAxis, 0.0, -1.0, 1.0, true, &aTrace).empty());
+  EXPECT_FALSE(aTrace.UnresolvedClassification.IsEmpty());
   const auto anInterior =
     anIntersector.Occupied(gp_Pnt(0.5, 0.0, 0.0), anAxis, 0.0, -1.0, 1.0, true);
   ASSERT_EQ(anInterior.size(), 1u);
